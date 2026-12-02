@@ -17,6 +17,7 @@ android-astrostacker/.gradle/
 android-astrostacker/build/
 android-astrostacker/app/build/
 android-astrostacker/.cxx/
+android-astrostacker/app/.cxx/
 android-astrostacker/local.properties
 *.apk
 *.aab
