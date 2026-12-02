@@ -172,21 +172,25 @@
       const parts = [hw.deviceName || "GPU OpenCL"];
       if (hw.computeUnits > 0) parts.push(`${hw.computeUnits} CUs`);
       if (hw.globalMemMb > 0) parts.push(`${hw.globalMemMb} MB`);
+      if (hw.hardwareProfile === "integrated_legacy") parts.push("iGPU legado");
       const text = parts.join(" • ");
       hwDeviceName.textContent = text;
-      hwDeviceName.title = hw.openclVersion ? `${text} (${hw.openclVersion})` : text;
+      const tipParts = [text];
+      if (hw.openclVersion) tipParts.push(hw.openclVersion);
+      if (hw.tuningSummary) tipParts.push(hw.tuningSummary);
+      hwDeviceName.title = tipParts.join(" — ");
     } else if (hw.fallbackActive) {
       hwBackendBadge.textContent = "CPU (Fallback)";
       hwBackendBadge.className = "hw-badge hw-badge-warn";
       hwDeviceName.textContent = hw.deviceName || "CPU";
-      hwDeviceName.title = hw.deviceName || "CPU";
+      hwDeviceName.title = hw.tuningSummary ? `${hw.deviceName || "CPU"} — ${hw.tuningSummary}` : (hw.deviceName || "CPU");
     } else {
       hwBackendBadge.textContent = "CPU";
       hwBackendBadge.className = "hw-badge hw-badge-cpu";
       const suffix = hw.gpuAvailable ? " • GPU disponível" : "";
       const text = `${hw.deviceName || "CPU"}${suffix}`;
       hwDeviceName.textContent = text;
-      hwDeviceName.title = text;
+      hwDeviceName.title = hw.tuningSummary ? `${text} — ${hw.tuningSummary}` : text;
     }
 
     if (hwOpsMeta) {

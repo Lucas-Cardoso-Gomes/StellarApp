@@ -883,6 +883,11 @@ def set_hardware_mode(req: HardwareModeRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.post("/hardware/benchmark")
+def run_hardware_benchmark() -> Dict[str, Any]:
+    return hw_accel.get_accelerator().run_benchmark()
+
+
 @app.post("/process/{capture_id}")
 def enqueue_capture(capture_id: str) -> Dict[str, Any]:
     enqueued = _enqueue_capture_id(capture_id)

@@ -287,7 +287,7 @@ def finalize_chunks(chunks: List[Tuple[int, int]], chunks_dir: Optional[Path] = 
         chunk_u8 = _linear_to_chunk_u8(comp_rgb, comp_cov)
         _save_chunk_png_fast(chunk_u8, _chunk_stretched_path(cx, cy, chunks_dir=chunks_dir))
 
-    max_workers = min(len(unique_chunks), max(1, min(6, os.cpu_count() or 4)))
+    max_workers = min(len(unique_chunks), hw_accel.get_accelerator().get_recommended_cpu_workers())
     if max_workers <= 1:
         for coord in unique_chunks:
             _render_one(coord)

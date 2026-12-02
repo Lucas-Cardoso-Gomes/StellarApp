@@ -35,6 +35,12 @@ public class HardwareStatusDto
     public string OpenClVersion { get; set; } = string.Empty;
     public int ComputeUnits { get; set; }
     public int GlobalMemMb { get; set; }
+    public int MaxAllocMb { get; set; }
+    public bool HostUnifiedMemory { get; set; }
+    public string HardwareProfile { get; set; } = string.Empty;
+    public int StripRows { get; set; }
+    public int RecommendedCpuWorkers { get; set; }
+    public string TuningSummary { get; set; } = string.Empty;
     public int CpuThreads { get; set; }
     public bool FallbackActive { get; set; }
     public string? FallbackReason { get; set; }

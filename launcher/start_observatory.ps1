@@ -119,7 +119,8 @@ try {
     if ($pyHealth -and $pyHealth.hardware) {
         $hw = $pyHealth.hardware
         if ($hw.using_gpu) {
-            Write-Host "      Aceleracao GPU ativa ($($hw.active_backend)): $($hw.device_name) ($($hw.global_mem_mb) MB)" -ForegroundColor Cyan
+            $profInfo = if ($hw.tuning_summary) { " [$($hw.hardware_profile): $($hw.tuning_summary)]" } else { "" }
+            Write-Host "      Aceleracao GPU ativa ($($hw.active_backend)): $($hw.device_name) ($($hw.global_mem_mb) MB)$profInfo" -ForegroundColor Cyan
         } elseif ($hw.fallback_active) {
             Write-Host "      Aceleracao em Fallback CPU: $($hw.device_name) ($($hw.fallback_reason))" -ForegroundColor Yellow
         } else {

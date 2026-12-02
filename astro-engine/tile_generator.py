@@ -16,6 +16,7 @@ from typing import Iterable, List, Optional, Set, Tuple
 from PIL import Image
 
 import config
+import hw_accel
 
 DZI_PATH = config.MOSAIC_TILES_DIR / "sky_mosaic.dzi"
 FILES_DIR = config.MOSAIC_TILES_DIR / "sky_mosaic_files"
@@ -142,7 +143,7 @@ def update_tiles_for_chunks(
 
     dirty_tiles: Set[Tuple[int, int]] = set()
     written = 0
-    max_workers = max(1, min(6, os.cpu_count() or 4))
+    max_workers = hw_accel.get_accelerator().get_recommended_cpu_workers()
 
     def _slice_chunk(coord: Tuple[int, int]) -> List[Tuple[int, int]]:
         cx, cy = coord

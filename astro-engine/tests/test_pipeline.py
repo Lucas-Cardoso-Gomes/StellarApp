@@ -333,6 +333,79 @@ def run_science_unit_tests(tmp_dir: Path) -> tuple[Path, Path, Path, Path, dict]
     else:
         print("  Hardware Accel CPU Fallback Mode Check PASSED (no OpenCL GPU present on host).")
 
+    # 5b. Hardware profile classification (Intel HD 4400 / 4200U + software renderer rejection)
+    assert hw_accel._is_software_renderer("Microsoft Basic Render Driver", "Microsoft", "OpenCLOn12") is True
+    assert hw_accel._is_software_renderer("llvmpipe (LLVM 15.0.7, 256 bits)", "Mesa", "Clover") is True
+    assert hw_accel._is_software_renderer("WARP", "Microsoft", "") is True
+    assert hw_accel._is_software_renderer("Intel(R) HD Graphics 4400", "Intel(R) Corporation", "Intel(R) OpenCL") is False
+
+    hd4400_info = {
+        "name": "Intel(R) HD Graphics 4400",
+        "vendor": "Intel(R) Corporation",
+        "platform_name": "Intel(R) OpenCL",
+        "opencl_version": "OpenCL 1.2 ",
+        "compute_units": 20,
+        "global_mem_mb": 1536,
+        "max_alloc_mb": 384,
+        "host_unified_memory": True,
+    }
+    hd4400_prof = hw_accel._classify_hardware_profile(hd4400_info, override="auto")
+    assert hd4400_prof["profile"] == "integrated_legacy", f"Unexpected HD 4400 profile: {hd4400_prof}"
+    assert hd4400_prof["strip_rows"] == 256 and hd4400_prof["flush_between_strips"] is True
+    assert hd4400_prof["vram_budget_ratio"] <= 0.6
+
+    # 5c. Forced integrated_legacy strip-dispatch & hybrid-downscale parity check
+    if acc.using_gpu and acc._cl is not None:
+        orig_prof = dict(acc._cl.profile_cfg)
+        orig_max_alloc = acc._cl.device_info["max_alloc_bytes"]
+        try:
+            acc._cl.refresh_profile(override="integrated_legacy")
+            assert acc._cl.profile_cfg["strip_rows"] == 256
+
+            # Prepare linear capture under 256-row strip dispatch vs CPU
+            small_bg = np.full((32, 32, 3), 0.02, dtype=np.float32)
+            gpu_prep = acc.prepare_linear_capture(img1, small_bg)
+            assert gpu_prep is not None
+            acc.set_mode("cpu")
+            cpu_lin, cpu_val = mosaic_builder.prepare_capture_for_mosaic(img1, is_linear=True)
+            acc.set_mode("auto")
+            assert gpu_prep[0].shape == cpu_lin.shape and np.array_equal(gpu_prep[1], cpu_val)
+
+            # Star DoG + Grad under 256-row strip dispatch vs CPU
+            gpu_dog, gpu_grad, gpu_ds = acc.compute_star_dog_and_grad(img1, max_side=2048, grad_filter=True)  # type: ignore[misc]
+            assert gpu_dog is not None and gpu_grad is not None and gpu_ds == 1.0
+            gray_cpu = (0.2126 * img1[..., 0] + 0.7152 * img1[..., 1] + 0.0722 * img1[..., 2]).astype(np.float32)
+            cpu_dog = cv2.GaussianBlur(gray_cpu, (0, 0), 1.2) - cv2.GaussianBlur(gray_cpu, (0, 0), 10.0)
+            assert float(np.max(np.abs(gpu_dog - cpu_dog))) < 1e-3, "Stripped GPU DoG drifted from CPU"
+
+            # Composite & tonemap under 1D strip dispatch vs CPU
+            c_rgb = np.zeros((1024, 1024, 3), dtype=np.float32)
+            c_cov = np.zeros((1024, 1024), dtype=np.float32)
+            w_rgb = np.full((1024, 1024, 3), 0.35, dtype=np.float32)
+            w_f = np.full((1024, 1024), 0.8, dtype=np.float32)
+            g_rgb, g_cov, g_u8 = acc.composite_and_tonemap_chunk(c_rgb, c_cov, w_rgb, w_f, opacity=0.75)
+            acc.set_mode("cpu")
+            k_rgb, k_cov, k_u8 = acc.composite_and_tonemap_chunk(c_rgb, c_cov, w_rgb, w_f, opacity=0.75)
+            acc.set_mode("auto")
+            assert np.allclose(g_rgb, k_rgb, atol=1e-4) and np.allclose(g_cov, k_cov, atol=1e-4)
+            assert g_u8 is not None and k_u8 is not None and int(np.max(np.abs(g_u8.astype(int) - k_u8.astype(int)))) <= 1
+
+            # WCS Lanczos4 chunk projection under 256-row strip dispatch vs CPU
+            mosaic_builder.reset_mosaic_state()
+            d_leg = mosaic_builder.add_capture_to_mosaic(img1, res1.wcs, integration_sec=192.0, opacity=1.0)
+            sample_leg = _sample_center_rgb(res1.wcs)
+            assert sorted(d_leg) == sorted(d_cpu)
+            assert float(np.max(np.abs(sample_leg - sample_cpu))) <= 4.0
+
+            # Hybrid CPU-downscale + GPU-DoG path when raw image exceeds max_alloc_bytes
+            acc._cl.device_info["max_alloc_bytes"] = 8 * 1024 * 1024  # 8 MB limit (< img1 14.7 MB raw float32)
+            hyb_res = acc.compute_star_dog_and_grad(img1, max_side=640, grad_filter=False)
+            assert hyb_res is not None and hyb_res[0].shape[0] <= 640
+            print("  Intel HD 4400 (4200U) Profile, Strip-Dispatch & Hybrid DoG Parity PASSED!")
+        finally:
+            acc._cl.device_info["max_alloc_bytes"] = orig_max_alloc
+            acc._cl.profile_cfg = orig_prof
+
     # Reset before live server test
     mosaic_builder.reset_mosaic_state()
     tile_generator.reset_tiles()
