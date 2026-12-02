@@ -83,16 +83,19 @@ using (var scope = app.Services.CreateScope())
         db.Database.ExecuteSqlRaw("ALTER TABLE Captures ADD COLUMN IsVisible INTEGER NOT NULL DEFAULT 1;");
     if (!existingCols.Contains("FeatherPct"))
         db.Database.ExecuteSqlRaw("ALTER TABLE Captures ADD COLUMN FeatherPct REAL NOT NULL DEFAULT 8.0;");
+    if (!existingCols.Contains("ExposureSource"))
+        db.Database.ExecuteSqlRaw("ALTER TABLE Captures ADD COLUMN ExposureSource TEXT NULL;");
 
     // Ensure distinct initial LayerOrder values (older -> lower, newer -> higher/top)
     var orderedCaps = db.Captures.OrderBy(c => c.CreatedUtc).ToList();
+    bool dbDirty = false;
     if (orderedCaps.Count > 0 && orderedCaps.All(c => c.LayerOrder == 0))
     {
         for (int i = 0; i < orderedCaps.Count; i++)
         {
             orderedCaps[i].LayerOrder = i + 1;
         }
-        db.SaveChanges();
+        dbDirty = true;
     }
     else if (orderedCaps.Any(c => c.LayerOrder == 0))
     {
@@ -101,6 +104,48 @@ using (var scope = app.Services.CreateScope())
         {
             cap.LayerOrder = nextOrder++;
         }
+        dbDirty = true;
+    }
+
+    // Backfill real exposure metadata for legacy captures (previously hardcoded to 60s)
+    foreach (var cap in orderedCaps.Where(c => string.IsNullOrWhiteSpace(c.ExposureSource)))
+    {
+        bool resolvedFromTelemetry = false;
+        if (cap.HasTelemetry && !string.IsNullOrWhiteSpace(cap.TelemetryJson))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(cap.TelemetryJson);
+                if (doc.RootElement.TryGetProperty("stack_info", out var stProp) && stProp.ValueKind == JsonValueKind.Object)
+                {
+                    int? fc = stProp.TryGetProperty("frame_count", out var fcP) && fcP.TryGetInt32(out var fcV) && fcV > 0 ? fcV : cap.FrameCount;
+                    double? se = stProp.TryGetProperty("single_exposure_sec", out var seP) && seP.TryGetDouble(out var seV) && double.IsFinite(seV) && seV > 0 ? seV : cap.SingleExposureSec;
+                    double? ti = stProp.TryGetProperty("total_integration_sec", out var tiP) && tiP.TryGetDouble(out var tiV) && double.IsFinite(tiV) && tiV > 0 ? tiV : null;
+                    if (!ti.HasValue && fc.HasValue && se.HasValue) ti = fc.Value * se.Value;
+                    if (ti.HasValue && ti.Value > 0)
+                    {
+                        cap.FrameCount = fc;
+                        cap.SingleExposureSec = se;
+                        cap.TotalIntegrationSec = ti.Value;
+                        cap.ExposureSource = "TELEMETRY";
+                        resolvedFromTelemetry = true;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        if (!resolvedFromTelemetry)
+        {
+            var capDir = Path.Combine(capturesDir, cap.CaptureId);
+            var imgPath = FindCaptureImagePath(capDir, cap.ImageFileName);
+            ApplyImageMetadataToRecord(cap, imgPath, overwriteMissingExposure: true);
+        }
+        dbDirty = true;
+    }
+
+    if (dbDirty)
+    {
         db.SaveChanges();
     }
 
@@ -208,11 +253,75 @@ static void PopulateTelemetryFields(CaptureRecord record, string telemetryRawJso
     }
     if (root.TryGetProperty("stack_info", out var stProp) && stProp.ValueKind == JsonValueKind.Object)
     {
-        if (stProp.TryGetProperty("frame_count", out var fc)) record.FrameCount = fc.GetInt32();
-        if (stProp.TryGetProperty("single_exposure_sec", out var se)) record.SingleExposureSec = se.GetDouble();
-        if (stProp.TryGetProperty("total_integration_sec", out var ti)) record.TotalIntegrationSec = ti.GetDouble();
-        if (stProp.TryGetProperty("iso", out var iso)) record.Iso = iso.GetInt32();
+        if (stProp.TryGetProperty("frame_count", out var fc) && fc.TryGetInt32(out var fcVal) && fcVal > 0)
+            record.FrameCount = fcVal;
+        if (stProp.TryGetProperty("single_exposure_sec", out var se) && se.TryGetDouble(out var seVal) && double.IsFinite(seVal) && seVal > 0)
+            record.SingleExposureSec = seVal;
+        if (stProp.TryGetProperty("total_integration_sec", out var ti) && ti.TryGetDouble(out var tiVal) && double.IsFinite(tiVal) && tiVal > 0)
+            record.TotalIntegrationSec = tiVal;
+        else if (record.FrameCount is > 0 && record.SingleExposureSec is > 0)
+            record.TotalIntegrationSec = record.FrameCount.Value * record.SingleExposureSec.Value;
+
+        if (record.TotalIntegrationSec is > 0)
+            record.ExposureSource = "TELEMETRY";
+
+        if (stProp.TryGetProperty("iso", out var iso) && iso.TryGetInt32(out var isoVal) && isoVal > 0)
+            record.Iso = isoVal;
     }
+}
+
+static string? FindCaptureImagePath(string capDir, string? imageFileName)
+{
+    if (!string.IsNullOrWhiteSpace(imageFileName))
+    {
+        var direct = Path.Combine(capDir, imageFileName);
+        if (File.Exists(direct)) return direct;
+    }
+    if (!Directory.Exists(capDir)) return null;
+    foreach (var path in Directory.EnumerateFiles(capDir).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+    {
+        var name = Path.GetFileName(path);
+        if (name.Equals("preview_stretched.jpg", StringComparison.OrdinalIgnoreCase)) continue;
+        var ext = Path.GetExtension(name);
+        if (ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".tif", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase))
+        {
+            return path;
+        }
+    }
+    return null;
+}
+
+static void ApplyImageMetadataToRecord(CaptureRecord record, string? imagePath, bool overwriteMissingExposure)
+{
+    var meta = !string.IsNullOrWhiteSpace(imagePath)
+        ? ImageMetadataExtractor.ExtractFromFile(imagePath)
+        : new ImageMetadataResult(null, null, null, null);
+
+    if (meta.ExposureSec.HasValue && meta.ExposureSec.Value > 0)
+    {
+        record.SingleExposureSec = meta.ExposureSec.Value;
+        record.TotalIntegrationSec = record.FrameCount is > 0
+            ? Math.Round(meta.ExposureSec.Value * record.FrameCount.Value, 6)
+            : meta.ExposureSec.Value;
+        record.ExposureSource = meta.ExposureSource ?? "EXIF";
+    }
+    else if (overwriteMissingExposure)
+    {
+        record.SingleExposureSec = null;
+        record.TotalIntegrationSec = null;
+        record.ExposureSource = "NONE";
+    }
+
+    if (!record.Iso.HasValue && meta.Iso.HasValue && meta.Iso.Value > 0)
+        record.Iso = meta.Iso.Value;
+
+    if (string.IsNullOrWhiteSpace(record.DeviceModel) && !string.IsNullOrWhiteSpace(meta.DeviceModel))
+        record.DeviceModel = meta.DeviceModel;
 }
 
 // --- API Endpoints ---
@@ -305,7 +414,8 @@ async Task<(CaptureRecord Record, bool Queued)> SaveSingleCaptureAsync(
         HasTelemetry = !string.IsNullOrWhiteSpace(telemetryRaw),
         TelemetryJson = telemetryRaw,
         IsBlindSolve = string.IsNullOrWhiteSpace(telemetryRaw),
-        TotalIntegrationSec = 60.0,
+        TotalIntegrationSec = null,
+        ExposureSource = null,
         LayerOrder = nextLayerOrder,
         Opacity = 1.0,
         IsVisible = true,
@@ -333,6 +443,11 @@ async Task<(CaptureRecord Record, bool Queued)> SaveSingleCaptureAsync(
     await using (var fs = File.Create(imgDestPath))
     {
         await imageFile.CopyToAsync(fs);
+    }
+
+    if (!record.TotalIntegrationSec.HasValue || record.TotalIntegrationSec.Value <= 0)
+    {
+        ApplyImageMetadataToRecord(record, imgDestPath, overwriteMissingExposure: true);
     }
 
     if (previewFile is not null && previewFile.Length > 0)
@@ -549,6 +664,7 @@ app.MapGet("/api/captures", async (ObservatoryDbContext db) =>
             c.FrameCount,
             c.SingleExposureSec,
             c.TotalIntegrationSec,
+            c.ExposureSource,
             c.Iso,
             c.SolvedRaDeg,
             c.SolvedDecDeg,
@@ -1075,6 +1191,22 @@ app.MapPost("/api/internal/captures/{id}/status", async (
     if (dto.FootprintJson is not null) cap.FootprintJson = dto.FootprintJson;
     if (dto.WcsJsonPath is not null) cap.WcsJsonPath = dto.WcsJsonPath;
     if (dto.PreviewFileName is not null) cap.PreviewFileName = dto.PreviewFileName;
+    if (string.IsNullOrWhiteSpace(cap.ExposureSource) || cap.ExposureSource == "NONE")
+    {
+        if (dto.TotalIntegrationSec.HasValue && double.IsFinite(dto.TotalIntegrationSec.Value) && dto.TotalIntegrationSec.Value > 0)
+        {
+            cap.TotalIntegrationSec = dto.TotalIntegrationSec.Value;
+            if (dto.SingleExposureSec.HasValue && double.IsFinite(dto.SingleExposureSec.Value) && dto.SingleExposureSec.Value > 0)
+                cap.SingleExposureSec = dto.SingleExposureSec.Value;
+            cap.ExposureSource = !string.IsNullOrWhiteSpace(dto.ExposureSource) ? dto.ExposureSource : "EXIF";
+        }
+        else if (!string.IsNullOrWhiteSpace(dto.ExposureSource) && string.IsNullOrWhiteSpace(cap.ExposureSource))
+        {
+            cap.ExposureSource = dto.ExposureSource;
+        }
+    }
+    if (!cap.Iso.HasValue && dto.Iso.HasValue && dto.Iso.Value > 0) cap.Iso = dto.Iso.Value;
+    if (string.IsNullOrWhiteSpace(cap.DeviceModel) && !string.IsNullOrWhiteSpace(dto.DeviceModel)) cap.DeviceModel = dto.DeviceModel;
 
     await db.SaveChangesAsync();
     return Results.Ok(new { updated = id, status = cap.Status });
@@ -1120,7 +1252,13 @@ app.MapGet("/api/observatory/stats", async (ObservatoryDbContext db, PythonEngin
         CompletedCaptures = completed.Count,
         ProcessingCaptures = processing,
         FailedCaptures = failed,
-        TotalIntegrationSec = completed.Sum(c => c.TotalIntegrationSec ?? 0.0),
+        TotalIntegrationSec = completed
+            .Where(c => c.TotalIntegrationSec.HasValue && double.IsFinite(c.TotalIntegrationSec.Value) && c.TotalIntegrationSec.Value > 0)
+            .Sum(c => c.TotalIntegrationSec!.Value),
+        WithExposureCaptures = completed.Count(c =>
+            c.TotalIntegrationSec.HasValue && double.IsFinite(c.TotalIntegrationSec.Value) && c.TotalIntegrationSec.Value > 0),
+        MissingExposureCaptures = completed.Count(c =>
+            !c.TotalIntegrationSec.HasValue || !double.IsFinite(c.TotalIntegrationSec.Value) || c.TotalIntegrationSec.Value <= 0),
         SkyCoveragePct = coveragePct,
         SkyCoverageSqDeg = coverageSqDeg,
         ActiveChunks = activeChunks,

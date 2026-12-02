@@ -16,6 +16,11 @@ public class StatusUpdateWebhookDto
     public string? FootprintJson { get; set; }
     public string? WcsJsonPath { get; set; }
     public string? PreviewFileName { get; set; }
+    public double? SingleExposureSec { get; set; }
+    public double? TotalIntegrationSec { get; set; }
+    public string? ExposureSource { get; set; }
+    public int? Iso { get; set; }
+    public string? DeviceModel { get; set; }
 }
 
 public class HardwareStatusDto
@@ -65,6 +70,8 @@ public class ObservatoryStatsDto
     public int ProcessingCaptures { get; set; }
     public int FailedCaptures { get; set; }
     public double TotalIntegrationSec { get; set; }
+    public int WithExposureCaptures { get; set; }
+    public int MissingExposureCaptures { get; set; }
     public double SkyCoveragePct { get; set; }
     public double SkyCoverageSqDeg { get; set; }
     public int ActiveChunks { get; set; }

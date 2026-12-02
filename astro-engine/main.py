@@ -28,6 +28,7 @@ import uvicorn
 
 import config
 import hw_accel
+import metadata_extractor
 import mosaic_builder
 import plate_solver
 import telemetry_to_radec
@@ -120,8 +121,39 @@ def _fallback_update_sqlite(capture_id: str, payload: Dict[str, Any]) -> None:
         err_val = payload.get("errorMessage")
         if err_val == "":
             err_val = None
+        cols = _table_columns(conn, "Captures")
+        has_exp_src = "ExposureSource" in cols
+        exp_src_sql = (
+            ", ExposureSource = CASE WHEN ExposureSource IS NULL OR ExposureSource = 'NONE' THEN COALESCE(?, ExposureSource) ELSE ExposureSource END"
+            if has_exp_src
+            else ""
+        )
+        params: list[Any] = [
+            payload.get("status"),
+            1 if has_err_key else 0,
+            err_val,
+            payload.get("solveMode"),
+            1 if payload.get("isBlindSolve") else (0 if payload.get("isBlindSolve") is False else None),
+            payload.get("solvedRaDeg"),
+            payload.get("solvedDecDeg"),
+            payload.get("solvedFovHorizontalDeg"),
+            payload.get("solvedFovVerticalDeg"),
+            payload.get("solvedRotationDeg"),
+            payload.get("rmsErrorArcsec"),
+            payload.get("matchedStars"),
+            payload.get("footprintJson"),
+            payload.get("wcsJsonPath"),
+            payload.get("previewFileName"),
+            payload.get("singleExposureSec"),
+            payload.get("totalIntegrationSec"),
+            payload.get("iso"),
+            payload.get("deviceModel"),
+        ]
+        if has_exp_src:
+            params.append(payload.get("exposureSource"))
+        params.append(capture_id)
         cur.execute(
-            """
+            f"""
             UPDATE Captures
             SET Status = COALESCE(?, Status),
                 ErrorMessage = CASE WHEN ? THEN ? ELSE ErrorMessage END,
@@ -136,27 +168,15 @@ def _fallback_update_sqlite(capture_id: str, payload: Dict[str, Any]) -> None:
                 MatchedStars = COALESCE(?, MatchedStars),
                 FootprintJson = COALESCE(?, FootprintJson),
                 WcsJsonPath = COALESCE(?, WcsJsonPath),
-                PreviewFileName = COALESCE(?, PreviewFileName)
+                PreviewFileName = COALESCE(?, PreviewFileName),
+                SingleExposureSec = COALESCE(SingleExposureSec, ?),
+                TotalIntegrationSec = COALESCE(TotalIntegrationSec, ?),
+                Iso = COALESCE(Iso, ?),
+                DeviceModel = COALESCE(DeviceModel, ?)
+                {exp_src_sql}
             WHERE CaptureId = ?
             """,
-            (
-                payload.get("status"),
-                1 if has_err_key else 0,
-                err_val,
-                payload.get("solveMode"),
-                1 if payload.get("isBlindSolve") else (0 if payload.get("isBlindSolve") is False else None),
-                payload.get("solvedRaDeg"),
-                payload.get("solvedDecDeg"),
-                payload.get("solvedFovHorizontalDeg"),
-                payload.get("solvedFovVerticalDeg"),
-                payload.get("solvedRotationDeg"),
-                payload.get("rmsErrorArcsec"),
-                payload.get("matchedStars"),
-                payload.get("footprintJson"),
-                payload.get("wcsJsonPath"),
-                payload.get("previewFileName"),
-                capture_id,
-            ),
+            tuple(params),
         )
         conn.commit()
         conn.close()
@@ -296,15 +316,39 @@ def _process_single_capture(capture_id: str) -> None:
 
     _post_status(capture_id, {"status": "BLENDING_MOSAIC"})
 
-    integration_sec = 60.0
+    extracted_meta = metadata_extractor.extract_image_metadata(img_path)
+    real_integration_sec: Optional[float] = None
+    real_single_exp_sec: Optional[float] = None
+    exposure_source: Optional[str] = None
+
     if telemetry and isinstance(telemetry.get("stack_info"), dict):
-        integration_sec = float(telemetry["stack_info"].get("total_integration_sec") or 60.0)
+        st = telemetry["stack_info"]
+        ti = st.get("total_integration_sec")
+        fc = st.get("frame_count")
+        se = st.get("single_exposure_sec")
+        try:
+            if ti is not None and float(ti) > 0:
+                real_integration_sec = float(ti)
+                exposure_source = "TELEMETRY"
+            elif fc is not None and se is not None and int(fc) > 0 and float(se) > 0:
+                real_single_exp_sec = float(se)
+                real_integration_sec = int(fc) * float(se)
+                exposure_source = "TELEMETRY"
+        except (TypeError, ValueError):
+            pass
+
+    if real_integration_sec is None and extracted_meta.get("exposure_sec"):
+        real_single_exp_sec = float(extracted_meta["exposure_sec"])
+        real_integration_sec = real_single_exp_sec
+        exposure_source = str(extracted_meta.get("exposure_source") or "EXIF")
+
+    blend_integration_sec = real_integration_sec if (real_integration_sec is not None and real_integration_sec > 0) else 60.0
 
     opacity, is_visible, feather_pct = _get_capture_layer_settings(capture_id)
     dirty_chunks = mosaic_builder.add_capture_to_mosaic(
         image_rgb,
         wcs,
-        integration_sec=integration_sec,
+        integration_sec=blend_integration_sec,
         is_linear=is_linear,
         opacity=opacity,
         feather_pct=feather_pct,
@@ -315,7 +359,7 @@ def _process_single_capture(capture_id: str) -> None:
     tile_generator.update_tiles_for_chunks(dirty_chunks)
 
     fov_h, fov_v = wcs.fov_deg
-    _post_status(capture_id, {
+    completion_payload: Dict[str, Any] = {
         "status": "COMPLETED",
         "errorMessage": "",
         "solveMode": solve_res.solve_mode,
@@ -330,7 +374,20 @@ def _process_single_capture(capture_id: str) -> None:
         "footprintJson": json.dumps(solve_res.footprint),
         "wcsJsonPath": str(wcs_path),
         "previewFileName": preview_name,
-    })
+    }
+    if real_integration_sec is not None and real_integration_sec > 0:
+        completion_payload["totalIntegrationSec"] = real_integration_sec
+        if real_single_exp_sec is not None and real_single_exp_sec > 0:
+            completion_payload["singleExposureSec"] = real_single_exp_sec
+        completion_payload["exposureSource"] = exposure_source or "EXIF"
+    else:
+        completion_payload["exposureSource"] = "NONE"
+    if extracted_meta.get("iso"):
+        completion_payload["iso"] = int(extracted_meta["iso"])
+    if extracted_meta.get("device_model"):
+        completion_payload["deviceModel"] = str(extracted_meta["device_model"])
+
+    _post_status(capture_id, completion_payload)
 
 
 def _cleanup_stale_staging_dirs() -> None:

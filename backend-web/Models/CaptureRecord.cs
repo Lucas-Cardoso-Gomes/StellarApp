@@ -52,6 +52,9 @@ public class CaptureRecord
     public double? TotalIntegrationSec { get; set; }
     public int? Iso { get; set; }
 
+    [MaxLength(32)]
+    public string? ExposureSource { get; set; } // TELEMETRY | EXIF | XMP | METADATA | NONE
+
     // Solved astrometry (WCS)
     public double? SolvedRaDeg { get; set; }
     public double? SolvedDecDeg { get; set; }
