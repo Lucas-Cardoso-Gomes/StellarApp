@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Observatório Celeste Local • Vera Rubin Inspired Sky Mosaic</title>
+  <link rel="stylesheet" href="/css/observatory.css" />
+  <script src="/lib/openseadragon/openseadragon.min.js"></script>
+</head>
+<body class="theme-astro">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <h1>Observatório Celeste Local</h1>
+        <p class="subtitle">Mosaico Contínuo Offline • Astrometria TAN-SIP &amp; DeepZoom</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <div class="layer-toggles">
+        <label class="toggle-chip"><input type="checkbox" id="chkGrid" checked /> Grade RA/Dec</label>
+        <label class="toggle-chip"><input type="checkbox" id="chkConstellations" checked /> Constelações</label>
+        <label class="toggle-chip"><input type="checkbox" id="chkDso" checked /> Messier / NGC</label>
+        <label class="toggle-chip"><input type="checkbox" id="chkFootprints" checked /> Footprints</label>
+      </div>
+      <button id="btnNightMode" class="btn btn-outline" title="Alternar visão noturna vermelha">Modo Noturno</button>
+      <button id="btnUploadModal" class="btn btn-primary">+ Upload Manual</button>
+      <button id="btnReprocess" class="btn btn-outline">Reprocessar Mosaico</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Interactive Sky Canvas -->
+    <section class="sky-stage">
+      <div id="osdViewer" class="osd-viewer"></div>
+      <canvas id="skyOverlayCanvas" class="sky-overlay"></canvas>
+
+      <!-- Live RA/Dec Cursor HUD -->
+      <div class="coord-hud" id="coordHud">
+        <div><span class="hud-lbl">RA (J2000):</span> <span id="hudRa">--h --m --.--s</span></div>
+        <div><span class="hud-lbl">DEC:</span> <span id="hudDec">+--° --' --"</span></div>
+        <div><span class="hud-lbl">Graus:</span> <span id="hudDeg">---.---°, --.---°</span></div>
+      </div>
+
+      <!-- Click-to-inspect popup -->
+      <div id="inspectPopup" class="inspect-popup hidden"></div>
+    </section>
+
+    <!-- Observatory Telemetry & Captures Sidebar -->
+    <aside class="sidebar">
+      <div class="stats-grid">
+        <div class="stat-card">
+          <span class="stat-label">Fotos Integradas</span>
+          <strong class="stat-value" id="statCompleted">0</strong>
+          <span class="stat-sub" id="statTotal">0 recebidas</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Exposição Total</span>
+          <strong class="stat-value" id="statIntegration">0m</strong>
+          <span class="stat-sub" id="statProcessing">0 em fila</span>
+        </div>
+        <div class="stat-card wide">
+          <span class="stat-label">Cobertura da Abóbada Celeste</span>
+          <strong class="stat-value" id="statCoverage">0.000%</strong>
+          <span class="stat-sub" id="statCoverageDeg">0.00 deg² mapeados</span>
+        </div>
+      </div>
+
+      <div class="lan-box">
+        <div class="lan-title">Conexão Wi-Fi (AstroStacker Android)</div>
+        <div id="lanUrls" class="lan-urls">Detectando IP local...</div>
+      </div>
+
+      <div class="captures-header">
+        <h2>Capturas &amp; Astrometria</h2>
+        <button id="btnRefresh" class="btn-mini">Atualizar</button>
+      </div>
+
+      <div id="capturesList" class="captures-list">
+        <div class="empty-state">Nenhuma captura integrada ainda. Envie pelo app AstroStacker ou clique em "+ Upload Manual".</div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Manual Upload Modal -->
+  <div id="uploadModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Upload Manual para o Mosaico</h3>
+        <button id="btnCloseModal" class="btn-mini">✕</button>
+      </div>
+      <form id="uploadForm" class="modal-form">
+        <label>
+          <span>Imagem Empilhada (TIFF 16-bit, PNG ou JPEG)*</span>
+          <input type="file" id="fileImage" accept=".tif,.tiff,.png,.jpg,.jpeg" required />
+        </label>
+        <label>
+          <span>Telemetria JSON (Opcional — omita para <em>Blind Plate Solving</em>)</span>
+          <input type="file" id="fileTelemetry" accept=".json" />
+        </label>
+        <div id="uploadStatus" class="upload-status"></div>
+        <div class="modal-actions">
+          <button type="button" id="btnCancelUpload" class="btn btn-outline">Cancelar</button>
+          <button type="submit" class="btn btn-primary">Enviar &amp; Resolver Astrometria</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/js/observatory.js"></script>
+</body>
+</html>

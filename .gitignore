@@ -1,0 +1,38 @@
+# Python
+.venv/
+astro-engine/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# .NET
+backend-web/bin/
+backend-web/obj/
+*.user
+*.suo
+
+# Android / Gradle / CMake
+android-astrostacker/.gradle/
+android-astrostacker/build/
+android-astrostacker/app/build/
+android-astrostacker/.cxx/
+android-astrostacker/local.properties
+*.apk
+*.aab
+*.ap_
+
+# Runtime Observatory Data (keep directory placeholders)
+data/captures/*
+!data/captures/.gitkeep
+data/solved/*
+!data/solved/.gitkeep
+data/mosaic_tiles/*
+!data/mosaic_tiles/.gitkeep
+data/mosaic_state/*
+!data/mosaic_state/.gitkeep
+data/observatory.db
+data/observatory.db-shm
+data/observatory.db-wal
+data/star_catalog.db
+data/deep_sky_catalog.json

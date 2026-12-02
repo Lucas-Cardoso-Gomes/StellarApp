@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow local Wi-Fi HTTP uploads to the offline Observatory C# server -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
