@@ -1,26 +1,30 @@
 """
-Offline Hybrid Plate Solver (Guided via mobile telemetry + Blind Sky-Sphere Fallback).
-Extracts stars using SEP (when available) or robust MAD + connected-component photometry,
-then matches scale/rotation-invariant triangle asterisms via cKDTree + RANSAC and refines
-a TAN-SIP WCS solution.
+Offline Hybrid Plate Solver (Guided via mobile telemetry + Blind All-Sky 5D Quad Hashing).
+Extracts stars via multi-scale Difference-of-Gaussians + local MAD + foreground gradient filtering,
+matches 5D rotation/scale-invariant 4-star asterisms against a cached BSC5/HYG sky-sphere index,
+refines TAN WCS via Levenberg-Marquardt, and fits validated 3rd/2nd-order SIP optical distortion.
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 import math
 import sqlite3
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
+from scipy.stats import binom
 import tifffile
 
 import config
-from telemetry_to_radec import altaz_to_radec, estimate_pointing_and_scale
+import hw_accel
+from telemetry_to_radec import estimate_pointing_and_scale
 from wcs_utils import TanSipWcs, fit_sip_distortion
 
 try:
@@ -42,94 +46,173 @@ class SolveResult:
     error_message: str = ""
 
 
-def load_science_image(path: str) -> np.ndarray:
-    """Loads 16-bit TIFF or 8/16-bit PNG/JPEG into float32 RGB [0.0, 1.0]."""
+_INDEX_LOCK = threading.Lock()
+_CACHED_INDEX: Optional[Dict[str, Any]] = None
+
+
+def _normalize_loaded_tiff(arr: np.ndarray) -> Tuple[np.ndarray, bool]:
+    if arr.ndim == 2:
+        arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim == 3 and arr.shape[-1] == 4:
+        arr = arr[..., :3]
+    if arr.dtype == np.uint16:
+        return (arr.astype(np.float32) / 65535.0).clip(0.0, 1.0), True
+    if arr.dtype == np.uint8:
+        return (arr.astype(np.float32) / 255.0).clip(0.0, 1.0), False
+    arr_f = arr.astype(np.float32)
+    mx = float(np.nanmax(arr_f)) if arr_f.size else 1.0
+    if mx > 1.0:
+        arr_f = arr_f / mx
+    return np.nan_to_num(arr_f, nan=0.0).clip(0.0, 1.0), True
+
+
+def load_science_image_with_meta(path: str) -> Tuple[np.ndarray, bool]:
+    """
+    Loads 16-bit/float linear TIFF or 8-bit sRGB JPEG/PNG/WebP/TIFF into float32 RGB [0.0, 1.0].
+    Falls back to OpenCV/Pillow for compressed TIFFs (LZW/Deflate/etc.) when imagecodecs is absent.
+    Returns (image_rgb, is_linear).
+    """
     lower = path.lower()
     if lower.endswith((".tif", ".tiff")):
-        arr = tifffile.imread(path)
-        if arr.ndim == 2:
-            arr = np.stack([arr, arr, arr], axis=-1)
-        elif arr.shape[-1] == 4:
-            arr = arr[..., :3]
-        if arr.dtype == np.uint16:
-            return (arr.astype(np.float32) / 65535.0).clip(0.0, 1.0)
-        if arr.dtype == np.uint8:
-            return (arr.astype(np.float32) / 255.0).clip(0.0, 1.0)
-        arr_f = arr.astype(np.float32)
-        mx = float(np.nanmax(arr_f)) if arr_f.size else 1.0
-        if mx > 1.0:
-            arr_f = arr_f / mx
-        return np.nan_to_num(arr_f, nan=0.0).clip(0.0, 1.0)
+        try:
+            arr = tifffile.imread(path)
+            return _normalize_loaded_tiff(arr)
+        except Exception:
+            buf = np.fromfile(path, dtype=np.uint8)
+            cv_arr = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
+            if cv_arr is not None:
+                if cv_arr.ndim == 3 and cv_arr.shape[-1] == 3:
+                    cv_arr = cv2.cvtColor(cv_arr, cv2.COLOR_BGR2RGB)
+                elif cv_arr.ndim == 3 and cv_arr.shape[-1] == 4:
+                    cv_arr = cv2.cvtColor(cv_arr, cv2.COLOR_BGRA2RGB)
+                return _normalize_loaded_tiff(cv_arr)
 
     with Image.open(path) as im:
+        im = ImageOps.exif_transpose(im)
         rgb = im.convert("RGB")
-        return np.asarray(rgb, dtype=np.float32) / 255.0
+        return np.asarray(rgb, dtype=np.float32) / 255.0, False
 
 
-def extract_stars(image_rgb: np.ndarray, max_stars: int = 85) -> np.ndarray:
+def load_science_image(path: str) -> np.ndarray:
+    """Loads 16-bit TIFF or 8/16-bit PNG/JPEG/WebP into float32 RGB [0.0, 1.0]."""
+    img, _ = load_science_image_with_meta(path)
+    return img
+
+
+def extract_stars(image_rgb: np.ndarray, max_stars: int = 260, grad_filter: bool = True) -> np.ndarray:
     """
     Returns array shape (N, 3): [x, y, flux] sorted descending by flux.
-    Uses SEP when available, otherwise morphological mesh background + MAD + centroiding.
+    Uses Difference-of-Gaussians + 8x8 local MAD thresholding + optional foreground gradient masking
+    (OpenCL GPU front-end with automatic CPU fallback).
     """
-    gray = (
-        0.2126 * image_rgb[..., 0]
-        + 0.7152 * image_rgb[..., 1]
-        + 0.0722 * image_rgb[..., 2]
-    ).astype(np.float32)
+    gpu_front = hw_accel.get_accelerator().compute_star_dog_and_grad(
+        image_rgb, max_side=2048, grad_filter=grad_filter
+    )
+    if gpu_front is not None:
+        dog, grad_mag, ds = gpu_front
+        wh, ww = dog.shape
+        if grad_mag is not None:
+            med_grad = float(np.median(grad_mag))
+            grad_lim = max(med_grad * 4.5, 0.03)
+        else:
+            grad_lim = 999.0
+    else:
+        gray = (
+            0.2126 * image_rgb[..., 0]
+            + 0.7152 * image_rgb[..., 1]
+            + 0.0722 * image_rgb[..., 2]
+        ).astype(np.float32)
 
-    if HAS_SEP:
-        data = np.ascontiguousarray(gray, dtype=np.float64)
-        bkg = sep.Background(data, bw=64, bh=64, fw=3, fh=3)
-        sub = data - bkg.back()
-        objs = sep.extract(sub, thresh=3.5, err=bkg.globalrms, minarea=4)
-        if len(objs) == 0:
-            return np.zeros((0, 3), dtype=np.float64)
-        order = np.argsort(-objs["flux"])[:max_stars]
-        return np.column_stack([objs["x"][order], objs["y"][order], objs["flux"][order]])
+        h, w = gray.shape
+        ds = 1.0
+        if max(h, w) > 2048:
+            ds = 2048.0 / float(max(h, w))
+            work = cv2.resize(gray, (int(round(w * ds)), int(round(h * ds))), interpolation=cv2.INTER_AREA)
+        else:
+            work = gray
+        wh, ww = work.shape
 
-    h, w = gray.shape
-    scale = 0.25 if min(h, w) >= 512 else 0.5
-    small = cv2.resize(gray, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-    opened = cv2.morphologyEx(small, cv2.MORPH_OPEN, kernel)
-    opened = cv2.GaussianBlur(opened, (15, 15), 5.0)
-    bg = cv2.resize(opened, (w, h), interpolation=cv2.INTER_LINEAR)
+        blur_s = cv2.GaussianBlur(work, (0, 0), 1.2)
+        blur_b = cv2.GaussianBlur(work, (0, 0), 10.0)
+        dog = blur_s - blur_b
 
-    residual = gray - bg
-    med = float(np.median(residual[::2, ::2]))
-    mad = float(np.median(np.abs(residual[::2, ::2] - med)))
-    sigma = max(1.4826 * mad, 1e-5)
-    thresh = med + max(4.5 * sigma, 2.0e-4)
+        if grad_filter:
+            smooth_grad = cv2.GaussianBlur(work, (0, 0), 6.0)
+            gx = cv2.Sobel(smooth_grad, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(smooth_grad, cv2.CV_32F, 0, 1, ksize=3)
+            grad_mag = cv2.GaussianBlur(np.hypot(gx, gy), (0, 0), 18.0)
+            med_grad = float(np.median(grad_mag))
+            grad_lim = max(med_grad * 4.5, 0.03)
+        else:
+            grad_mag = None
+            grad_lim = 999.0
 
-    mask = (residual > thresh).astype(np.uint8)
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    grid_n = 8
+    ch, cw = max(1, wh // grid_n), max(1, ww // grid_n)
 
-    stars: List[Tuple[float, float, float]] = []
-    for lbl in range(1, num_labels):
+    # Adapt floor thresholds cleanly for low-noise 16-bit synthetic/linear frames vs noisy JPEGs
+    global_med = float(np.median(dog[::4, ::4]))
+    global_mad = float(np.median(np.abs(dog[::4, ::4] - global_med)))
+    low_noise = global_mad < 0.0025
+    min_thresh = 0.001 if low_noise else 0.004
+    min_peak = 0.0025 if low_noise else 0.008
+
+    thresh_map = np.empty((wh, ww), dtype=np.float32)
+    for r_i in range(grid_n):
+        y0 = r_i * ch
+        y1 = wh if r_i == grid_n - 1 else (r_i + 1) * ch
+        for c_i in range(grid_n):
+            x0 = c_i * cw
+            x1 = ww if c_i == grid_n - 1 else (c_i + 1) * cw
+            cell = dog[y0:y1, x0:x1]
+            m = float(np.median(cell[::2, ::2]))
+            mad = float(np.median(np.abs(cell[::2, ::2] - m)))
+            sig = max(1.4826 * mad, 1e-5)
+            thresh_map[y0:y1, x0:x1] = m + max(4.0 * sig, min_thresh)
+
+    mask = (dog > thresh_map).astype(np.uint8)
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+
+    cell_buckets: Dict[Tuple[int, int], List[Tuple[float, float, float]]] = defaultdict(list)
+    for lbl in range(1, n_lbl):
         x0 = int(stats[lbl, cv2.CC_STAT_LEFT])
         y0 = int(stats[lbl, cv2.CC_STAT_TOP])
         bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
         bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
         area = int(stats[lbl, cv2.CC_STAT_AREA])
-        if area < 4 or area > 900:
+        if area < 3 or area > 280:
             continue
-        if x0 <= 1 or y0 <= 1 or x0 + bw >= w - 1 or y0 + bh >= h - 1:
+        if x0 <= 2 or y0 <= 2 or x0 + bw >= ww - 2 or y0 + bh >= wh - 2:
             continue
-        aspect = max(bw, bh) / float(max(1, min(bw, bh)))
-        if aspect > 2.4:
+        if max(bw, bh) / float(max(1, min(bw, bh))) > 3.2:
+            continue
+
+        cy_i = min(wh - 1, y0 + bh // 2)
+        cx_i = min(ww - 1, x0 + bw // 2)
+        if grad_mag is not None and grad_mag[cy_i, cx_i] > grad_lim:
             continue
 
         patch_lbl = labels[y0 : y0 + bh, x0 : x0 + bw]
-        patch_res = residual[y0 : y0 + bh, x0 : x0 + bw]
-        ys_idx, xs_idx = np.where(patch_lbl == lbl)
-        vals = np.maximum(0.0, patch_res[ys_idx, xs_idx] - med)
+        patch_dog = dog[y0 : y0 + bh, x0 : x0 + bw]
+        ys_i, xs_i = np.where(patch_lbl == lbl)
+        vals = np.maximum(0.0, patch_dog[ys_i, xs_i])
         flux = float(np.sum(vals))
-        if flux <= 0.0:
+        peak = float(np.max(vals))
+        if flux <= 0.0 or peak < min_peak:
             continue
-        cx = x0 + float(np.sum(xs_idx * vals) / flux)
-        cy = y0 + float(np.sum(ys_idx * vals) / flux)
-        stars.append((cx, cy, flux))
+        if area > 40 and peak / max(flux / float(area), 1e-6) < 1.65:
+            continue
 
+        cx = (x0 + float(np.sum(xs_i * vals) / flux)) / ds
+        cy = (y0 + float(np.sum(ys_i * vals) / flux)) / ds
+        gx_cell = min(grid_n - 1, int(cx_i / cw))
+        gy_cell = min(grid_n - 1, int(cy_i / ch))
+        cell_buckets[(gx_cell, gy_cell)].append((cx, cy, flux))
+
+    stars: List[Tuple[float, float, float]] = []
+    for lst in cell_buckets.values():
+        lst.sort(key=lambda t: t[2], reverse=True)
+        stars.extend(lst[:8])
     stars.sort(key=lambda t: t[2], reverse=True)
     if not stars:
         return np.zeros((0, 3), dtype=np.float64)
@@ -157,8 +240,7 @@ def _cone_query_stars(ra0_deg: float, dec0_deg: float, radius_deg: float, limit:
     dist_deg = np.rad2deg(np.arccos(cos_dist))
 
     mask = dist_deg <= radius_deg
-    filtered = arr[mask]
-    return filtered[:limit]
+    return arr[mask][:limit]
 
 
 def _gnomonic_project(ra_deg: np.ndarray, dec_deg: np.ndarray, ra0_deg: float, dec0_deg: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -179,377 +261,496 @@ def _gnomonic_project(ra_deg: np.ndarray, dec_deg: np.ndarray, ra0_deg: float, d
     return xi, eta
 
 
-def _build_triangle_descriptors(pts: np.ndarray, max_pts: int, min_side: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Builds triangle descriptors for points shape (M, 2):
-      features: (K, 2) -> [d_mid/d_max, d_min/d_max]
-      verts:    (K, 3) -> [v0, v1, v2] canonical vertex indices (v0 opp min, v1 opp mid, v2 opp max)
-      meta:     (K, 2) -> [d_max, handedness]
-    """
-    n = min(len(pts), max_pts)
-    if n < 3:
-        return np.zeros((0, 2)), np.zeros((0, 3), dtype=np.int32), np.zeros((0, 2))
+def _radec_to_vec(ra_deg: np.ndarray, dec_deg: np.ndarray) -> np.ndarray:
+    ra = np.deg2rad(ra_deg)
+    dec = np.deg2rad(dec_deg)
+    cd = np.cos(dec)
+    return np.column_stack([cd * np.cos(ra), cd * np.sin(ra), np.sin(dec)])
 
-    feats: List[Tuple[float, float]] = []
-    verts: List[Tuple[int, int, int]] = []
-    meta: List[Tuple[float, float]] = []
 
-    for a in range(n):
-        ax, ay = pts[a, 0], pts[a, 1]
-        for b in range(a + 1, n):
-            bx, by = pts[b, 0], pts[b, 1]
-            dab = math.hypot(bx - ax, by - ay)
-            if dab < min_side:
+def _select_distributed_stars(cat_vecs: np.ndarray, max_per_cell: int, n_cells: int) -> np.ndarray:
+    """Selects brightest stars uniformly distributed across Fibonacci sphere cells."""
+    golden = (1.0 + math.sqrt(5.0)) / 2.0
+    centers = []
+    for i in range(n_cells):
+        z = 1.0 - 2.0 * (i + 0.5) / n_cells
+        dec = math.asin(max(-1.0, min(1.0, z)))
+        ra = (2.0 * math.pi * i / golden) % (2.0 * math.pi)
+        centers.append([math.cos(dec) * math.cos(ra), math.cos(dec) * math.sin(ra), math.sin(dec)])
+    _, cell_ids = cKDTree(np.array(centers)).query(cat_vecs)
+    counts: Dict[int, int] = defaultdict(int)
+    chosen: List[int] = []
+    for idx, cid in enumerate(cell_ids):
+        cid_i = int(cid)
+        if counts[cid_i] < max_per_cell:
+            counts[cid_i] += 1
+            chosen.append(idx)
+    return np.array(chosen, dtype=np.int32)
+
+
+def _quad_descriptor_3d(v4: np.ndarray) -> Optional[Tuple[np.ndarray, float]]:
+    dots = np.clip(v4 @ v4.T, -1.0, 1.0)
+    angs = np.arccos(dots)
+    e = np.array([angs[0, 1], angs[0, 2], angs[0, 3], angs[1, 2], angs[1, 3], angs[2, 3]], dtype=np.float64)
+    e.sort()
+    if e[5] < 1e-6 or e[0] < 0.08 * e[5]:
+        return None
+    return (e[:5] / e[5]).astype(np.float32), float(np.rad2deg(e[5]))
+
+
+def _build_sky_quad_index(cat_vecs: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    feats: List[np.ndarray] = []
+    quads: List[Tuple[int, int, int, int]] = []
+    diams: List[float] = []
+    seen: set[Tuple[int, int, int, int]] = set()
+
+    bands = [
+        (32, 9, 10.0, 58.0, 10),
+        (100, 9, 5.0, 30.0, 10),
+        (260, 8, 2.0, 16.0, 9),
+    ]
+    n_total = len(cat_vecs)
+    for n_cells, mpc, dmin, dmax, kn in bands:
+        sel = _select_distributed_stars(cat_vecs, mpc, n_cells) if n_total > 400 else np.arange(n_total, dtype=np.int32)
+        if len(sel) < 4:
+            continue
+        sub_v = cat_vecs[sel]
+        st = cKDTree(sub_v)
+        max_chord = 2.0 * math.sin(math.radians(dmax * 0.5))
+        for i in range(len(sel)):
+            dists, nbs = st.query(sub_v[i], k=min(kn, len(sel)), distance_upper_bound=max_chord)
+            valid_nbs = [int(n) for d, n in zip(np.atleast_1d(dists), np.atleast_1d(nbs)) if np.isfinite(d) and int(n) != i]
+            m = min(len(valid_nbs), 7)
+            if m < 3:
                 continue
-            for c in range(b + 1, n):
-                cx, cy = pts[c, 0], pts[c, 1]
-                dbc = math.hypot(cx - bx, cy - by)
-                dca = math.hypot(ax - cx, ay - cy)
-                if dbc < min_side or dca < min_side:
-                    continue
-
-                # Edges with opposite vertex index
-                e = sorted([(dbc, a), (dca, b), (dab, c)], key=lambda x: x[0])
-                d_min, v0 = e[0]
-                d_mid, v1 = e[1]
-                d_max, v2 = e[2]
-
-                # Exclude nearly degenerate collinear triangles
-                p0, p1, p2 = pts[v0], pts[v1], pts[v2]
-                cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
-                if abs(cross) < 0.08 * d_max * d_min:
-                    continue
-
-                feats.append((d_mid / d_max, d_min / d_max))
-                verts.append((v0, v1, v2))
-                meta.append((d_max, 1.0 if cross >= 0 else -1.0))
+            for a in range(m):
+                for b in range(a + 1, m):
+                    for c in range(b + 1, m):
+                        q = tuple(sorted((int(sel[i]), int(sel[valid_nbs[a]]), int(sel[valid_nbs[b]]), int(sel[valid_nbs[c]]))))
+                        if q in seen:
+                            continue
+                        seen.add(q)
+                        res = _quad_descriptor_3d(cat_vecs[list(q)])
+                        if res is None:
+                            continue
+                        f5, diam = res
+                        if diam < dmin or diam > dmax:
+                            continue
+                        feats.append(f5)
+                        quads.append(q)
+                        diams.append(diam)
 
     if not feats:
-        return np.zeros((0, 2)), np.zeros((0, 3), dtype=np.int32), np.zeros((0, 2))
-
+        return np.zeros((0, 5), dtype=np.float32), np.zeros((0, 4), dtype=np.int32), np.zeros((0,), dtype=np.float32)
     return (
-        np.array(feats, dtype=np.float64),
-        np.array(verts, dtype=np.int32),
-        np.array(meta, dtype=np.float64),
+        np.array(feats, dtype=np.float32),
+        np.array(quads, dtype=np.int32),
+        np.array(diams, dtype=np.float32),
     )
 
 
-def _solve_cone_patch(
-    img_stars: np.ndarray,
-    img_tris: Tuple[np.ndarray, np.ndarray, np.ndarray],
+def _get_sky_index() -> Dict[str, Any]:
+    """Loads or builds the all-sky star catalog & 5D quad index with disk + memory caching."""
+    global _CACHED_INDEX
+    db_path = config.STAR_CATALOG_DB
+    db_mtime = db_path.stat().st_mtime if db_path.exists() else 0.0
+
+    with _INDEX_LOCK:
+        if _CACHED_INDEX is not None and _CACHED_INDEX.get("db_mtime") == db_mtime:
+            return _CACHED_INDEX
+
+        conn = sqlite3.connect(str(db_path))
+        cur = conn.cursor()
+        cur.execute("SELECT ra_deg, dec_deg, vmag FROM stars ORDER BY vmag ASC")
+        rows = cur.fetchall()
+        conn.close()
+
+        cat_arr = np.array(rows, dtype=np.float64) if rows else np.zeros((0, 3), dtype=np.float64)
+        cat_count = len(cat_arr)
+        cat_vecs = _radec_to_vec(cat_arr[:, 0], cat_arr[:, 1]) if cat_count else np.zeros((0, 3), dtype=np.float64)
+        cat_vec_tree = cKDTree(cat_vecs) if cat_count else None
+
+        q_feats = q_ids = q_diams = None
+        cache_path = config.QUAD_INDEX_PATH
+        if cache_path.exists():
+            try:
+                with np.load(cache_path) as data:
+                    if int(data["cat_count"]) == cat_count:
+                        q_feats = data["q_feats"].astype(np.float32)
+                        q_ids = data["q_ids"].astype(np.int32)
+                        q_diams = data["q_diams"].astype(np.float32)
+            except Exception:
+                q_feats = None
+
+        if q_feats is None:
+            q_feats, q_ids, q_diams = _build_sky_quad_index(cat_vecs)
+            if cat_count > 0:
+                try:
+                    np.savez(cache_path, cat_count=cat_count, q_feats=q_feats, q_ids=q_ids, q_diams=q_diams)
+                except Exception:
+                    pass
+
+        q_centers = np.mean(cat_vecs[q_ids], axis=1) if len(q_ids) else np.zeros((0, 3), dtype=np.float64)
+        if len(q_centers):
+            norms = np.linalg.norm(q_centers, axis=1, keepdims=True)
+            q_centers = q_centers / np.maximum(norms, 1e-8)
+
+        _CACHED_INDEX = {
+            "db_mtime": db_mtime,
+            "cat_arr": cat_arr,
+            "cat_vecs": cat_vecs,
+            "cat_vec_tree": cat_vec_tree,
+            "q_feats": q_feats,
+            "q_ids": q_ids,
+            "q_diams": q_diams,
+            "q_centers": q_centers,
+            "q_tree": cKDTree(q_feats) if len(q_feats) else None,
+        }
+        return _CACHED_INDEX
+
+
+def _quad_orientations(pts: np.ndarray) -> List[List[int]]:
+    """Returns the 4 canonical vertex orderings anchored by the longest pair."""
+    dmat = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=-1)
+    i_max, j_max = np.unravel_index(np.argmax(dmat), (4, 4))
+    others = [k for k in range(4) if k != i_max and k != j_max]
+    o1, o2 = others[0], others[1]
+    return [
+        [int(i_max), int(j_max), o1, o2],
+        [int(i_max), int(j_max), o2, o1],
+        [int(j_max), int(i_max), o1, o2],
+        [int(j_max), int(i_max), o2, o1],
+    ]
+
+
+def _build_image_quads(stars: np.ndarray, img_w: int, img_h: int) -> List[Tuple[int, Tuple[int, int, int, int], np.ndarray, float]]:
+    img_xy = stars[:, :2]
+    img_quads: List[Tuple[int, Tuple[int, int, int, int], np.ndarray, float]] = []
+    seen_iq: set[Tuple[int, int, int, int]] = set()
+    min_side = max(12.0, 0.020 * min(img_w, img_h))
+
+    for n_tier, k_nb in ((20, 11), (48, 9), (90, 8)):
+        n_t = min(len(stars), n_tier)
+        if n_t < 4:
+            continue
+        pts_t = img_xy[:n_t]
+        st = cKDTree(pts_t)
+        for i in range(n_t):
+            _, nbs = st.query(pts_t[i], k=min(k_nb, n_t))
+            nb_list = [int(n) for n in np.atleast_1d(nbs) if int(n) != i][:7]
+            m = len(nb_list)
+            for a in range(m):
+                for b in range(a + 1, m):
+                    for c in range(b + 1, m):
+                        q = tuple(sorted((i, nb_list[a], nb_list[b], nb_list[c])))
+                        if q in seen_iq:
+                            continue
+                        seen_iq.add(q)
+                        p4 = img_xy[list(q)]
+                        dm = np.linalg.norm(p4[:, None, :] - p4[None, :, :], axis=-1)
+                        e = np.sort([dm[0, 1], dm[0, 2], dm[0, 3], dm[1, 2], dm[1, 3], dm[2, 3]])
+                        if e[5] < 1e-6 or e[0] < max(min_side, 0.08 * e[5]):
+                            continue
+                        f5 = (e[:5] / e[5]).astype(np.float32)
+                        img_quads.append((sum(q), q, f5, float(e[5])))
+
+    img_quads.sort(key=lambda x: x[0])
+    return img_quads[:5500]
+
+
+def _solve_with_quads(
+    stars: np.ndarray,
     img_w: int,
     img_h: int,
-    cone_ra: float,
-    cone_dec: float,
-    cone_radius_deg: float,
-    expected_scale_arcsec: Optional[float],
+    sky: Dict[str, Any],
+    cone_center_vec: Optional[np.ndarray] = None,
+    cone_cos_min: float = -1.0,
+    scale_hint_arcsec: Optional[float] = None,
 ) -> Optional[Tuple[TanSipWcs, int, float]]:
-    cat_stars = _cone_query_stars(cone_ra, cone_dec, cone_radius_deg, limit=85)
-    if len(cat_stars) < 5:
+    q_tree = sky["q_tree"]
+    if q_tree is None or sky["cat_vec_tree"] is None:
         return None
 
-    xi, eta = _gnomonic_project(cat_stars[:, 0], cat_stars[:, 1], cone_ra, cone_dec)
-    cat_xy = np.column_stack([xi, eta])
-
-    cat_feats, cat_verts, cat_meta = _build_triangle_descriptors(cat_xy, max_pts=32, min_side=0.35)
-    if len(cat_feats) == 0:
+    img_quads = _build_image_quads(stars, img_w, img_h)
+    if not img_quads:
         return None
 
-    img_feats, img_verts, img_meta = img_tris
-    if len(img_feats) == 0:
-        return None
+    cat_arr = sky["cat_arr"]
+    cat_vecs = sky["cat_vecs"]
+    cat_vec_tree = sky["cat_vec_tree"]
+    q_ids = sky["q_ids"]
+    q_diams = sky["q_diams"]
+    q_centers = sky["q_centers"]
 
-    tree = cKDTree(cat_feats)
-    tol = 0.018
-    neighbors = tree.query_ball_point(img_feats, r=tol)
+    img_xy = stars[:, :2]
+    img_tree = cKDTree(img_xy)
+    crpix_x, crpix_y = img_w * 0.5, img_h * 0.5
+    max_dim = float(max(img_w, img_h))
+    res_scale = max(1.0, max_dim / 1280.0)
 
-    img_xy = img_stars[:, :2]
-    all_cat_ra = cat_stars[:, 0]
-    all_cat_dec = cat_stars[:, 1]
-    crpix_x = img_w * 0.5
-    crpix_y = img_h * 0.5
+    feats_arr = np.array([x[2] for x in img_quads], dtype=np.float32)
+    all_cands = q_tree.query_ball_point(feats_arr, r=0.019)
 
-    # Accumulate vertex-pair votes grouped by log(scale) bin so unrelated scales never pollute votes
-    from collections import defaultdict
-    scale_votes: Dict[int, np.ndarray] = {}
-    scale_pairs: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
-    n_img_use = int(np.max(img_verts)) + 1
-    n_cat_use = int(np.max(cat_verts)) + 1
+    best_verified: Optional[Tuple[float, TanSipWcs, int, float]] = None
 
-    for i_idx, cand_list in enumerate(neighbors):
-        if not cand_list:
+    for idx_q, cands in enumerate(all_cands):
+        if not cands:
             continue
-        iv0, iv1, iv2 = img_verts[i_idx]
-        d_img = img_meta[i_idx, 0]
-        for c_idx in cand_list:
-            d_cat = cat_meta[c_idx, 0]
-            cand_scale = (d_cat * 3600.0) / d_img
-            if expected_scale_arcsec is not None:
-                if cand_scale < expected_scale_arcsec * 0.60 or cand_scale > expected_scale_arcsec * 1.40:
+        _, q_img, _, d_img_px = img_quads[idx_q]
+
+        filtered_cands: List[int] = []
+        for cid in cands:
+            if cone_center_vec is not None:
+                if float(np.dot(q_centers[cid], cone_center_vec)) < cone_cos_min:
                     continue
+            if scale_hint_arcsec is not None:
+                cand_scale = (float(q_diams[cid]) * 3600.0) / d_img_px
+                if cand_scale < scale_hint_arcsec * 0.55 or cand_scale > scale_hint_arcsec * 1.45:
+                    continue
+            filtered_cands.append(int(cid))
+            if len(filtered_cands) >= 8:
+                break
+
+        if not filtered_cands:
+            continue
+
+        p4 = img_xy[list(q_img)]
+        p4_ord0 = p4[_quad_orientations(p4)[0]]
+        A = np.column_stack([p4_ord0 - np.array([crpix_x, crpix_y]), np.ones(4)])
+        A_pinv = np.linalg.pinv(A)
+
+        for cid in filtered_cands:
+            c4_ids = q_ids[cid]
+            v4 = cat_vecs[c4_ids]
+            mean_v = np.mean(v4, axis=0)
+            mean_v /= max(float(np.linalg.norm(mean_v)), 1e-8)
+            c_dec = math.degrees(math.asin(max(-1.0, min(1.0, float(mean_v[2])))))
+            c_ra = math.degrees(math.atan2(float(mean_v[1]), float(mean_v[0]))) % 360.0
+            xi, eta = _gnomonic_project(cat_arr[c4_ids, 0], cat_arr[c4_ids, 1], c_ra, c_dec)
+            q4 = np.column_stack([xi, eta])
+
+            matched_wc: Optional[TanSipWcs] = None
+            for perm in _quad_orientations(q4):
+                q4_o = q4[perm]
+                sol_xi = A_pinv @ q4_o[:, 0]
+                sol_eta = A_pinv @ q4_o[:, 1]
+                cd = np.array([[sol_xi[0], sol_xi[1]], [sol_eta[0], sol_eta[1]]], dtype=np.float64)
+                n1 = float(np.linalg.norm(cd[:, 0]))
+                n2 = float(np.linalg.norm(cd[:, 1]))
+                if n1 < 1e-6 or n2 < 1e-6:
+                    continue
+                if max(n1, n2) / min(n1, n2) > 1.15 or abs(float(np.dot(cd[:, 0], cd[:, 1])) / (n1 * n2)) > 0.15:
+                    continue
+                err4 = np.hypot(A @ sol_xi - q4_o[:, 0], A @ sol_eta - q4_o[:, 1]) / max(n1, n2)
+                if float(np.max(err4)) > 10.0 * res_scale:
+                    continue
+                off = np.linalg.solve(cd, np.array([sol_xi[2], sol_eta[2]]))
+                wc = TanSipWcs(c_ra, c_dec, float(crpix_x - off[0]), float(crpix_y - off[1]), cd, img_w, img_h)
+                fov_h, fov_v = wc.fov_deg
+                if 3.0 <= fov_h <= 145.0 and 3.0 <= fov_v <= 145.0:
+                    matched_wc = wc
+                    break
+
+            if matched_wc is None:
+                continue
+
+            wc = matched_wc
+            fov_h, fov_v = wc.fov_deg
+            rc_ra, rc_dec = wc.pixel_to_world(crpix_x, crpix_y)
+            rc_ra_f, rc_dec_f = float(rc_ra), float(rc_dec)
+            rc_vec = _radec_to_vec(np.array([rc_ra_f]), np.array([rc_dec_f]))[0]
+            rad_deg = min(82.0, 0.55 * math.hypot(fov_h, fov_v) + 4.0)
+            chord = 2.0 * math.sin(math.radians(rad_deg * 0.5))
+            near_idx = cat_vec_tree.query_ball_point(rc_vec, r=chord)
+            if len(near_idx) < 6:
+                continue
+            near_idx.sort()
+            near_fast = near_idx[:140]
+            px, py = wc.world_to_pixel(cat_arr[near_fast, 0], cat_arr[near_fast, 1])
+            ib = np.isfinite(px) & (px >= 0) & (px < img_w) & (py >= 0) & (py < img_h)
+            n_cat_in = int(np.sum(ib))
+            if n_cat_in < 6:
+                continue
+
+            ver_tol = 18.0 * res_scale
+            dists, _ = img_tree.query(np.column_stack([px[ib], py[ib]]), distance_upper_bound=ver_tol)
+            n_in = int(np.sum(np.isfinite(dists)))
+            min_fast = 6 if n_cat_in < 20 else 8
+            p_hit = min(0.5, len(img_xy) * math.pi * (ver_tol ** 2) / float(img_w * img_h))
+            p_false = float(binom.sf(n_in - 1, n_cat_in, p_hit))
+            if p_false > 1e-4 or n_in < min_fast:
+                continue
+
+            # Recenter WCS to exact optical center (crpix_x, crpix_y)
+            pts_x = np.array([crpix_x - 1.0, crpix_x + 1.0, crpix_x, crpix_x], dtype=np.float64)
+            pts_y = np.array([crpix_y, crpix_y, crpix_y - 1.0, crpix_y + 1.0], dtype=np.float64)
+            p_ra, p_dec = wc.pixel_to_world(pts_x, pts_y)
+            p_xi, p_eta = _gnomonic_project(p_ra, p_dec, rc_ra_f, rc_dec_f)
+            cd_c = np.array([
+                [0.5 * (p_xi[1] - p_xi[0]), 0.5 * (p_xi[3] - p_xi[2])],
+                [0.5 * (p_eta[1] - p_eta[0]), 0.5 * (p_eta[3] - p_eta[2])],
+            ], dtype=np.float64)
+            best_wcs = TanSipWcs(rc_ra_f, rc_dec_f, crpix_x, crpix_y, cd_c, img_w, img_h)
+
+            near_all = near_idx[:450]
+            r_ra_all, r_dec_all = cat_arr[near_all, 0], cat_arr[near_all, 1]
+            for ptol in (28.0 * res_scale, 14.0 * res_scale, 7.0 * res_scale):
+                pxp, pyp = best_wcs.world_to_pixel(r_ra_all, r_dec_all)
+                v = np.isfinite(pxp) & (pxp >= -20) & (pxp < img_w + 20) & (pyp >= -20) & (pyp < img_h + 20)
+                if np.sum(v) < 6:
+                    break
+                v_i = np.where(v)[0]
+                ct = cKDTree(np.column_stack([pxp[v], pyp[v]]))
+                ds_, nc_ = ct.query(img_xy, distance_upper_bound=ptol)
+                mi = np.isfinite(ds_)
+                if np.sum(mi) < 6:
+                    break
+                ox, oy = img_xy[mi, 0], img_xy[mi, 1]
+                mc = v_i[nc_[mi]]
+                rra, rdec = r_ra_all[mc], r_dec_all[mc]
+                x0 = np.array([
+                    best_wcs.crval_ra, best_wcs.crval_dec,
+                    best_wcs.cd[0, 0], best_wcs.cd[0, 1],
+                    best_wcs.cd[1, 0], best_wcs.cd[1, 1],
+                ], dtype=np.float64)
+
+                def resid(p: np.ndarray) -> np.ndarray:
+                    w_ = TanSipWcs(
+                        float(p[0] % 360.0),
+                        float(np.clip(p[1], -89.999, 89.999)),
+                        crpix_x, crpix_y,
+                        np.array([[p[2], p[3]], [p[4], p[5]]], dtype=np.float64),
+                        img_w, img_h,
+                    )
+                    px_, py_ = w_.world_to_pixel(rra, rdec)
+                    return np.concatenate([
+                        np.where(np.isfinite(px_), px_ - ox, 500.0),
+                        np.where(np.isfinite(py_), py_ - oy, 500.0),
+                    ])
+
+                opt = least_squares(resid, x0, method="lm", max_nfev=60)
+                p = opt.x
+                best_wcs = TanSipWcs(
+                    float(p[0] % 360.0),
+                    float(np.clip(p[1], -89.999, 89.999)),
+                    crpix_x, crpix_y,
+                    np.array([[p[2], p[3]], [p[4], p[5]]], dtype=np.float64),
+                    img_w, img_h,
+                )
+
+            # Final 1-to-1 match + validated 3rd/2nd-order SIP distortion fit
+            pxp, pyp = best_wcs.world_to_pixel(r_ra_all, r_dec_all)
+            v = np.isfinite(pxp) & (pxp >= 0) & (pxp < img_w) & (pyp >= 0) & (pyp < img_h)
+            n_cat_fin = int(np.sum(v))
+            if n_cat_fin < 6:
+                continue
+            v_i = np.where(v)[0]
+            ct = cKDTree(np.column_stack([pxp[v], pyp[v]]))
+            fin_tol = 10.0 * res_scale
+            ds_, nc_ = ct.query(img_xy, distance_upper_bound=fin_tol)
+            mi = np.isfinite(ds_)
+
+            best_for_cat: Dict[int, Tuple[float, int]] = {}
+            for ii in np.where(mi)[0]:
+                ci = int(v_i[nc_[ii]])
+                if ci not in best_for_cat or float(ds_[ii]) < best_for_cat[ci][0]:
+                    best_for_cat[ci] = (float(ds_[ii]), int(ii))
+
+            min_fin = 6 if n_cat_fin < 20 else 8
+            if len(best_for_cat) < min_fin:
+                continue
+
+            cis = np.array(list(best_for_cat.keys()), dtype=np.int32)
+            iis = np.array([best_for_cat[int(k)][1] for k in cis], dtype=np.int32)
+            ox, oy = img_xy[iis, 0], img_xy[iis, 1]
+            rra, rdec = r_ra_all[cis], r_dec_all[cis]
+
+            sip_wcs = fit_sip_distortion(best_wcs, ox, oy, rra, rdec)
+            px_sip, py_sip = sip_wcs.world_to_pixel(rra, rdec)
+            err_px = np.hypot(px_sip - ox, py_sip - oy)
+            finite_err = np.isfinite(err_px)
+            if int(np.sum(finite_err)) < min_fin:
+                continue
+            err_px = err_px[finite_err]
+
+            med_err = float(np.median(err_px))
+            clean = err_px <= max(2.5 * med_err, 0.35 * res_scale)
+            if int(np.sum(clean)) >= min_fin:
+                err_clean = err_px[clean]
             else:
-                if cand_scale < 8.0 or cand_scale > 650.0:
-                    continue
-            s_bin = int(round(math.log(cand_scale) / 0.18))
-            vmat = scale_votes.get(s_bin)
-            if vmat is None:
-                vmat = np.zeros((n_img_use, n_cat_use), dtype=np.int32)
-                scale_votes[s_bin] = vmat
-            cv0, cv1, cv2 = cat_verts[c_idx]
-            vmat[iv0, cv0] += 1
-            vmat[iv1, cv1] += 1
-            vmat[iv2, cv2] += 1
-            scale_pairs[s_bin].append((i_idx, c_idx))
+                err_clean = err_px
+            n_clean = len(err_clean)
+            rms_px = float(np.sqrt(np.mean(err_clean ** 2)))
+            rms_arcsec = rms_px * sip_wcs.pixel_scale_arcsec
 
-    if not scale_pairs:
-        return None
+            p_hit_fin = min(0.5, len(img_xy) * math.pi * (max(rms_px * 2.5, 2.0) ** 2) / float(img_w * img_h))
+            log_pf = float(binom.logsf(n_clean - 1, n_cat_fin, p_hit_fin))
 
-    # Rank scale bins by peak vertex votes, and evaluate top voted triangles from top bins
-    top_bins = sorted(scale_votes.keys(), key=lambda b: int(np.max(scale_votes[b])), reverse=True)[:5]
-    ranked: List[Tuple[int, int, int]] = []
-    for s_bin in top_bins:
-        vmat = scale_votes[s_bin]
-        bin_ranked: List[Tuple[int, int, int]] = []
-        for i_idx, c_idx in scale_pairs[s_bin]:
-            iv0, iv1, iv2 = img_verts[i_idx]
-            cv0, cv1, cv2 = cat_verts[c_idx]
-            score = int(vmat[iv0, cv0] + vmat[iv1, cv1] + vmat[iv2, cv2])
-            if score >= 3:
-                bin_ranked.append((score, i_idx, c_idx))
-        bin_ranked.sort(key=lambda x: x[0], reverse=True)
-        ranked.extend(bin_ranked[:30])
-    ranked.sort(key=lambda x: x[0], reverse=True)
+            if log_pf < -30.0 and rms_px < 2.2 * res_scale:
+                return sip_wcs, n_clean, rms_arcsec
+            if log_pf < -14.0 and rms_px < 2.5 * res_scale:
+                if best_verified is None or log_pf < best_verified[0]:
+                    best_verified = (log_pf, sip_wcs, n_clean, rms_arcsec)
 
-    best_inliers = 0
-    best_wcs: Optional[TanSipWcs] = None
-    best_rms = 9999.0
-
-    for _, i_idx, c_idx in ranked[:120]:
-        iv0, iv1, iv2 = img_verts[i_idx]
-        cv0, cv1, cv2 = cat_verts[c_idx]
-        p_src = img_xy[[iv0, iv1, iv2]]
-        q_dst = cat_xy[[cv0, cv1, cv2]]
-
-        A_mat = np.column_stack([p_src - np.array([crpix_x, crpix_y]), np.ones(3)])
-        if abs(np.linalg.det(A_mat)) < 1e-3:
-            continue
-        sol_xi = np.linalg.solve(A_mat, q_dst[:, 0])
-        sol_eta = np.linalg.solve(A_mat, q_dst[:, 1])
-
-        cd_cand = np.array([[sol_xi[0], sol_xi[1]], [sol_eta[0], sol_eta[1]]], dtype=np.float64)
-        col1 = cd_cand[:, 0]
-        col2 = cd_cand[:, 1]
-        n1 = np.linalg.norm(col1)
-        n2 = np.linalg.norm(col2)
-        if n1 < 1e-6 or n2 < 1e-6:
-            continue
-        aspect = max(n1, n2) / min(n1, n2)
-        cos_ang = abs(float(np.dot(col1, col2)) / (n1 * n2))
-        if aspect > 1.15 or cos_ang > 0.15:
-            continue
-
-        # Keep hypothesis in the patch tangent plane (avoid meridian convergence error before refinement)
-        offset_px = np.linalg.solve(cd_cand, np.array([sol_xi[2], sol_eta[2]], dtype=np.float64))
-        wcs_cand = TanSipWcs(
-            crval_ra=cone_ra,
-            crval_dec=cone_dec,
-            crpix_x=float(crpix_x - offset_px[0]),
-            crpix_y=float(crpix_y - offset_px[1]),
-            cd=cd_cand,
-            image_width=img_w,
-            image_height=img_h,
-        )
-
-        pred_x, pred_y = wcs_cand.world_to_pixel(all_cat_ra, all_cat_dec)
-        in_bounds = (
-            np.isfinite(pred_x)
-            & (pred_x >= 0) & (pred_x < img_w)
-            & (pred_y >= 0) & (pred_y < img_h)
-        )
-        if np.sum(in_bounds) < 5:
-            continue
-
-        cat_px = np.column_stack([pred_x[in_bounds], pred_y[in_bounds]])
-        img_tree = cKDTree(img_xy)
-        dists, _ = img_tree.query(cat_px, distance_upper_bound=22.0)
-        matched = np.isfinite(dists)
-        n_inliers = int(np.sum(matched))
-        if n_inliers > best_inliers:
-            best_inliers = n_inliers
-            best_wcs = wcs_cand
-            best_rms = float(np.sqrt(np.mean(dists[matched] ** 2))) * wcs_cand.pixel_scale_arcsec
-
-        if best_inliers >= 16:
-            break
-
-    if best_wcs is None or best_inliers < 5:
-        return None
-
-    # Recenter CRVAL/CRPIX/CD to the exact optical image center (crpix_x, crpix_y) before LM refinement
-    c_ra, c_dec = best_wcs.pixel_to_world(crpix_x, crpix_y)
-    c_ra, c_dec = float(c_ra), float(c_dec)
-    pts_x = np.array([crpix_x - 1.0, crpix_x + 1.0, crpix_x, crpix_x], dtype=np.float64)
-    pts_y = np.array([crpix_y, crpix_y, crpix_y - 1.0, crpix_y + 1.0], dtype=np.float64)
-    p_ra, p_dec = best_wcs.pixel_to_world(pts_x, pts_y)
-    p_xi, p_eta = _gnomonic_project(p_ra, p_dec, c_ra, c_dec)
-    cd_centered = np.array([
-        [0.5 * (p_xi[1] - p_xi[0]), 0.5 * (p_xi[3] - p_xi[2])],
-        [0.5 * (p_eta[1] - p_eta[0]), 0.5 * (p_eta[3] - p_eta[2])],
-    ], dtype=np.float64)
-    best_wcs = TanSipWcs(
-        crval_ra=c_ra,
-        crval_dec=c_dec,
-        crpix_x=crpix_x,
-        crpix_y=crpix_y,
-        cd=cd_centered,
-        image_width=img_w,
-        image_height=img_h,
-    )
-
-    # Non-linear least squares refinement on TAN parameters (CRVAL + CD)
-    cat_tree_px: Optional[cKDTree] = None
-    for pass_tol in (20.0, 8.0, 4.5):
-        px_pred, py_pred = best_wcs.world_to_pixel(all_cat_ra, all_cat_dec)
-        valid = np.isfinite(px_pred) & (px_pred >= -20) & (px_pred < img_w + 20) & (py_pred >= -20) & (py_pred < img_h + 20)
-        if np.sum(valid) < 5:
-            break
-        valid_cat_idx = np.where(valid)[0]
-        cat_tree_px = cKDTree(np.column_stack([px_pred[valid], py_pred[valid]]))
-        dists, nearest_cat = cat_tree_px.query(img_xy, distance_upper_bound=pass_tol)
-        m_img = np.isfinite(dists)
-        if np.sum(m_img) < 5:
-            break
-
-        obs_x = img_xy[m_img, 0]
-        obs_y = img_xy[m_img, 1]
-        matched_cat = valid_cat_idx[nearest_cat[m_img]]
-        ref_ra = all_cat_ra[matched_cat]
-        ref_dec = all_cat_dec[matched_cat]
-
-        x0 = np.array([
-            best_wcs.crval_ra,
-            best_wcs.crval_dec,
-            best_wcs.cd[0, 0],
-            best_wcs.cd[0, 1],
-            best_wcs.cd[1, 0],
-            best_wcs.cd[1, 1],
-        ], dtype=np.float64)
-
-        def residuals(p: np.ndarray) -> np.ndarray:
-            w = TanSipWcs(
-                crval_ra=p[0] % 360.0,
-                crval_dec=float(np.clip(p[1], -89.999, 89.999)),
-                crpix_x=crpix_x,
-                crpix_y=crpix_y,
-                cd=np.array([[p[2], p[3]], [p[4], p[5]]]),
-                image_width=img_w,
-                image_height=img_h,
-            )
-            px, py = w.world_to_pixel(ref_ra, ref_dec)
-            rx = np.where(np.isfinite(px), px - obs_x, 500.0)
-            ry = np.where(np.isfinite(py), py - obs_y, 500.0)
-            return np.concatenate([rx, ry])
-
-        opt = least_squares(residuals, x0, method="lm", max_nfev=80)
-        p = opt.x
-        best_wcs = TanSipWcs(
-            crval_ra=float(p[0] % 360.0),
-            crval_dec=float(np.clip(p[1], -89.999, 89.999)),
-            crpix_x=crpix_x,
-            crpix_y=crpix_y,
-            cd=np.array([[p[2], p[3]], [p[4], p[5]]]),
-            image_width=img_w,
-            image_height=img_h,
-        )
-
-    # Final match + optional 2nd-order SIP distortion fit
-    px_pred, py_pred = best_wcs.world_to_pixel(all_cat_ra, all_cat_dec)
-    valid = np.isfinite(px_pred) & (px_pred >= 0) & (px_pred < img_w) & (py_pred >= 0) & (py_pred < img_h)
-    if np.sum(valid) < 5:
-        return None
-    valid_cat_idx = np.where(valid)[0]
-    cat_tree_px = cKDTree(np.column_stack([px_pred[valid], py_pred[valid]]))
-    dists, nearest_cat = cat_tree_px.query(img_xy, distance_upper_bound=5.0)
-    m_img = np.isfinite(dists)
-    n_final = int(np.sum(m_img))
-    if n_final < 5:
-        return None
-
-    obs_x = img_xy[m_img, 0]
-    obs_y = img_xy[m_img, 1]
-    matched_cat = valid_cat_idx[nearest_cat[m_img]]
-    ref_ra = all_cat_ra[matched_cat]
-    ref_dec = all_cat_dec[matched_cat]
-
-    best_wcs = fit_sip_distortion(best_wcs, obs_x, obs_y, ref_ra, ref_dec)
-    px_sip, py_sip = best_wcs.world_to_pixel(ref_ra, ref_dec)
-    err_px = np.hypot(px_sip - obs_x, py_sip - obs_y)
-    err_px = err_px[np.isfinite(err_px)]
-    if len(err_px) == 0:
-        return None
-
-    rms_px = float(np.sqrt(np.mean(err_px ** 2)))
-    if rms_px > 2.8 or (n_final < 6 and rms_px > 1.5):
-        return None
-
-    rms_arcsec = rms_px * best_wcs.pixel_scale_arcsec
-    return best_wcs, n_final, rms_arcsec
-
-
-def _fibonacci_sky_patches(n_patches: int = 28) -> List[Tuple[float, float]]:
-    """Generates quasi-uniform patches covering the entire celestial sphere."""
-    golden = (1.0 + math.sqrt(5.0)) / 2.0
-    patches: List[Tuple[float, float]] = []
-    for i in range(n_patches):
-        z = 1.0 - 2.0 * (i + 0.5) / n_patches
-        dec = math.degrees(math.asin(max(-1.0, min(1.0, z))))
-        ra = ((360.0 * i / golden) % 360.0)
-        patches.append((ra, dec))
-    return patches
+    if best_verified is not None:
+        return best_verified[1], best_verified[2], best_verified[3]
+    return None
 
 
 def solve_plate(image_rgb: np.ndarray, telemetry: Optional[Dict[str, Any]] = None) -> SolveResult:
     """
     Solves astrometry for an RGB image:
       1. Guided search around telemetry Alt-Az->(RA,Dec) if telemetry is available.
-      2. Blind fallback over visible hemisphere / all-sky Fibonacci patches if guided fails or telemetry absent.
+      2. All-sky 5D quad blind fallback (automatically retrying without gradient mask if needed).
     """
     h, w = image_rgb.shape[:2]
-    stars = extract_stars(image_rgb, max_stars=85)
-    n_det = len(stars)
-    if n_det < 5:
-        return SolveResult(
-            success=False,
-            solve_mode="FAILED",
-            detected_stars=n_det,
-            error_message=f"Poucas estrelas detectadas ({n_det} < 5) para plate solving.",
-        )
-
-    img_tris = _build_triangle_descriptors(stars[:, :2], max_pts=35, min_side=max(12.0, 0.015 * min(w, h)))
-    if len(img_tris[0]) == 0:
-        return SolveResult(
-            success=False,
-            solve_mode="FAILED",
-            detected_stars=n_det,
-            error_message="Não foi possível formar triângulos estelares válidos.",
-        )
-
+    sky = _get_sky_index()
     est = estimate_pointing_and_scale(telemetry, w, h) if telemetry else None
 
-    # --- Phase 1: Guided Search ---
-    if est is not None:
-        ra0 = est["ra_est_deg"]
-        dec0 = est["dec_est_deg"]
-        scale_est = est["arcsec_per_px"]
-        half_fov = 0.5 * math.hypot(est["fov_h_deg"], est["fov_v_deg"])
-        cone_r = min(70.0, max(30.0, half_fov + 25.0))
+    last_n_det = 0
+    for grad_filter in (True, False):
+        stars = extract_stars(image_rgb, max_stars=260, grad_filter=grad_filter)
+        n_det = len(stars)
+        if grad_filter:
+            last_n_det = n_det
+        if n_det < 6:
+            continue
 
-        solved = _solve_cone_patch(stars, img_tris, w, h, ra0, dec0, cone_r, scale_est)
+        # --- Phase 1: Guided Search ---
+        if est is not None:
+            ra0 = est["ra_est_deg"]
+            dec0 = est["dec_est_deg"]
+            scale_est = est["arcsec_per_px"]
+            half_fov = 0.5 * math.hypot(est["fov_h_deg"], est["fov_v_deg"])
+            cone_r = min(85.0, max(35.0, half_fov + 25.0))
+            cone_vec = _radec_to_vec(np.array([ra0]), np.array([dec0]))[0]
+            cone_cos = math.cos(math.radians(cone_r + 15.0))
+
+            solved = _solve_with_quads(
+                stars, w, h, sky,
+                cone_center_vec=cone_vec,
+                cone_cos_min=cone_cos,
+                scale_hint_arcsec=scale_est,
+            )
+            if solved is not None:
+                wcs, n_inliers, rms = solved
+                return SolveResult(
+                    success=True,
+                    solve_mode="GUIDED",
+                    wcs=wcs,
+                    matched_stars=n_inliers,
+                    detected_stars=n_det,
+                    rms_error_arcsec=rms,
+                    footprint=wcs.compute_footprint(),
+                )
+
+        # --- Phase 2: Blind All-Sky 5D Quad Fallback ---
+        solved = _solve_with_quads(stars, w, h, sky)
         if solved is not None:
             wcs, n_inliers, rms = solved
             return SolveResult(
                 success=True,
-                solve_mode="GUIDED",
+                solve_mode="BLIND",
                 wcs=wcs,
                 matched_stars=n_inliers,
                 detected_stars=n_det,
@@ -557,52 +758,17 @@ def solve_plate(image_rgb: np.ndarray, telemetry: Optional[Dict[str, Any]] = Non
                 footprint=wcs.compute_footprint(),
             )
 
-    # --- Phase 2: Blind Fallback ---
-    scale_hint = est["arcsec_per_px"] if est else None
-    patches = _fibonacci_sky_patches(42)
-
-    # If we know observer latitude/time, prioritize visible hemisphere patches first
-    if telemetry and telemetry.get("timestamp_utc") and telemetry.get("location"):
-        try:
-            lat = float(telemetry["location"]["latitude"])
-            lon = float(telemetry["location"]["longitude"])
-            alt_m = float(telemetry["location"].get("altitude_m", 0.0))
-            zen_ra, zen_dec = altaz_to_radec(0.0, 90.0, telemetry["timestamp_utc"], lat, lon, alt_m)
-            z_rad_ra, z_rad_dec = math.radians(zen_ra), math.radians(zen_dec)
-
-            def ang_to_zenith(p: Tuple[float, float]) -> float:
-                r, d = math.radians(p[0]), math.radians(p[1])
-                c = math.sin(z_rad_dec) * math.sin(d) + math.cos(z_rad_dec) * math.cos(d) * math.cos(r - z_rad_ra)
-                return math.acos(max(-1.0, min(1.0, c)))
-
-            patches.sort(key=ang_to_zenith)
-        except Exception:
-            pass
-
-    best_blind: Optional[Tuple[TanSipWcs, int, float]] = None
-    for p_ra, p_dec in patches:
-        solved = _solve_cone_patch(stars, img_tris, w, h, p_ra, p_dec, 42.0, scale_hint)
-        if solved is not None:
-            if best_blind is None or solved[1] > best_blind[1]:
-                best_blind = solved
-            if solved[1] >= 10 and solved[2] < 25.0:
-                break
-
-    if best_blind is not None:
-        wcs, n_inliers, rms = best_blind
+    if last_n_det < 6:
         return SolveResult(
-            success=True,
-            solve_mode="BLIND",
-            wcs=wcs,
-            matched_stars=n_inliers,
-            detected_stars=n_det,
-            rms_error_arcsec=rms,
-            footprint=wcs.compute_footprint(),
+            success=False,
+            solve_mode="FAILED",
+            detected_stars=last_n_det,
+            error_message=f"Poucas estrelas detectadas ({last_n_det} < 6) para plate solving.",
         )
 
     return SolveResult(
         success=False,
         solve_mode="FAILED",
-        detected_stars=n_det,
+        detected_stars=last_n_det,
         error_message="Falha no plate solving guiado e cego: padrão estelar não encontrado no catálogo.",
     )

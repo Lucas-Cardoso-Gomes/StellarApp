@@ -201,7 +201,9 @@ class MainActivity : ComponentActivity() {
                                     session = sessions.firstOrNull { it.captureId == selectedSessionId }
                                         ?: sessions.firstOrNull(),
                                     onExportLocal = viewModel::exportSessionLocally,
-                                    onUploadSession = viewModel::uploadSession
+                                    onSaveToGallery = viewModel::saveSessionToGallery,
+                                    onUploadSession = viewModel::uploadSession,
+                                    onDeleteSession = viewModel::deleteSession
                                 )
 
                                 2 -> SyncScreen(
@@ -212,6 +214,8 @@ class MainActivity : ComponentActivity() {
                                     onTestConnection = viewModel::testServerConnection,
                                     onUploadSession = viewModel::uploadSession,
                                     onExportSession = viewModel::exportSessionLocally,
+                                    onSaveToGallery = viewModel::saveSessionToGallery,
+                                    onDeleteSession = viewModel::deleteSession,
                                     onOpenPreview = { id ->
                                         viewModel.selectSession(id)
                                         selectedTab = 1

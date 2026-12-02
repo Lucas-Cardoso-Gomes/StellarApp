@@ -219,14 +219,15 @@ class IntervalometerEngine(
                 skippedFrames = (settings.frameCount - alignedCount).coerceAtLeast(0)
             )
         } catch (ce: CancellationException) {
-            rawDir.deleteRecursively()
-            workDir.deleteRecursively()
+            sessionDir.deleteRecursively()
             _state.value = IntervalometerState(
                 phase = IntervalometerPhase.IDLE,
                 statusDetail = "Captura cancelada pelo usuário."
             )
             throw ce
         } catch (e: Exception) {
+            rawDir.deleteRecursively()
+            workDir.deleteRecursively()
             _state.value = IntervalometerState(
                 phase = IntervalometerPhase.ERROR,
                 statusDetail = e.message ?: "Erro desconhecido na captura"

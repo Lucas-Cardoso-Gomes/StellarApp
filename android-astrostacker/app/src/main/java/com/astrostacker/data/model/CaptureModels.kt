@@ -86,7 +86,8 @@ data class CaptureSessionRecord(
     val skippedFrames: Int,
     val syncStatus: SyncStatus = SyncStatus.LOCAL_ONLY,
     val syncMessage: String? = null,
-    val exportedDocumentsPath: String? = null
+    val exportedDocumentsPath: String? = null,
+    val galleryUri: String? = null
 )
 
 data class SyncConfig(

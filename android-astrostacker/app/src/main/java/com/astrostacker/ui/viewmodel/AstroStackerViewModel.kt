@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
 
@@ -163,7 +164,18 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
 
         activeSessionJob = viewModelScope.launch {
             try {
-                val record = intervalometer.runSession(caps, _settings.value)
+                val rawRecord = intervalometer.runSession(caps, _settings.value)
+                // Automatically publish the stacked astro photo to the phone's Gallery (Pictures/AstroStacker)
+                val galleryRes = localExporter.publishToGallery(rawRecord)
+                val record = galleryRes.fold(
+                    onSuccess = { uri ->
+                        rawRecord.copy(
+                            galleryUri = uri,
+                            syncMessage = "Salvo na galeria (Pictures/${LocalPackageExporter.GALLERY_ALBUM_NAME})"
+                        )
+                    },
+                    onFailure = { rawRecord }
+                )
                 _sessions.update { listOf(record) + it }
                 _selectedSessionId.value = record.captureId
                 // Re-open or refresh live preview after sequence
@@ -255,6 +267,56 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    fun saveSessionToGallery(captureId: String) {
+        val session = _sessions.value.firstOrNull { it.captureId == captureId } ?: return
+        viewModelScope.launch {
+            val res = localExporter.publishToGallery(session)
+            res.fold(
+                onSuccess = { uri ->
+                    updateSession(captureId) {
+                        it.copy(
+                            galleryUri = uri,
+                            syncMessage = "Disponível na galeria (Pictures/${LocalPackageExporter.GALLERY_ALBUM_NAME})"
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    updateSession(captureId) {
+                        it.copy(syncMessage = "Erro ao salvar na galeria: ${err.message}")
+                    }
+                }
+            )
+        }
+    }
+
+    fun deleteSession(captureId: String) {
+        val session = _sessions.value.firstOrNull { it.captureId == captureId } ?: return
+        if (session.syncStatus == SyncStatus.UPLOADING) return
+
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                // Remove copy exposed in phone Gallery (Pictures/AstroStacker)
+                localExporter.deleteFromGallery(session)
+
+                // Delete local stacked package folder (TIFF, preview JPG, telemetry JSON)
+                val sessionDir = File(session.sessionDirPath)
+                if (sessionDir.exists()) {
+                    sessionDir.deleteRecursively()
+                }
+                // Ensure individual files are gone even if paths were customized
+                listOf(session.tiffPath, session.previewJpgPath, session.telemetryJsonPath).forEach { p ->
+                    runCatching { File(p).takeIf { it.exists() }?.delete() }
+                }
+            }
+
+            val remaining = _sessions.value.filterNot { it.captureId == captureId }
+            _sessions.value = remaining
+            if (_selectedSessionId.value == captureId) {
+                _selectedSessionId.value = remaining.firstOrNull()?.captureId
+            }
+        }
+    }
+
     private fun updateSession(captureId: String, transform: (CaptureSessionRecord) -> CaptureSessionRecord) {
         _sessions.update { list ->
             list.map { if (it.captureId == captureId) transform(it) else it }
@@ -275,7 +337,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
                     if (!tiff.exists() || !jpg.exists() || !telFile.exists()) return@mapNotNull null
                     runCatching {
                         val tel = json.decodeFromString<AstroTelemetryPayload>(telFile.readText())
-                        CaptureSessionRecord(
+                        val baseRecord = CaptureSessionRecord(
                             captureId = tel.captureId,
                             sessionDirPath = dir.absolutePath,
                             tiffPath = tiff.absolutePath,
@@ -285,6 +347,14 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
                             alignedFrames = tel.stackInfo.frameCount,
                             skippedFrames = 0
                         )
+                        val galleryUri = if (localExporter.hasGalleryMarker(dir)) {
+                            val tracked = localExporter.readTrackedGalleryUri(dir)
+                            tracked?.takeIf { localExporter.isGalleryEntryPresent(it) }
+                        } else {
+                            // Auto-expose previously captured sessions to the phone's Gallery once
+                            localExporter.publishToGallery(baseRecord).getOrNull()
+                        }
+                        baseRecord.copy(galleryUri = galleryUri)
                     }.getOrNull()
                 } ?: emptyList()
 

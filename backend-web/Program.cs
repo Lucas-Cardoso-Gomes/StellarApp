@@ -17,6 +17,7 @@ var dataDir = Environment.GetEnvironmentVariable("ASTRO_DATA_DIR") ?? Path.Combi
 var capturesDir = Path.Combine(dataDir, "captures");
 var solvedDir = Path.Combine(dataDir, "solved");
 var mosaicTilesDir = Path.Combine(dataDir, "mosaic_tiles");
+var mosaicChunksDir = Path.Combine(dataDir, "mosaic_state", "chunks");
 var mosaicMetaPath = Path.Combine(dataDir, "mosaic_state", "mosaic_meta.json");
 var deepSkyJsonPath = Path.Combine(dataDir, "deep_sky_catalog.json");
 var dbPath = Path.Combine(dataDir, "observatory.db");
@@ -39,12 +40,13 @@ builder.Services.Configure<FormOptions>(options =>
 builder.Services.AddDbContext<ObservatoryDbContext>(options =>
     options.UseSqlite($"Data Source={dbPath}"));
 
-var pythonBaseUrl = Environment.GetEnvironmentVariable("ASTRO_PYTHON_URL") ?? "http://127.0.0.1:8001";
+var pythonBaseUrl = Environment.GetEnvironmentVariable("ASTRO_PYTHON_URL") ?? "http://127.0.0.1:8011";
 builder.Services.AddHttpClient<PythonEngineClient>(client =>
 {
     client.BaseAddress = new Uri(pythonBaseUrl);
     client.Timeout = TimeSpan.FromSeconds(15);
 });
+builder.Services.AddHostedService<PendingCaptureRecoveryService>();
 
 builder.Services.AddSingleton(new BlankTileProvider(mosaicTilesDir));
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
@@ -52,12 +54,67 @@ builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAn
 var app = builder.Build();
 app.UseCors();
 
-// Initialize SQLite with WAL mode so Python worker & ASP.NET Core can read/write safely
+// Initialize SQLite with WAL mode & safe idempotent schema migration for existing DBs
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<ObservatoryDbContext>();
     db.Database.EnsureCreated();
     db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL;");
+
+    var conn = db.Database.GetDbConnection();
+    if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+
+    var existingCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    using (var cmd = conn.CreateCommand())
+    {
+        cmd.CommandText = "PRAGMA table_info(Captures);";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            if (!reader.IsDBNull(1)) existingCols.Add(reader.GetString(1));
+        }
+    }
+
+    if (!existingCols.Contains("LayerOrder"))
+        db.Database.ExecuteSqlRaw("ALTER TABLE Captures ADD COLUMN LayerOrder INTEGER NOT NULL DEFAULT 0;");
+    if (!existingCols.Contains("Opacity"))
+        db.Database.ExecuteSqlRaw("ALTER TABLE Captures ADD COLUMN Opacity REAL NOT NULL DEFAULT 1.0;");
+    if (!existingCols.Contains("IsVisible"))
+        db.Database.ExecuteSqlRaw("ALTER TABLE Captures ADD COLUMN IsVisible INTEGER NOT NULL DEFAULT 1;");
+    if (!existingCols.Contains("FeatherPct"))
+        db.Database.ExecuteSqlRaw("ALTER TABLE Captures ADD COLUMN FeatherPct REAL NOT NULL DEFAULT 8.0;");
+
+    // Ensure distinct initial LayerOrder values (older -> lower, newer -> higher/top)
+    var orderedCaps = db.Captures.OrderBy(c => c.CreatedUtc).ToList();
+    if (orderedCaps.Count > 0 && orderedCaps.All(c => c.LayerOrder == 0))
+    {
+        for (int i = 0; i < orderedCaps.Count; i++)
+        {
+            orderedCaps[i].LayerOrder = i + 1;
+        }
+        db.SaveChanges();
+    }
+    else if (orderedCaps.Any(c => c.LayerOrder == 0))
+    {
+        int nextOrder = orderedCaps.Max(c => c.LayerOrder) + 1;
+        foreach (var cap in orderedCaps.Where(c => c.LayerOrder == 0))
+        {
+            cap.LayerOrder = nextOrder++;
+        }
+        db.SaveChanges();
+    }
+
+    // Ensure ResolvedOverlaps table exists for existing SQLite databases
+    db.Database.ExecuteSqlRaw("""
+        CREATE TABLE IF NOT EXISTS "ResolvedOverlaps" (
+            "PairKey" TEXT NOT NULL CONSTRAINT "PK_ResolvedOverlaps" PRIMARY KEY,
+            "CaptureIdA" TEXT NOT NULL,
+            "CaptureIdB" TEXT NOT NULL,
+            "ResolvedUtc" TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_ResolvedOverlaps_CaptureIdA" ON "ResolvedOverlaps" ("CaptureIdA");
+        CREATE INDEX IF NOT EXISTS "IX_ResolvedOverlaps_CaptureIdB" ON "ResolvedOverlaps" ("CaptureIdB");
+        """);
 }
 
 // Serve static web UI (offline OpenSeadragon + Observatory interface)
@@ -67,6 +124,7 @@ app.UseStaticFiles();
 var contentTypeProvider = new FileExtensionContentTypeProvider();
 contentTypeProvider.Mappings[".tiff"] = "image/tiff";
 contentTypeProvider.Mappings[".tif"] = "image/tiff";
+contentTypeProvider.Mappings[".webp"] = "image/webp";
 contentTypeProvider.Mappings[".dzi"] = "application/xml";
 
 app.UseStaticFiles(new StaticFileOptions
@@ -161,51 +219,84 @@ static void PopulateTelemetryFields(CaptureRecord record, string telemetryRawJso
 
 app.MapGet("/api/health", async (PythonEngineClient py) =>
 {
-    var pyHealthy = await py.IsHealthyAsync();
+    var (pyHealthy, _, _, _, hw, reprocessStatus) = await py.GetEngineStatusWithHardwareAsync();
     return Results.Ok(new
     {
         status = "ok",
         pythonEngineOnline = pyHealthy,
+        hardware = hw,
+        reprocessStatus,
         localLanUrls = GetLocalLanUrls(5000),
         timestampUtc = DateTime.UtcNow.ToString("O")
     });
 });
 
-app.MapPost("/api/captures/upload", async (
-    HttpRequest request,
-    ObservatoryDbContext db,
-    PythonEngineClient pyClient) =>
+app.MapGet("/api/hardware/status", async (PythonEngineClient py) =>
 {
-    if (!request.HasFormContentType)
-        return Results.BadRequest(new { error = "Expected multipart/form-data" });
+    var hw = await py.GetHardwareStatusAsync();
+    return hw is null ? Results.StatusCode(503) : Results.Ok(hw);
+});
 
-    var form = await request.ReadFormAsync();
-    var tiffFormFile = form.Files.GetFile("stacked_linear.tiff")
-        ?? form.Files.GetFile("image")
-        ?? form.Files.FirstOrDefault(f =>
-            f.FileName.EndsWith(".tiff", StringComparison.OrdinalIgnoreCase) ||
-            f.FileName.EndsWith(".tif", StringComparison.OrdinalIgnoreCase) ||
-            f.FileName.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
-            (f.Name != "preview_stretched.jpg" && f.Name != "telemetry.json" &&
-             (f.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
-              f.FileName.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase))));
+app.MapPut("/api/hardware/mode", async (SetHardwareModeRequestDto req, PythonEngineClient py) =>
+{
+    var mode = (req.Mode ?? string.Empty).Trim().ToLowerInvariant();
+    if (mode is not ("auto" or "gpu" or "cpu"))
+        return Results.BadRequest(new { error = "Modo inválido. Use 'auto', 'gpu' ou 'cpu'." });
 
-    if (tiffFormFile is null || tiffFormFile.Length == 0)
-        return Results.BadRequest(new { error = "Missing science image file (stacked_linear.tiff or image)." });
+    var hw = await py.SetHardwareModeAsync(mode);
+    return hw is null ? Results.StatusCode(503) : Results.Ok(hw);
+});
 
+static bool IsSupportedImageFile(IFormFile file)
+{
+    if (file.Length == 0) return false;
+    if (string.Equals(file.Name, "preview_stretched.jpg", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(file.Name, "telemetry.json", StringComparison.OrdinalIgnoreCase))
+        return false;
+
+    var ext = Path.GetExtension(file.FileName);
+    return ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".tif", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase);
+}
+
+static string SanitizeImageFileName(IFormFile file)
+{
+    if (string.Equals(file.Name, "stacked_linear.tiff", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(Path.GetFileName(file.FileName), "stacked_linear.tiff", StringComparison.OrdinalIgnoreCase))
+    {
+        return "stacked_linear.tiff";
+    }
+
+    var rawName = Path.GetFileName(file.FileName ?? string.Empty).Trim();
+    var invalid = Path.GetInvalidFileNameChars();
+    var cleaned = new string(rawName.Select(ch => invalid.Contains(ch) ? '_' : ch).ToArray());
+    var ext = Path.GetExtension(cleaned).ToLowerInvariant();
+    if (string.IsNullOrWhiteSpace(ext)) ext = ".tiff";
+
+    var stem = Path.GetFileNameWithoutExtension(cleaned);
+    if (string.IsNullOrWhiteSpace(stem) ||
+        cleaned.Equals("preview_stretched.jpg", StringComparison.OrdinalIgnoreCase) ||
+        cleaned.Equals("telemetry.json", StringComparison.OrdinalIgnoreCase))
+    {
+        return $"input{ext}";
+    }
+
+    return $"{stem}{ext}";
+}
+
+async Task<(CaptureRecord Record, bool Queued)> SaveSingleCaptureAsync(
+    IFormFile imageFile,
+    IFormFile? previewFile,
+    string? telemetryRaw,
+    ObservatoryDbContext db,
+    PythonEngineClient pyClient)
+{
+    var nextLayerOrder = (await db.Captures.MaxAsync(c => (int?)c.LayerOrder) ?? 0) + 1;
     var captureId = Guid.NewGuid().ToString();
-    string? telemetryRaw = null;
-    var telemetryFile = form.Files.GetFile("telemetry.json");
-    if (telemetryFile is not null && telemetryFile.Length > 0)
-    {
-        using var sr = new StreamReader(telemetryFile.OpenReadStream());
-        telemetryRaw = await sr.ReadToEndAsync();
-    }
-    else if (form.TryGetValue("telemetry", out var telField) && !string.IsNullOrWhiteSpace(telField))
-    {
-        telemetryRaw = telField.ToString();
-    }
-
     var record = new CaptureRecord
     {
         CaptureId = captureId,
@@ -214,19 +305,16 @@ app.MapPost("/api/captures/upload", async (
         HasTelemetry = !string.IsNullOrWhiteSpace(telemetryRaw),
         TelemetryJson = telemetryRaw,
         IsBlindSolve = string.IsNullOrWhiteSpace(telemetryRaw),
-        TotalIntegrationSec = 60.0
+        TotalIntegrationSec = 60.0,
+        LayerOrder = nextLayerOrder,
+        Opacity = 1.0,
+        IsVisible = true,
+        FeatherPct = 8.0
     };
 
     if (!string.IsNullOrWhiteSpace(telemetryRaw))
     {
-        try
-        {
-            PopulateTelemetryFields(record, telemetryRaw);
-        }
-        catch (Exception ex)
-        {
-            return Results.BadRequest(new { error = $"Invalid telemetry.json: {ex.Message}" });
-        }
+        PopulateTelemetryFields(record, telemetryRaw);
     }
 
     // Ensure unique folder even if client resends same capture_id
@@ -238,26 +326,21 @@ app.MapPost("/api/captures/upload", async (
     var capDir = Path.Combine(capturesDir, record.CaptureId);
     Directory.CreateDirectory(capDir);
 
-    var ext = Path.GetExtension(tiffFormFile.FileName);
-    if (string.IsNullOrWhiteSpace(ext)) ext = ".tiff";
-    var savedImageName = tiffFormFile.Name == "stacked_linear.tiff" || ext.Contains("tif", StringComparison.OrdinalIgnoreCase)
-        ? "stacked_linear.tiff"
-        : $"input{ext.ToLowerInvariant()}";
+    var savedImageName = SanitizeImageFileName(imageFile);
     record.ImageFileName = savedImageName;
 
     var imgDestPath = Path.Combine(capDir, savedImageName);
     await using (var fs = File.Create(imgDestPath))
     {
-        await tiffFormFile.CopyToAsync(fs);
+        await imageFile.CopyToAsync(fs);
     }
 
-    var previewFormFile = form.Files.GetFile("preview_stretched.jpg");
-    if (previewFormFile is not null && previewFormFile.Length > 0)
+    if (previewFile is not null && previewFile.Length > 0)
     {
         record.PreviewFileName = "preview_stretched.jpg";
         var prevPath = Path.Combine(capDir, "preview_stretched.jpg");
         await using var fsPrev = File.Create(prevPath);
-        await previewFormFile.CopyToAsync(fsPrev);
+        await previewFile.CopyToAsync(fsPrev);
     }
 
     if (!string.IsNullOrWhiteSpace(telemetryRaw))
@@ -271,23 +354,185 @@ app.MapPost("/api/captures/upload", async (
     var queued = await pyClient.EnqueueCaptureAsync(record.CaptureId);
     if (!queued)
     {
-        record.ErrorMessage = "Aguardando motor científico Python (http://127.0.0.1:8001).";
+        record.ErrorMessage = $"Aguardando motor científico Python ({pyClient.BaseUrl}).";
         await db.SaveChangesAsync();
     }
 
-    return Results.Accepted($"/api/captures/{record.CaptureId}", new
+    return (record, queued);
+}
+
+app.MapPost("/api/captures/upload", async (
+    HttpRequest request,
+    ObservatoryDbContext db,
+    PythonEngineClient pyClient) =>
+{
+    if (!request.HasFormContentType)
+        return Results.BadRequest(new { error = "Expected multipart/form-data" });
+
+    var form = await request.ReadFormAsync();
+    var tiffFormFile = form.Files.GetFile("stacked_linear.tiff")
+        ?? form.Files.GetFile("image")
+        ?? form.Files.FirstOrDefault(IsSupportedImageFile);
+
+    if (tiffFormFile is null || tiffFormFile.Length == 0)
+        return Results.BadRequest(new { error = "Missing science image file (stacked_linear.tiff or image)." });
+
+    string? telemetryRaw = null;
+    var telemetryFile = form.Files.GetFile("telemetry.json");
+    if (telemetryFile is not null && telemetryFile.Length > 0)
     {
-        capture_id = record.CaptureId,
-        status = record.Status,
-        has_telemetry = record.HasTelemetry,
-        queued_to_engine = queued
+        using var sr = new StreamReader(telemetryFile.OpenReadStream());
+        telemetryRaw = await sr.ReadToEndAsync();
+    }
+    else if (form.TryGetValue("telemetry", out var telField) && !string.IsNullOrWhiteSpace(telField))
+    {
+        telemetryRaw = telField.ToString();
+    }
+
+    var previewFormFile = form.Files.GetFile("preview_stretched.jpg");
+
+    try
+    {
+        var (record, queued) = await SaveSingleCaptureAsync(tiffFormFile, previewFormFile, telemetryRaw, db, pyClient);
+        return Results.Accepted($"/api/captures/{record.CaptureId}", new
+        {
+            capture_id = record.CaptureId,
+            status = record.Status,
+            has_telemetry = record.HasTelemetry,
+            queued_to_engine = queued
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = $"Invalid upload or telemetry.json: {ex.Message}" });
+    }
+});
+
+app.MapPost("/api/captures/upload-batch", async (
+    HttpRequest request,
+    ObservatoryDbContext db,
+    PythonEngineClient pyClient) =>
+{
+    if (!request.HasFormContentType)
+        return Results.BadRequest(new { error = "Expected multipart/form-data" });
+
+    var form = await request.ReadFormAsync();
+    var imageFiles = form.Files.Where(IsSupportedImageFile).ToList();
+    if (imageFiles.Count == 0)
+        return Results.BadRequest(new { error = "Nenhuma imagem válida encontrada no lote." });
+
+    var jsonMap = new Dictionary<string, IFormFile>(StringComparer.OrdinalIgnoreCase);
+    foreach (var f in form.Files)
+    {
+        if (Path.GetExtension(f.FileName).Equals(".json", StringComparison.OrdinalIgnoreCase) && f.Length > 0)
+        {
+            var baseName = Path.GetFileName(f.FileName);
+            jsonMap[baseName] = f;
+        }
+    }
+
+    var results = new List<object>();
+    int accepted = 0;
+    int failed = 0;
+
+    foreach (var img in imageFiles)
+    {
+        var fileName = Path.GetFileName(img.FileName);
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        IFormFile? matchedTel = null;
+
+        if (jsonMap.TryGetValue($"{stem}.json", out var t1)) matchedTel = t1;
+        else if (jsonMap.TryGetValue($"{stem}_telemetry.json", out var t2)) matchedTel = t2;
+        else if (imageFiles.Count == 1 && jsonMap.TryGetValue("telemetry.json", out var t3)) matchedTel = t3;
+
+        string? telemetryRaw = null;
+        if (matchedTel is not null)
+        {
+            using var sr = new StreamReader(matchedTel.OpenReadStream());
+            telemetryRaw = await sr.ReadToEndAsync();
+        }
+
+        try
+        {
+            var (record, queued) = await SaveSingleCaptureAsync(img, null, telemetryRaw, db, pyClient);
+            accepted++;
+            results.Add(new
+            {
+                file_name = fileName,
+                capture_id = record.CaptureId,
+                status = record.Status,
+                has_telemetry = record.HasTelemetry,
+                queued_to_engine = queued
+            });
+        }
+        catch (Exception ex)
+        {
+            failed++;
+            results.Add(new
+            {
+                file_name = fileName,
+                error = ex.Message
+            });
+        }
+    }
+
+    return Results.Accepted(value: new
+    {
+        total = imageFiles.Count,
+        accepted,
+        failed,
+        items = results
     });
+});
+
+app.MapPost("/api/captures/retry-failed", async (
+    ObservatoryDbContext db,
+    PythonEngineClient pyClient) =>
+{
+    var failedCaps = await db.Captures.Where(c => c.Status == "FAILED").ToListAsync();
+    if (failedCaps.Count == 0)
+    {
+        return Results.Ok(new { queued = 0, total_failed = 0 });
+    }
+
+    foreach (var cap in failedCaps)
+    {
+        cap.Status = "PENDING";
+        cap.ErrorMessage = null;
+    }
+    await db.SaveChangesAsync();
+
+    int queuedCount = 0;
+    foreach (var cap in failedCaps)
+    {
+        if (await pyClient.EnqueueCaptureAsync(cap.CaptureId))
+        {
+            queuedCount++;
+        }
+        else
+        {
+            cap.ErrorMessage = $"Aguardando motor científico Python ({pyClient.BaseUrl}).";
+        }
+    }
+    if (queuedCount < failedCaps.Count)
+    {
+        await db.SaveChangesAsync();
+    }
+
+    return Results.Accepted(value: new { queued = queuedCount, total_failed = failedCaps.Count });
+});
+
+app.MapPost("/api/captures/process-pending", async (PythonEngineClient pyClient) =>
+{
+    var ok = await pyClient.ProcessPendingCapturesAsync();
+    return ok ? Results.Accepted() : Results.StatusCode(503);
 });
 
 app.MapGet("/api/captures", async (ObservatoryDbContext db) =>
 {
     var list = await db.Captures
-        .OrderByDescending(c => c.CreatedUtc)
+        .OrderByDescending(c => c.LayerOrder)
+        .ThenByDescending(c => c.CreatedUtc)
         .Select(c => new
         {
             c.CaptureId,
@@ -312,10 +557,398 @@ app.MapGet("/api/captures", async (ObservatoryDbContext db) =>
             c.SolvedRotationDeg,
             c.RmsErrorArcsec,
             c.MatchedStars,
-            c.FootprintJson
+            c.FootprintJson,
+            c.LayerOrder,
+            c.Opacity,
+            c.IsVisible,
+            c.FeatherPct
         })
         .ToListAsync();
     return Results.Ok(list);
+});
+
+static double AngularSepDeg(double ra1, double dec1, double ra2, double dec2)
+{
+    double r1 = ra1 * Math.PI / 180.0, d1 = dec1 * Math.PI / 180.0;
+    double r2 = ra2 * Math.PI / 180.0, d2 = dec2 * Math.PI / 180.0;
+    double dot = Math.Sin(d1) * Math.Sin(d2) + Math.Cos(d1) * Math.Cos(d2) * Math.Cos(r1 - r2);
+    return Math.Acos(Math.Clamp(dot, -1.0, 1.0)) * 180.0 / Math.PI;
+}
+
+static bool PointInPolygon2D(double px, double py, List<(double X, double Y)> poly)
+{
+    bool inside = false;
+    int n = poly.Count;
+    for (int i = 0, j = n - 1; i < n; j = i++)
+    {
+        var (xi, yi) = poly[i];
+        var (xj, yj) = poly[j];
+        if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-12) + xi))
+            inside = !inside;
+    }
+    return inside;
+}
+
+static List<(double X, double Y)>? ProjectFootprintGnomonic(string? footprintJson, double cRaDeg, double cDecDeg)
+{
+    if (string.IsNullOrWhiteSpace(footprintJson)) return null;
+    try
+    {
+        var raw = JsonSerializer.Deserialize<List<List<double>>>(footprintJson);
+        if (raw is null || raw.Count < 3) return null;
+        double r0 = cRaDeg * Math.PI / 180.0, d0 = cDecDeg * Math.PI / 180.0;
+        double sd0 = Math.Sin(d0), cd0 = Math.Cos(d0);
+        var pts = new List<(double X, double Y)>(raw.Count);
+        foreach (var pt in raw)
+        {
+            if (pt.Count < 2) continue;
+            double r = pt[0] * Math.PI / 180.0, d = pt[1] * Math.PI / 180.0;
+            double sd = Math.Sin(d), cd = Math.Cos(d), dr = r - r0;
+            double cosC = sd0 * sd + cd0 * cd * Math.Cos(dr);
+            if (cosC <= 0.05) return null;
+            double x = (cd * Math.Sin(dr)) / cosC;
+            double y = (cd0 * sd - sd0 * cd * Math.Cos(dr)) / cosC;
+            pts.Add((x, y));
+        }
+        return pts.Count >= 3 ? pts : null;
+    }
+    catch
+    {
+        return null;
+    }
+}
+
+static string CanonicalPairKey(string idA, string idB)
+{
+    var a = idA.Trim();
+    var b = idB.Trim();
+    return string.CompareOrdinal(a, b) <= 0 ? $"{a}|{b}" : $"{b}|{a}";
+}
+
+static List<(string PairKey, string IdA, string IdB)> ParseCanonicalPairs(
+    IEnumerable<string>? pairKeys,
+    IEnumerable<OverlapPairKeyItemDto>? pairs)
+{
+    var result = new Dictionary<string, (string PairKey, string IdA, string IdB)>(StringComparer.Ordinal);
+    if (pairKeys is not null)
+    {
+        foreach (var raw in pairKeys)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var parts = raw.Split('|', 2, StringSplitOptions.TrimEntries);
+            if (parts.Length != 2 || string.IsNullOrWhiteSpace(parts[0]) || string.IsNullOrWhiteSpace(parts[1]) || parts[0] == parts[1])
+                continue;
+            var key = CanonicalPairKey(parts[0], parts[1]);
+            var sorted = key.Split('|', 2);
+            result[key] = (key, sorted[0], sorted[1]);
+        }
+    }
+    if (pairs is not null)
+    {
+        foreach (var p in pairs)
+        {
+            if (p is null || string.IsNullOrWhiteSpace(p.CaptureIdA) || string.IsNullOrWhiteSpace(p.CaptureIdB))
+                continue;
+            var a = p.CaptureIdA.Trim();
+            var b = p.CaptureIdB.Trim();
+            if (a == b) continue;
+            var key = CanonicalPairKey(a, b);
+            var sorted = key.Split('|', 2);
+            result[key] = (key, sorted[0], sorted[1]);
+        }
+    }
+    return result.Values.ToList();
+}
+
+static async Task<int> UpsertResolvedPairsAsync(
+    ObservatoryDbContext db,
+    List<(string PairKey, string IdA, string IdB)> items)
+{
+    if (items.Count == 0) return 0;
+    var keys = items.Select(x => x.PairKey).ToList();
+    var existing = await db.ResolvedOverlaps
+        .Where(r => keys.Contains(r.PairKey))
+        .ToDictionaryAsync(r => r.PairKey);
+
+    var now = DateTime.UtcNow;
+    int addedOrUpdated = 0;
+    foreach (var (pairKey, idA, idB) in items)
+    {
+        if (existing.TryGetValue(pairKey, out var rec))
+        {
+            rec.ResolvedUtc = now;
+        }
+        else
+        {
+            db.ResolvedOverlaps.Add(new ResolvedOverlapRecord
+            {
+                PairKey = pairKey,
+                CaptureIdA = idA,
+                CaptureIdB = idB,
+                ResolvedUtc = now
+            });
+        }
+        addedOrUpdated++;
+    }
+    return addedOrUpdated;
+}
+
+app.MapGet("/api/captures/overlaps", async (ObservatoryDbContext db, PythonEngineClient pyClient) =>
+{
+    var resolvedSet = new HashSet<string>(
+        await db.ResolvedOverlaps.Select(r => r.PairKey).ToListAsync(),
+        StringComparer.Ordinal);
+
+    var pyResult = await pyClient.GetOverlapsAsync();
+    if (pyResult.HasValue && pyResult.Value.ValueKind == JsonValueKind.Object)
+    {
+        var root = pyResult.Value;
+        var pairsEl = root.TryGetProperty("pairs", out var pEl) && pEl.ValueKind == JsonValueKind.Array
+            ? pEl
+            : default;
+        var groupsEl = root.TryGetProperty("groups", out var gEl) && gEl.ValueKind == JsonValueKind.Array
+            ? gEl
+            : default;
+        var source = root.TryGetProperty("source", out var sEl) && sEl.ValueKind == JsonValueKind.String
+            ? sEl.GetString()
+            : "wcs_exact";
+
+        int totalPairs = 0;
+        var activeResolvedKeys = new List<string>();
+        if (pairsEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var pair in pairsEl.EnumerateArray())
+            {
+                totalPairs++;
+                var idA = pair.TryGetProperty("captureIdA", out var aProp) ? aProp.GetString() : null;
+                var idB = pair.TryGetProperty("captureIdB", out var bProp) ? bProp.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(idA) && !string.IsNullOrWhiteSpace(idB))
+                {
+                    var key = CanonicalPairKey(idA, idB);
+                    if (resolvedSet.Contains(key)) activeResolvedKeys.Add(key);
+                }
+            }
+        }
+
+        return Results.Ok(new
+        {
+            pairs = pairsEl.ValueKind == JsonValueKind.Array ? (object)pairsEl : Array.Empty<object>(),
+            groups = groupsEl.ValueKind == JsonValueKind.Array ? (object)groupsEl : Array.Empty<object>(),
+            source,
+            resolvedPairKeys = activeResolvedKeys,
+            resolvedCount = activeResolvedKeys.Count,
+            pendingCount = Math.Max(0, totalPairs - activeResolvedKeys.Count)
+        });
+    }
+
+    // Fallback: compute spherical overlaps directly from solved footprints in SQLite
+    var caps = await db.Captures
+        .Where(c => c.Status == "COMPLETED" && c.SolvedRaDeg != null && c.SolvedDecDeg != null && c.FootprintJson != null)
+        .OrderByDescending(c => c.LayerOrder)
+        .ThenByDescending(c => c.CreatedUtc)
+        .ToListAsync();
+
+    var pairs = new List<object>();
+    var fallbackResolvedKeys = new List<string>();
+    var adj = caps.ToDictionary(c => c.CaptureId, _ => new HashSet<string>());
+
+    for (int i = 0; i < caps.Count; i++)
+    {
+        for (int j = i + 1; j < caps.Count; j++)
+        {
+            var a = caps[i];
+            var b = caps[j];
+            double raA = a.SolvedRaDeg!.Value, decA = a.SolvedDecDeg!.Value;
+            double raB = b.SolvedRaDeg!.Value, decB = b.SolvedDecDeg!.Value;
+            double radA = 0.5 * Math.Sqrt(Math.Pow(a.SolvedFovHorizontalDeg ?? 60, 2) + Math.Pow(a.SolvedFovVerticalDeg ?? 45, 2));
+            double radB = 0.5 * Math.Sqrt(Math.Pow(b.SolvedFovHorizontalDeg ?? 60, 2) + Math.Pow(b.SolvedFovVerticalDeg ?? 45, 2));
+            if (AngularSepDeg(raA, decA, raB, decB) > radA + radB + 4.0) continue;
+
+            // Midpoint unit vector on sphere
+            double r1 = raA * Math.PI / 180.0, d1 = decA * Math.PI / 180.0;
+            double r2 = raB * Math.PI / 180.0, d2 = decB * Math.PI / 180.0;
+            double mx = Math.Cos(d1) * Math.Cos(r1) + Math.Cos(d2) * Math.Cos(r2);
+            double my = Math.Cos(d1) * Math.Sin(r1) + Math.Cos(d2) * Math.Sin(r2);
+            double mz = Math.Sin(d1) + Math.Sin(d2);
+            double mLen = Math.Sqrt(mx * mx + my * my + mz * mz);
+            if (mLen < 1e-6) continue;
+            double cRa = ((Math.Atan2(my, mx) * 180.0 / Math.PI) % 360.0 + 360.0) % 360.0;
+            double cDec = Math.Asin(Math.Clamp(mz / mLen, -1.0, 1.0)) * 180.0 / Math.PI;
+
+            var polyA = ProjectFootprintGnomonic(a.FootprintJson, cRa, cDec);
+            var polyB = ProjectFootprintGnomonic(b.FootprintJson, cRa, cDec);
+            if (polyA is null || polyB is null) continue;
+
+            double minX = Math.Min(polyA.Min(p => p.X), polyB.Min(p => p.X));
+            double maxX = Math.Max(polyA.Max(p => p.X), polyB.Max(p => p.X));
+            double minY = Math.Min(polyA.Min(p => p.Y), polyB.Min(p => p.Y));
+            double maxY = Math.Max(polyA.Max(p => p.Y), polyB.Max(p => p.Y));
+
+            const int gridN = 24;
+            int cntA = 0, cntB = 0, cntBoth = 0;
+            for (int gy = 0; gy < gridN; gy++)
+            {
+                double py = minY + (maxY - minY) * (gy + 0.5) / gridN;
+                for (int gx = 0; gx < gridN; gx++)
+                {
+                    double px = minX + (maxX - minX) * (gx + 0.5) / gridN;
+                    bool inA = PointInPolygon2D(px, py, polyA);
+                    bool inB = PointInPolygon2D(px, py, polyB);
+                    if (inA) cntA++;
+                    if (inB) cntB++;
+                    if (inA && inB) cntBoth++;
+                }
+            }
+            if (cntBoth == 0 || cntA == 0 || cntB == 0) continue;
+
+            double pctA = Math.Round(100.0 * cntBoth / cntA, 1);
+            double pctB = Math.Round(100.0 * cntBoth / cntB, 1);
+            if (Math.Max(pctA, pctB) < 1.0) continue;
+
+            adj[a.CaptureId].Add(b.CaptureId);
+            adj[b.CaptureId].Add(a.CaptureId);
+            var fbKey = CanonicalPairKey(a.CaptureId, b.CaptureId);
+            if (resolvedSet.Contains(fbKey)) fallbackResolvedKeys.Add(fbKey);
+            pairs.Add(new
+            {
+                captureIdA = a.CaptureId,
+                captureIdB = b.CaptureId,
+                overlapPctOfA = pctA,
+                overlapPctOfB = pctB,
+                maxOverlapPct = Math.Max(pctA, pctB),
+                overlapCenterRa = Math.Round(cRa, 4),
+                overlapCenterDec = Math.Round(cDec, 4),
+                combinedFovDeg = Math.Round(Math.Min(140.0, AngularSepDeg(raA, decA, raB, decB) + Math.Max(radA, radB) * 2.0), 2)
+            });
+        }
+    }
+
+    var visited = new HashSet<string>();
+    var groups = new List<object>();
+    int groupIdx = 1;
+    foreach (var cap in caps)
+    {
+        if (visited.Contains(cap.CaptureId) || adj[cap.CaptureId].Count == 0) continue;
+        var comp = new List<string>();
+        var queue = new Queue<string>();
+        queue.Enqueue(cap.CaptureId);
+        visited.Add(cap.CaptureId);
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            comp.Add(cur);
+            foreach (var nb in adj[cur])
+            {
+                if (visited.Add(nb)) queue.Enqueue(nb);
+            }
+        }
+        groups.Add(new { groupId = groupIdx++, captureIds = comp });
+    }
+
+    return Results.Ok(new
+    {
+        pairs,
+        groups,
+        source = "footprint_fallback",
+        resolvedPairKeys = fallbackResolvedKeys,
+        resolvedCount = fallbackResolvedKeys.Count,
+        pendingCount = Math.Max(0, pairs.Count - fallbackResolvedKeys.Count)
+    });
+});
+
+app.MapPost("/api/captures/overlaps/resolve", async (
+    OverlapResolutionRequestDto req,
+    ObservatoryDbContext db) =>
+{
+    var parsed = ParseCanonicalPairs(req.PairKeys, req.Pairs);
+    if (parsed.Count == 0)
+        return Results.BadRequest(new { error = "Nenhuma combinação válida informada." });
+
+    int count = await UpsertResolvedPairsAsync(db, parsed);
+    await db.SaveChangesAsync();
+    int totalResolved = await db.ResolvedOverlaps.CountAsync();
+    return Results.Ok(new
+    {
+        resolved = count,
+        pairKeys = parsed.Select(x => x.PairKey).ToList(),
+        totalResolved
+    });
+});
+
+app.MapPost("/api/captures/overlaps/unresolve", async (
+    OverlapResolutionRequestDto req,
+    ObservatoryDbContext db) =>
+{
+    var parsed = ParseCanonicalPairs(req.PairKeys, req.Pairs);
+    if (parsed.Count == 0)
+        return Results.BadRequest(new { error = "Nenhuma combinação válida informada." });
+
+    var keys = parsed.Select(x => x.PairKey).ToList();
+    var toRemove = await db.ResolvedOverlaps.Where(r => keys.Contains(r.PairKey)).ToListAsync();
+    if (toRemove.Count > 0)
+    {
+        db.ResolvedOverlaps.RemoveRange(toRemove);
+        await db.SaveChangesAsync();
+    }
+    int totalResolved = await db.ResolvedOverlaps.CountAsync();
+    return Results.Ok(new
+    {
+        unresolved = toRemove.Count,
+        pairKeys = toRemove.Select(r => r.PairKey).ToList(),
+        totalResolved
+    });
+});
+
+app.MapPut("/api/captures/layers", async (
+    UpdateCaptureLayersRequestDto req,
+    ObservatoryDbContext db,
+    PythonEngineClient pyClient) =>
+{
+    if (req.Layers is null || req.Layers.Count == 0)
+        return Results.BadRequest(new { error = "Nenhuma camada informada." });
+
+    var ids = req.Layers.Select(l => l.CaptureId).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct().ToList();
+    var records = await db.Captures.Where(c => ids.Contains(c.CaptureId)).ToDictionaryAsync(c => c.CaptureId);
+
+    int updated = 0;
+    foreach (var item in req.Layers)
+    {
+        if (string.IsNullOrWhiteSpace(item.CaptureId) || !records.TryGetValue(item.CaptureId, out var cap))
+            continue;
+
+        if (item.LayerOrder.HasValue)
+            cap.LayerOrder = item.LayerOrder.Value;
+        if (item.Opacity.HasValue)
+            cap.Opacity = Math.Clamp(item.Opacity.Value, 0.0, 1.0);
+        if (item.IsVisible.HasValue)
+            cap.IsVisible = item.IsVisible.Value;
+        if (item.FeatherPct.HasValue)
+            cap.FeatherPct = Math.Clamp(item.FeatherPct.Value, 0.0, 30.0);
+
+        updated++;
+    }
+
+    int resolvedCount = 0;
+    if (req.ResolvePairKeys is not null && req.ResolvePairKeys.Count > 0)
+    {
+        var parsedPairs = ParseCanonicalPairs(req.ResolvePairKeys, null);
+        resolvedCount = await UpsertResolvedPairsAsync(db, parsedPairs);
+    }
+
+    await db.SaveChangesAsync();
+
+    bool reprocessing = false;
+    int reprocessJobId = 0;
+    ReprocessStatusDto? reprocessStatus = null;
+    if (req.Reprocess && updated > 0)
+    {
+        var (ok, jobId, _, _, status) = await pyClient.TriggerMosaicReprocessDetailedAsync();
+        reprocessing = ok;
+        reprocessJobId = jobId;
+        reprocessStatus = status;
+    }
+
+    return Results.Ok(new { updated, resolvedOverlaps = resolvedCount, reprocessing, reprocessJobId, reprocessStatus });
 });
 
 app.MapGet("/api/captures/{id}", async (string id, ObservatoryDbContext db) =>
@@ -324,19 +957,87 @@ app.MapGet("/api/captures/{id}", async (string id, ObservatoryDbContext db) =>
     return cap is null ? Results.NotFound() : Results.Ok(cap);
 });
 
+static async Task<byte[]?> TryReadAllBytesSharedAsync(string path)
+{
+    try
+    {
+        if (!File.Exists(path)) return null;
+        await using var fs = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 16384,
+            useAsync: true);
+        using var ms = new MemoryStream((int)Math.Min(fs.Length, 4 * 1024 * 1024));
+        await fs.CopyToAsync(ms);
+        return ms.ToArray();
+    }
+    catch (IOException)
+    {
+        return null;
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return null;
+    }
+}
+
+static async Task<string?> TryReadAllTextSharedAsync(string path)
+{
+    var bytes = await TryReadAllBytesSharedAsync(path);
+    return bytes is null ? null : System.Text.Encoding.UTF8.GetString(bytes);
+}
+
+static async Task SafeDeleteDirectoryAsync(string path)
+{
+    for (int attempt = 0; attempt < 5; attempt++)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Directory.Delete(path, true);
+            return;
+        }
+        catch (IOException) when (attempt < 4)
+        {
+            await Task.Delay(50 * (attempt + 1));
+        }
+        catch (UnauthorizedAccessException) when (attempt < 4)
+        {
+            await Task.Delay(50 * (attempt + 1));
+        }
+        catch
+        {
+            return;
+        }
+    }
+}
+
 app.MapDelete("/api/captures/{id}", async (string id, ObservatoryDbContext db) =>
 {
     var cap = await db.Captures.FindAsync(id);
     if (cap is null) return Results.NotFound();
 
     db.Captures.Remove(cap);
+    var relatedResolved = await db.ResolvedOverlaps
+        .Where(r => r.CaptureIdA == id || r.CaptureIdB == id)
+        .ToListAsync();
+    if (relatedResolved.Count > 0)
+    {
+        db.ResolvedOverlaps.RemoveRange(relatedResolved);
+    }
     await db.SaveChangesAsync();
 
     var dir = Path.Combine(capturesDir, id);
-    if (Directory.Exists(dir)) Directory.Delete(dir, true);
+    await SafeDeleteDirectoryAsync(dir);
 
     var wcsFile = Path.Combine(solvedDir, $"{id}_wcs.json");
-    if (File.Exists(wcsFile)) File.Delete(wcsFile);
+    try
+    {
+        if (File.Exists(wcsFile)) File.Delete(wcsFile);
+    }
+    catch { }
 
     return Results.Ok(new { deleted = id });
 });
@@ -349,8 +1050,19 @@ app.MapPost("/api/internal/captures/{id}/status", async (
     var cap = await db.Captures.FindAsync(id);
     if (cap is null) return Results.NotFound();
 
-    if (!string.IsNullOrWhiteSpace(dto.Status)) cap.Status = dto.Status;
-    if (dto.ErrorMessage is not null) cap.ErrorMessage = dto.ErrorMessage;
+    if (!string.IsNullOrWhiteSpace(dto.Status))
+    {
+        cap.Status = dto.Status;
+        if (dto.Status is "SOLVING_WCS" or "BLENDING_MOSAIC" or "GENERATING_TILES" or "COMPLETED" &&
+            string.IsNullOrWhiteSpace(dto.ErrorMessage))
+        {
+            cap.ErrorMessage = null;
+        }
+    }
+    if (dto.ErrorMessage is not null)
+    {
+        cap.ErrorMessage = string.IsNullOrWhiteSpace(dto.ErrorMessage) ? null : dto.ErrorMessage;
+    }
     if (dto.SolveMode is not null) cap.SolveMode = dto.SolveMode;
     if (dto.IsBlindSolve.HasValue) cap.IsBlindSolve = dto.IsBlindSolve.Value;
     if (dto.SolvedRaDeg.HasValue) cap.SolvedRaDeg = dto.SolvedRaDeg;
@@ -368,7 +1080,7 @@ app.MapPost("/api/internal/captures/{id}/status", async (
     return Results.Ok(new { updated = id, status = cap.Status });
 });
 
-app.MapGet("/api/observatory/stats", async (ObservatoryDbContext db) =>
+app.MapGet("/api/observatory/stats", async (ObservatoryDbContext db, PythonEngineClient pyClient) =>
 {
     var all = await db.Captures.ToListAsync();
     var completed = all.Where(c => c.Status == "COMPLETED").ToList();
@@ -379,19 +1091,28 @@ app.MapGet("/api/observatory/stats", async (ObservatoryDbContext db) =>
     double coveragePct = 0.0;
     double coverageSqDeg = 0.0;
     int activeChunks = 0;
+    long mosaicVersion = 0;
 
     if (File.Exists(mosaicMetaPath))
     {
         try
         {
-            using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(mosaicMetaPath));
-            var r = doc.RootElement;
-            if (r.TryGetProperty("sky_coverage_pct", out var p)) coveragePct = p.GetDouble();
-            if (r.TryGetProperty("sky_coverage_sq_deg", out var s)) coverageSqDeg = s.GetDouble();
-            if (r.TryGetProperty("active_chunks", out var a)) activeChunks = a.GetInt32();
+            mosaicVersion = new DateTimeOffset(File.GetLastWriteTimeUtc(mosaicMetaPath)).ToUnixTimeMilliseconds();
+            var metaRaw = await TryReadAllTextSharedAsync(mosaicMetaPath);
+            if (!string.IsNullOrWhiteSpace(metaRaw))
+            {
+                using var doc = JsonDocument.Parse(metaRaw);
+                var r = doc.RootElement;
+                if (r.TryGetProperty("sky_coverage_pct", out var p)) coveragePct = p.GetDouble();
+                if (r.TryGetProperty("sky_coverage_sq_deg", out var s)) coverageSqDeg = s.GetDouble();
+                if (r.TryGetProperty("active_chunks", out var a)) activeChunks = a.GetInt32();
+                if (r.TryGetProperty("mosaic_version", out var v) && v.TryGetInt64(out var mv)) mosaicVersion = mv;
+            }
         }
         catch { }
     }
+
+    var (pyOnline, engineBusy, activeJob, _, hwStatus, reprocessStatus) = await pyClient.GetEngineStatusWithHardwareAsync();
 
     return Results.Ok(new ObservatoryStatsDto
     {
@@ -403,6 +1124,12 @@ app.MapGet("/api/observatory/stats", async (ObservatoryDbContext db) =>
         SkyCoveragePct = coveragePct,
         SkyCoverageSqDeg = coverageSqDeg,
         ActiveChunks = activeChunks,
+        MosaicVersion = mosaicVersion,
+        PythonEngineOnline = pyOnline,
+        EngineBusy = engineBusy,
+        ActiveJob = activeJob,
+        Hardware = hwStatus,
+        ReprocessStatus = reprocessStatus,
         LocalLanUrls = GetLocalLanUrls(5000)
     });
 });
@@ -417,9 +1144,13 @@ app.MapGet("/api/observatory/overlays", async (ObservatoryDbContext db) =>
 
     var footprints = await db.Captures
         .Where(c => c.Status == "COMPLETED" && c.FootprintJson != null)
+        .OrderBy(c => c.LayerOrder)
+        .ThenBy(c => c.CreatedUtc)
         .Select(c => new
         {
             c.CaptureId,
+            c.ImageFileName,
+            c.PreviewFileName,
             c.TimestampUtc,
             c.SolveMode,
             c.SolvedRaDeg,
@@ -428,27 +1159,59 @@ app.MapGet("/api/observatory/overlays", async (ObservatoryDbContext db) =>
             c.SolvedFovVerticalDeg,
             c.RmsErrorArcsec,
             c.TotalIntegrationSec,
-            c.FootprintJson
+            c.FootprintJson,
+            c.LayerOrder,
+            c.Opacity,
+            c.IsVisible,
+            c.FeatherPct
         })
         .ToListAsync();
 
-    return Results.Ok(new { catalog, footprints });
+    var activeChunks = new List<int[]>();
+    if (Directory.Exists(mosaicChunksDir))
+    {
+        foreach (var file in Directory.EnumerateFiles(mosaicChunksDir, "stretched_*_*.png"))
+        {
+            var stem = Path.GetFileNameWithoutExtension(file);
+            var parts = stem.Split('_');
+            if (parts.Length == 3 && int.TryParse(parts[1], out int cx) && int.TryParse(parts[2], out int cy))
+            {
+                activeChunks.Add(new[] { cx, cy });
+            }
+        }
+    }
+
+    return Results.Ok(new { catalog, footprints, activeChunks });
 });
 
 app.MapPost("/api/mosaic/reprocess", async (PythonEngineClient pyClient) =>
 {
-    var ok = await pyClient.TriggerMosaicReprocessAsync();
-    return ok ? Results.Accepted() : Results.StatusCode(503);
+    var (ok, jobId, queueSize, recoveredPending, reprocessStatus) = await pyClient.TriggerMosaicReprocessDetailedAsync();
+    if (!ok)
+    {
+        return Results.Json(
+            new { queued = false, error = "Motor científico Python offline ou indisponível." },
+            statusCode: 503);
+    }
+    return Results.Accepted(value: new
+    {
+        queued = true,
+        jobId,
+        queueSize,
+        recoveredPending,
+        reprocessStatus
+    });
 });
 
 // DeepZoom manifest & seamless missing-tile dark-sky fallback (prevents 404 floods on unmapped sky)
-app.MapGet("/mosaic_tiles/sky_mosaic.dzi", (HttpResponse response) =>
+app.MapGet("/mosaic_tiles/sky_mosaic.dzi", async (HttpResponse response) =>
 {
     response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
     var dziPath = Path.Combine(mosaicTilesDir, "sky_mosaic.dzi");
-    if (File.Exists(dziPath))
+    var dziBytes = await TryReadAllBytesSharedAsync(dziPath);
+    if (dziBytes is not null && dziBytes.Length > 0)
     {
-        return Results.File(dziPath, "application/xml");
+        return Results.Bytes(dziBytes, "application/xml");
     }
     var fallbackXml =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
@@ -458,20 +1221,21 @@ app.MapGet("/mosaic_tiles/sky_mosaic.dzi", (HttpResponse response) =>
     return Results.Content(fallbackXml, "application/xml");
 });
 
-app.MapGet("/mosaic_tiles/sky_mosaic_files/{level:int}/{fileName}", (
+app.MapGet("/mosaic_tiles/sky_mosaic_files/{level:int}/{fileName}", async (
     int level,
     string fileName,
     HttpResponse response,
     BlankTileProvider blankProvider) =>
 {
-    response.Headers.CacheControl = "no-cache, must-revalidate";
+    response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
     if (fileName.Contains("..") || fileName.Contains('/') || fileName.Contains('\\'))
         return Results.BadRequest();
 
     var tilePath = Path.Combine(mosaicTilesDir, "sky_mosaic_files", level.ToString(), fileName);
-    if (File.Exists(tilePath))
+    var tileBytes = await TryReadAllBytesSharedAsync(tilePath);
+    if (tileBytes is not null && tileBytes.Length > 0)
     {
-        return Results.File(tilePath, "image/jpeg");
+        return Results.Bytes(tileBytes, "image/jpeg");
     }
     return Results.Bytes(blankProvider.GetBlankTileBytes(), "image/jpeg");
 });

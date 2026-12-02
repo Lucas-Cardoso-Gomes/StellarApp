@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -29,7 +31,12 @@ ENGINE_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = ENGINE_DIR.parent
 sys.path.insert(0, str(ENGINE_DIR))
 
+# Isolate tests from user's real /data/ directory unless explicitly overridden
+_TEST_TMP_ROOT = tempfile.TemporaryDirectory(prefix="stellar_test_data_")
+_TEST_DATA_DIR = Path(os.environ.setdefault("ASTRO_DATA_DIR", _TEST_TMP_ROOT.name)).resolve()
+
 import config
+import hw_accel
 import init_catalog
 import mosaic_builder
 import plate_solver
@@ -229,17 +236,113 @@ def run_science_unit_tests(tmp_dir: Path) -> tuple[Path, Path, Path, Path, dict]
 
     mosaic_builder.reset_mosaic_state()
     tile_generator.reset_tiles()
-    d1 = mosaic_builder.add_capture_to_mosaic(img1, res1.wcs, integration_sec=192.0)
-    d3 = mosaic_builder.add_capture_to_mosaic(img3, res3.wcs, integration_sec=120.0)
+    d1 = mosaic_builder.add_capture_to_mosaic(img1, res1.wcs, integration_sec=192.0, opacity=1.0)
+    d3 = mosaic_builder.add_capture_to_mosaic(img3, res3.wcs, integration_sec=120.0, opacity=0.65)
     assert len(d1) > 0 and len(d3) > 0
     meta = mosaic_builder.update_mosaic_metadata()
     print(f"  Mosaic Blend Check: chunks={meta['active_chunks']}, coverage={meta['sky_coverage_pct']}%")
     assert meta["sky_coverage_pct"] > 1.0
+    assert len(meta.get("active_chunk_coords", [])) == meta["active_chunks"]
+
+    # 4. Deterministic Z-order, opacity, and visibility compositing check
+    def _sample_center_rgb(wcs: TanSipWcs) -> np.ndarray:
+        mx = int(((360.0 - (wcs.crval_ra % 360.0)) / 360.0) * config.MOSAIC_WIDTH) % config.MOSAIC_WIDTH
+        my = int(np.clip(((90.0 - wcs.crval_dec) / 180.0) * config.MOSAIC_HEIGHT, 0, config.MOSAIC_HEIGHT - 1))
+        cx, cy = mx // config.CHUNK_SIZE, my // config.CHUNK_SIZE
+        lx, ly = mx % config.CHUNK_SIZE, my % config.CHUNK_SIZE
+        png = np.asarray(Image.open(config.MOSAIC_CHUNKS_DIR / f"stretched_{cx}_{cy}.png"))
+        return png[ly, lx].astype(np.float32)
+
+    red_frame = np.zeros((240, 320, 3), dtype=np.float32)
+    red_frame[..., 0] = 0.85
+    blue_frame = np.zeros((240, 320, 3), dtype=np.float32)
+    blue_frame[..., 2] = 0.85
+    small_cd = np.array([[-0.08, 0.0], [0.0, 0.08]], dtype=np.float64)
+    test_wcs = TanSipWcs(crval_ra=120.0, crval_dec=10.0, crpix_x=160.0, crpix_y=120.0, cd=small_cd, image_width=320, image_height=240)
+
+    # Case A: Blue on top of Red at 100% opacity -> strongly Blue
+    mosaic_builder.reset_mosaic_state()
+    mosaic_builder.add_capture_to_mosaic(red_frame, test_wcs, is_linear=False, opacity=1.0, feather_pct=5.0)
+    mosaic_builder.add_capture_to_mosaic(blue_frame, test_wcs, is_linear=False, opacity=1.0, feather_pct=5.0)
+    px_blue_top = _sample_center_rgb(test_wcs)
+    assert px_blue_top[2] > 180 and px_blue_top[0] < 35, f"Expected blue on top, got {px_blue_top}"
+
+    # Case B: Blue on top of Red at 50% opacity -> balanced purple (R ~= B)
+    mosaic_builder.reset_mosaic_state()
+    mosaic_builder.add_capture_to_mosaic(red_frame, test_wcs, is_linear=False, opacity=1.0, feather_pct=5.0)
+    mosaic_builder.add_capture_to_mosaic(blue_frame, test_wcs, is_linear=False, opacity=0.5, feather_pct=5.0)
+    px_half = _sample_center_rgb(test_wcs)
+    assert px_half[0] > 110 and px_half[2] > 110 and abs(px_half[0] - px_half[2]) < 35, f"Expected 50/50 blend, got {px_half}"
+
+    # Case C: Red on top of Blue (swapped order!) at 100% opacity -> strongly Red
+    mosaic_builder.reset_mosaic_state()
+    mosaic_builder.add_capture_to_mosaic(blue_frame, test_wcs, is_linear=False, opacity=1.0, feather_pct=5.0)
+    mosaic_builder.add_capture_to_mosaic(red_frame, test_wcs, is_linear=False, opacity=1.0, feather_pct=5.0)
+    px_red_top = _sample_center_rgb(test_wcs)
+    assert px_red_top[0] > 180 and px_red_top[2] < 35, f"Expected red on top, got {px_red_top}"
+
+    # Case D: Hidden top layer (is_visible=False) -> Red remains untouched
+    mosaic_builder.add_capture_to_mosaic(blue_frame, test_wcs, is_linear=False, opacity=1.0, is_visible=False)
+    px_hidden = _sample_center_rgb(test_wcs)
+    assert px_hidden[0] > 180 and px_hidden[2] < 35, f"Hidden layer modified mosaic: {px_hidden}"
+    print(f"  Layer Z-Order & Opacity Check PASSED: blueTop={px_blue_top.astype(int).tolist()}, half={px_half.astype(int).tolist()}, redTop={px_red_top.astype(int).tolist()}")
+
+    # 5. Hardware acceleration GPU <-> CPU parity & runtime automatic fallback check
+    acc = hw_accel.get_accelerator()
+    st_auto = acc.set_mode("auto")
+    print(f"  Hardware Accel Status: backend={st_auto['active_backend']}, using_gpu={st_auto['using_gpu']}, device={st_auto['device_name']}")
+
+    # Compare full mosaic build in auto (GPU if available) vs forced CPU
+    mosaic_builder.reset_mosaic_state()
+    d_auto = mosaic_builder.add_capture_to_mosaic(img1, res1.wcs, integration_sec=192.0, opacity=1.0)
+    sample_auto = _sample_center_rgb(res1.wcs)
+
+    st_cpu = acc.set_mode("cpu")
+    assert st_cpu["using_gpu"] is False and st_cpu["active_backend"] == "cpu"
+    mosaic_builder.reset_mosaic_state()
+    d_cpu = mosaic_builder.add_capture_to_mosaic(img1, res1.wcs, integration_sec=192.0, opacity=1.0)
+    sample_cpu = _sample_center_rgb(res1.wcs)
+    assert sorted(d_auto) == sorted(d_cpu), f"Chunk mismatch GPU vs CPU: {d_auto} vs {d_cpu}"
+    assert float(np.max(np.abs(sample_auto - sample_cpu))) <= 4.0, f"GPU vs CPU color drift: {sample_auto} vs {sample_cpu}"
+
+    # Verify simulated runtime GPU failure falls back seamlessly to CPU without raising
+    st_back = acc.set_mode("auto")
+    if st_back["using_gpu"] and acc._cl is not None:
+        orig_enq = acc._cl.enqueue_1d
+        prev_fb = acc.cpu_fallback_ops_count
+        try:
+            def _boom(*_a, **_kw):
+                raise hw_accel.OpenCLRuntimeError("Simulated GPU driver reset")
+            acc._cl.enqueue_1d = _boom  # type: ignore[method-assign]
+            arr_test = np.full((300, 300, 3), 0.5, dtype=np.float32)
+            out_fb = acc.srgb_to_linear(arr_test)
+            expected_fb = hw_accel._cpu_srgb_to_linear(arr_test)
+            assert np.allclose(out_fb, expected_fb, atol=1e-5)
+            assert acc.cpu_fallback_ops_count == prev_fb + 1
+            assert acc.last_fallback_reason and "Simulated GPU driver reset" in acc.last_fallback_reason
+            # Trigger two more failures to confirm auto-disable after 3 consecutive GPU errors
+            _ = acc.srgb_to_linear(arr_test)
+            _ = acc.srgb_to_linear(arr_test)
+            st_disabled = acc.get_status()
+            assert st_disabled["using_gpu"] is False and st_disabled["fallback_active"] is True
+        finally:
+            acc._cl.enqueue_1d = orig_enq  # type: ignore[method-assign]
+        st_recovered = acc.set_mode("auto")
+        assert st_recovered["using_gpu"] is True and st_recovered["fallback_active"] is False
+        print("  Hardware Accel GPU/CPU Parity & Automatic Fallback Recovery PASSED!")
+    else:
+        print("  Hardware Accel CPU Fallback Mode Check PASSED (no OpenCL GPU present on host).")
 
     # Reset before live server test
     mosaic_builder.reset_mosaic_state()
     tile_generator.reset_tiles()
     return orion_tiff, orion_jpg, crux_tiff, crux_jpg, telemetry
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
 def run_live_server_integration(
@@ -251,7 +354,15 @@ def run_live_server_integration(
 ) -> None:
     print("\n[2/2] Running Live C# + Python Observatory End-to-End Integration Test...")
     venv_python = str(ENGINE_DIR / ".venv" / "Scripts" / "python.exe")
-    backend_dll = str(REPO_ROOT / "backend-web" / "bin" / "Release" / "net8.0" / "AstroObservatory.dll")
+    backend_dll = os.environ.get(
+        "ASTRO_BACKEND_DLL",
+        str(REPO_ROOT / "backend-web" / "bin" / "Release" / "net8.0" / "AstroObservatory.dll"),
+    )
+
+    py_port = _free_port()
+    cs_port = _free_port()
+    py_url = f"http://127.0.0.1:{py_port}"
+    cs_url = f"http://127.0.0.1:{cs_port}"
 
     # Ensure clean DB / captures before live test
     if config.OBSERVATORY_DB.exists():
@@ -265,13 +376,21 @@ def run_live_server_integration(
     mosaic_builder.reset_mosaic_state()
     tile_generator.reset_tiles()
 
+    sub_env = {
+        **os.environ,
+        "ASTRO_DATA_DIR": str(config.DATA_DIR),
+        "ASTRO_PYTHON_URL": py_url,
+        "ASTRO_BACKEND_URL": cs_url,
+    }
     py_proc = subprocess.Popen(
-        [venv_python, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8001", "--log-level", "warning"],
+        [venv_python, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", str(py_port), "--log-level", "warning"],
         cwd=str(ENGINE_DIR),
+        env=sub_env,
     )
     cs_proc = subprocess.Popen(
-        ["dotnet", backend_dll, "--urls", "http://127.0.0.1:5000"],
+        ["dotnet", backend_dll, "--urls", cs_url],
         cwd=str(REPO_ROOT / "backend-web"),
+        env=sub_env,
     )
 
     try:
@@ -279,9 +398,14 @@ def run_live_server_integration(
             # Wait for both servers
             for _ in range(40):
                 try:
-                    r1 = client.get("http://127.0.0.1:8001/health")
-                    r2 = client.get("http://127.0.0.1:5000/api/health")
-                    if r1.status_code == 200 and r2.status_code == 200 and r2.json().get("pythonEngineOnline"):
+                    r1 = client.get(f"{py_url}/health")
+                    r2 = client.get(f"{cs_url}/api/health")
+                    if (
+                        r1.status_code == 200
+                        and r1.json().get("service") == "astro-observatory-engine"
+                        and r2.status_code == 200
+                        and r2.json().get("pythonEngineOnline")
+                    ):
                         break
                 except Exception:
                     pass
@@ -292,7 +416,7 @@ def run_live_server_integration(
             # Upload 1: Orion with telemetry.json (Guided)
             with orion_tiff.open("rb") as ft, orion_jpg.open("rb") as fj:
                 r_up1 = client.post(
-                    "http://127.0.0.1:5000/api/captures/upload",
+                    f"{cs_url}/api/captures/upload",
                     files={
                         "stacked_linear.tiff": ("stacked_linear.tiff", ft, "image/tiff"),
                         "preview_stretched.jpg": ("preview_stretched.jpg", fj, "image/jpeg"),
@@ -305,7 +429,7 @@ def run_live_server_integration(
             # Upload 2: Crux without telemetry (Blind)
             with crux_tiff.open("rb") as ft, crux_jpg.open("rb") as fj:
                 r_up2 = client.post(
-                    "http://127.0.0.1:5000/api/captures/upload",
+                    f"{cs_url}/api/captures/upload",
                     files={
                         "image": ("crux_blind.tiff", ft, "image/tiff"),
                         "preview_stretched.jpg": ("preview_stretched.jpg", fj, "image/jpeg"),
@@ -314,17 +438,32 @@ def run_live_server_integration(
             assert r_up2.status_code == 202, f"Upload 2 failed: {r_up2.text}"
             cid2 = r_up2.json()["capture_id"]
 
-            # Poll until both reach COMPLETED
-            deadline = time.time() + 90.0
+            # Upload 3: Batch upload with sRGB JPEG (Orion) + telemetry JSON & Blind JPEG (Crux)
+            with orion_jpg.open("rb") as fj1, crux_jpg.open("rb") as fj2:
+                r_batch = client.post(
+                    f"{cs_url}/api/captures/upload-batch",
+                    files=[
+                        ("files", ("orion_batch.jpg", fj1, "image/jpeg")),
+                        ("files", ("orion_batch.json", json.dumps(telemetry).encode("utf-8"), "application/json")),
+                        ("files", ("crux_batch.jpg", fj2, "image/jpeg")),
+                    ],
+                )
+            assert r_batch.status_code == 202, f"Batch upload failed: {r_batch.text}"
+            batch_json = r_batch.json()
+            assert batch_json["accepted"] == 2, f"Expected 2 batch accepted, got: {batch_json}"
+            batch_cids = [it["capture_id"] for it in batch_json["items"]]
+            all_cids = [cid1, cid2] + batch_cids
+
+            # Poll until all 4 reach COMPLETED
+            deadline = time.time() + 180.0
             caps_map = {}
             while time.time() < deadline:
-                caps = client.get("http://127.0.0.1:5000/api/captures").json()
+                caps = client.get(f"{cs_url}/api/captures").json()
                 caps_map = {c["captureId"]: c for c in caps}
-                s1 = caps_map.get(cid1, {}).get("status")
-                s2 = caps_map.get(cid2, {}).get("status")
-                if s1 == "FAILED" or s2 == "FAILED":
-                    raise AssertionError(f"Capture failed: s1={caps_map.get(cid1)}, s2={caps_map.get(cid2)}")
-                if s1 == "COMPLETED" and s2 == "COMPLETED":
+                statuses = [caps_map.get(cid, {}).get("status") for cid in all_cids]
+                if any(s == "FAILED" for s in statuses):
+                    raise AssertionError(f"Capture failed: {[caps_map.get(cid) for cid in all_cids]}")
+                if all(s == "COMPLETED" for s in statuses):
                     break
                 time.sleep(0.5)
             else:
@@ -334,33 +473,198 @@ def run_live_server_integration(
                   f"Dec={caps_map[cid1]['solvedDecDeg']:.2f}°, RMS={caps_map[cid1]['rmsErrorArcsec']}\"")
             print(f"  Capture 2 (Blind):  RA={caps_map[cid2]['solvedRaDeg']:.2f}°, "
                   f"Dec={caps_map[cid2]['solvedDecDeg']:.2f}°, RMS={caps_map[cid2]['rmsErrorArcsec']}\"")
+            print(f"  Batch sRGB JPEGs:   modes={[caps_map[c]['solveMode'] for c in batch_cids]}")
 
-            # Verify observatory stats & overlays
-            stats = client.get("http://127.0.0.1:5000/api/observatory/stats").json()
-            assert stats["completedCaptures"] == 2
+            # Verify observatory stats, hardware status/mode switching, & overlays
+            stats = client.get(f"{cs_url}/api/observatory/stats").json()
+            assert stats["completedCaptures"] == 4
+            assert stats.get("pythonEngineOnline") is True
             assert stats["skyCoveragePct"] > 0.5
             assert stats["totalIntegrationSec"] >= 192.0
+            assert stats["mosaicVersion"] > 0
+            assert isinstance(stats.get("hardware"), dict) and stats["hardware"].get("activeBackend") in ("opencl", "cpu")
 
-            overlays = client.get("http://127.0.0.1:5000/api/observatory/overlays").json()
-            assert len(overlays["footprints"]) == 2
+            hw_st = client.get(f"{cs_url}/api/hardware/status")
+            assert hw_st.status_code == 200 and hw_st.json().get("requestedMode") in ("auto", "gpu", "cpu")
+            r_cpu = client.put(f"{cs_url}/api/hardware/mode", json={"mode": "cpu"})
+            assert r_cpu.status_code == 200 and r_cpu.json().get("usingGpu") is False and r_cpu.json().get("activeBackend") == "cpu"
+            r_bad = client.put(f"{cs_url}/api/hardware/mode", json={"mode": "quantum"})
+            assert r_bad.status_code == 400
+            r_auto = client.put(f"{cs_url}/api/hardware/mode", json={"mode": "auto"})
+            assert r_auto.status_code == 200 and r_auto.json().get("requestedMode") == "auto"
+
+            overlays = client.get(f"{cs_url}/api/observatory/overlays").json()
+            assert len(overlays["footprints"]) == 4
             assert len(overlays["catalog"]["constellations"]) >= 15
             assert len(overlays["catalog"]["objects"]) >= 30
+            assert len(overlays["activeChunks"]) >= 1
+
+            # Verify overlap detection endpoint & treated-overlap hiding/persistence
+            overlaps = client.get(f"{cs_url}/api/captures/overlaps").json()
+            assert overlaps.get("source") == "wcs_exact", f"Unexpected overlap source: {overlaps}"
+            assert len(overlaps.get("pairs", [])) >= 2, f"Expected >=2 overlapping pairs, got {overlaps}"
+            assert len(overlaps.get("groups", [])) >= 2, f"Expected >=2 overlap groups, got {overlaps}"
+            total_ov_pairs = len(overlaps["pairs"])
+            assert overlaps.get("pendingCount") == total_ov_pairs and overlaps.get("resolvedCount") == 0
+            print(f"  Overlaps detected: {total_ov_pairs} pair(s), {len(overlaps['groups'])} group(s)")
+
+            # Mark one pair directly via /resolve, verify pendingCount drops, then reopen via /unresolve
+            p0 = overlaps["pairs"][0]
+            p0_key = f"{min(p0['captureIdA'], p0['captureIdB'])}|{max(p0['captureIdA'], p0['captureIdB'])}"
+            r_res = client.post(f"{cs_url}/api/captures/overlaps/resolve", json={"pairKeys": [p0_key]})
+            assert r_res.status_code == 200 and r_res.json().get("resolved") == 1
+            ov_res = client.get(f"{cs_url}/api/captures/overlaps").json()
+            assert ov_res.get("resolvedCount") == 1 and ov_res.get("pendingCount") == total_ov_pairs - 1
+            assert p0_key in (ov_res.get("resolvedPairKeys") or [])
+
+            r_unres = client.post(f"{cs_url}/api/captures/overlaps/unresolve", json={"pairKeys": [p0_key]})
+            assert r_unres.status_code == 200 and r_unres.json().get("unresolved") == 1
+            ov_unres = client.get(f"{cs_url}/api/captures/overlaps").json()
+            assert ov_unres.get("resolvedCount") == 0 and ov_unres.get("pendingCount") == total_ov_pairs
+
+            # Verify layer configuration update + auto-resolve pair + reprocess
+            prev_ver = stats["mosaicVersion"]
+            r_layers = client.put(
+                f"{cs_url}/api/captures/layers",
+                json={
+                    "layers": [
+                        {"captureId": cid1, "layerOrder": 10, "opacity": 0.45, "isVisible": True, "featherPct": 12.0},
+                        {"captureId": cid2, "layerOrder": 2, "opacity": 0.80, "isVisible": True, "featherPct": 6.0},
+                    ],
+                    "reprocess": True,
+                    "resolvePairKeys": [p0_key],
+                },
+            )
+            assert r_layers.status_code == 200, f"Layer update failed: {r_layers.text}"
+            lyr_resp = r_layers.json()
+            assert lyr_resp["updated"] == 2 and lyr_resp["reprocessing"] is True
+            assert lyr_resp.get("resolvedOverlaps") == 1
+            ov_after_apply = client.get(f"{cs_url}/api/captures/overlaps").json()
+            assert ov_after_apply.get("resolvedCount") == 1 and ov_after_apply.get("pendingCount") == total_ov_pairs - 1
+
+            updated_caps = {c["captureId"]: c for c in client.get(f"{cs_url}/api/captures").json()}
+            assert updated_caps[cid1]["layerOrder"] == 10
+            assert abs(updated_caps[cid1]["opacity"] - 0.45) < 1e-4
+            assert abs(updated_caps[cid1]["featherPct"] - 12.0) < 1e-4
+
+            # Wait for mosaic reprocess to finish and bump version
+            re_deadline = time.time() + 120.0
+            while time.time() < re_deadline:
+                st_now = client.get(f"{cs_url}/api/observatory/stats").json()
+                if st_now["mosaicVersion"] != prev_ver and not st_now.get("engineBusy"):
+                    break
+                time.sleep(0.4)
+            else:
+                raise TimeoutError("Timed out waiting for layer-config mosaic reprocess")
+
+            # Verify UI assets (2D + Spherical + Photo Config modules) are served cleanly
+            for asset in ("/", "/css/observatory.css", "/js/sphere-viewer.js", "/js/photo-config.js", "/js/observatory.js"):
+                r_a = client.get(f"{cs_url}{asset}")
+                assert r_a.status_code == 200 and len(r_a.content) > 200, f"Failed to serve {asset}: {r_a.status_code}"
+            html_txt = client.get(f"{cs_url}/").text
+            assert "btnModeSphere" in html_txt and "btnPhotoConfig" in html_txt and "photoConfigModal" in html_txt
+            assert "hwAccelBox" in html_txt and "hwBackendBadge" in html_txt and "btnHwAuto" in html_txt and "btnHwCpu" in html_txt
 
             # Verify DZI manifest + mapped & unmapped DeepZoom tiles (no 404s!)
-            dzi = client.get("http://127.0.0.1:5000/mosaic_tiles/sky_mosaic.dzi")
+            dzi = client.get(f"{cs_url}/mosaic_tiles/sky_mosaic.dzi")
             assert dzi.status_code == 200 and 'Width="16384"' in dzi.text
 
-            t0 = client.get("http://127.0.0.1:5000/mosaic_tiles/sky_mosaic_files/0/0_0.jpg")
+            t0 = client.get(f"{cs_url}/mosaic_tiles/sky_mosaic_files/0/0_0.jpg")
             assert t0.status_code == 200 and len(t0.content) > 500
 
-            t_unmapped = client.get("http://127.0.0.1:5000/mosaic_tiles/sky_mosaic_files/14/63_31.jpg")
+            t_unmapped = client.get(f"{cs_url}/mosaic_tiles/sky_mosaic_files/14/63_31.jpg")
             assert t_unmapped.status_code == 200 and len(t_unmapped.content) > 200
 
-            # Verify Mosaic Reprocess endpoint
-            r_rep = client.post("http://127.0.0.1:5000/api/mosaic/reprocess")
+            # Verify Mosaic Reprocess endpoint returns job tracking metadata
+            r_rep = client.post(f"{cs_url}/api/mosaic/reprocess")
             assert r_rep.status_code == 202
+            rep_body = r_rep.json()
+            assert rep_body.get("queued") is True and rep_body.get("jobId", 0) >= 1
+            rep_job_id = rep_body["jobId"]
 
-            print("  All live API, DeepZoom tile, and Observatory UI checks PASSED!")
+            rep_deadline = time.time() + 120.0
+            while time.time() < rep_deadline:
+                st_rep = client.get(f"{cs_url}/api/observatory/stats").json()
+                rs = st_rep.get("reprocessStatus") or {}
+                if rs.get("jobId", 0) >= rep_job_id and rs.get("state") == "completed" and not st_rep.get("engineBusy"):
+                    assert rs.get("processedCaptures") == 4, f"Expected 4 processed captures, got {rs}"
+                    assert st_rep["skyCoveragePct"] > 0.5
+                    break
+                if rs.get("jobId", 0) >= rep_job_id and rs.get("state") == "error":
+                    raise AssertionError(f"Reprocess failed: {rs}")
+                time.sleep(0.4)
+            else:
+                raise TimeoutError("Timed out waiting for manual mosaic reprocess")
+
+            # Verify DELETE capture + reprocess preserves all remaining captures visually (non-blank tiles!)
+            prev_ver_del = client.get(f"{cs_url}/api/observatory/stats").json()["mosaicVersion"]
+            r_del = client.delete(f"{cs_url}/api/captures/{cid2}")
+            assert r_del.status_code == 200, f"Delete failed: {r_del.text}"
+            r_rep_del = client.post(f"{cs_url}/api/mosaic/reprocess")
+            assert r_rep_del.status_code == 202
+            del_job_id = r_rep_del.json()["jobId"]
+
+            del_deadline = time.time() + 120.0
+            while time.time() < del_deadline:
+                st_del = client.get(f"{cs_url}/api/observatory/stats").json()
+                rs_del = st_del.get("reprocessStatus") or {}
+                if rs_del.get("jobId", 0) >= del_job_id and rs_del.get("state") == "completed" and not st_del.get("engineBusy"):
+                    assert st_del["completedCaptures"] == 3, f"Expected 3 remaining captures, got {st_del}"
+                    assert rs_del.get("processedCaptures") == 3, f"Expected 3 processed captures after delete, got {rs_del}"
+                    assert st_del["mosaicVersion"] > prev_ver_del, "Mosaic version did not advance after delete+reprocess"
+                    assert st_del["activeChunks"] >= 1 and st_del["skyCoveragePct"] > 0.5
+                    break
+                if rs_del.get("jobId", 0) >= del_job_id and rs_del.get("state") == "error":
+                    raise AssertionError(f"Post-delete reprocess failed: {rs_del}")
+                time.sleep(0.4)
+            else:
+                raise TimeoutError("Timed out waiting for post-delete mosaic reprocess")
+
+            # Verify level-10 tiles for remaining active chunks actually contain star signal (not blank!)
+            ov_after_del = client.get(f"{cs_url}/api/observatory/overlays").json()
+            assert len(ov_after_del["activeChunks"]) >= 1
+            sample_cx, sample_cy = ov_after_del["activeChunks"][0]
+            tile_l10 = client.get(f"{cs_url}/mosaic_tiles/sky_mosaic_files/10/{sample_cx // 4}_{sample_cy // 4}.jpg")
+            assert tile_l10.status_code == 200
+            from io import BytesIO
+            tile_arr = np.asarray(Image.open(BytesIO(tile_l10.content)))
+            assert int(np.max(tile_arr)) > 40, f"Remaining capture tile appears blank after delete+reprocess (max={np.max(tile_arr)})"
+            print("  Delete + Atomic Reprocess + Non-Blank Tile Retention PASSED!")
+
+            # Verify stuck PENDING capture recovery & clearing stale ErrorMessage
+            stuck_id = str(uuid.uuid4())
+            stuck_dir = config.CAPTURES_DIR / stuck_id
+            stuck_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(orion_jpg, stuck_dir / "stuck_orion.jpg")
+            conn_db = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
+            conn_db.execute(
+                """
+                INSERT INTO Captures (
+                    CaptureId, CreatedUtc, Status, ErrorMessage, IsBlindSolve, ImageFileName,
+                    PreviewFileName, HasTelemetry, TotalIntegrationSec, LayerOrder, Opacity, IsVisible, FeatherPct
+                ) VALUES (?, datetime('now'), 'PENDING', 'Aguardando motor científico Python.', 1, 'stuck_orion.jpg',
+                          'preview_stretched.jpg', 0, 60.0, 99, 1.0, 1, 8.0)
+                """,
+                (stuck_id,),
+            )
+            conn_db.commit()
+            conn_db.close()
+
+            r_pend = client.post(f"{cs_url}/api/captures/process-pending")
+            assert r_pend.status_code == 202
+            p_deadline = time.time() + 120.0
+            while time.time() < p_deadline:
+                rec = client.get(f"{cs_url}/api/captures/{stuck_id}").json()
+                if rec.get("status") == "COMPLETED":
+                    assert not rec.get("errorMessage"), f"Expected cleared errorMessage, got {rec.get('errorMessage')}"
+                    break
+                if rec.get("status") == "FAILED":
+                    raise AssertionError(f"Recovered pending capture failed: {rec}")
+                time.sleep(0.5)
+            else:
+                raise TimeoutError("Timed out waiting for stuck PENDING capture recovery")
+
+            print("  All live API, Overlaps, Layer Config, Pending Recovery, Spherical/2D UI, and DeepZoom checks PASSED!")
     finally:
         cs_proc.terminate()
         py_proc.terminate()

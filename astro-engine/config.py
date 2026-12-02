@@ -13,6 +13,8 @@ MOSAIC_CHUNKS_DIR = MOSAIC_STATE_DIR / "chunks"
 MOSAIC_META_PATH = MOSAIC_STATE_DIR / "mosaic_meta.json"
 
 STAR_CATALOG_DB = DATA_DIR / "star_catalog.db"
+QUAD_INDEX_PATH = DATA_DIR / "quad_index.npz"
+BUNDLED_BSC5_GZ = ENGINE_DIR / "catalogs" / "bsc5.csv.gz"
 DEEP_SKY_JSON = DATA_DIR / "deep_sky_catalog.json"
 OBSERVATORY_DB = DATA_DIR / "observatory.db"
 

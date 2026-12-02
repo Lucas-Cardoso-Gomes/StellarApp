@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import json
+import math
 import sqlite3
 from pathlib import Path
 from typing import List, Tuple
@@ -437,10 +439,18 @@ DEEP_SKY_OBJECTS = [
 ]
 
 
+def _angular_sep_deg(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    r1, d1, r2, d2 = map(math.radians, (ra1, dec1, ra2, dec2))
+    c = math.sin(d1) * math.sin(d2) + math.cos(d1) * math.cos(d2) * math.cos(r1 - r2)
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
 def build_star_catalog(db_path: Path, hyg_csv: Path | None = None, mag_limit: float = 8.5) -> int:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if db_path.exists():
         db_path.unlink()
+    if config.QUAD_INDEX_PATH.exists():
+        config.QUAD_INDEX_PATH.unlink(missing_ok=True)
 
     conn = sqlite3.connect(str(db_path))
     cur = conn.cursor()
@@ -479,6 +489,37 @@ def build_star_catalog(db_path: Path, hyg_csv: Path | None = None, mag_limit: fl
                     rows.append((hip, name, con, (ra_hr * 15.0) % 360.0, dec_deg, vmag, bv))
                 except Exception:
                     continue
+        cur.executemany(
+            "INSERT INTO stars (hip_id, name, constellation, ra_deg, dec_deg, vmag, bv) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        count = len(rows)
+    elif config.BUNDLED_BSC5_GZ.exists():
+        rows: List[Tuple[int, str, str, float, float, float, float]] = []
+        with gzip.open(config.BUNDLED_BSC5_GZ, "rt", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for r in reader:
+                try:
+                    rows.append((
+                        int(r.get("hip_id") or 0),
+                        (r.get("name") or "").strip(),
+                        (r.get("constellation") or "").strip(),
+                        float(r["ra_deg"]) % 360.0,
+                        float(r["dec_deg"]),
+                        float(r["vmag"]),
+                        float(r.get("bv") or 0.0),
+                    ))
+                except Exception:
+                    continue
+        # Merge any entries from BRIGHT_STARS not already present within 0.05 deg
+        for b_hip, b_name, b_con, b_ra, b_dec, b_vmag, b_bv in BRIGHT_STARS:
+            found = False
+            for r in rows:
+                if abs(r[4] - b_dec) < 0.1 and _angular_sep_deg(r[3], r[4], b_ra, b_dec) <= 0.05:
+                    found = True
+                    break
+            if not found:
+                rows.append((b_hip, b_name, b_con, b_ra % 360.0, b_dec, b_vmag, b_bv))
         cur.executemany(
             "INSERT INTO stars (hip_id, name, constellation, ra_deg, dec_deg, vmag, bv) VALUES (?, ?, ?, ?, ?, ?, ?)",
             rows,

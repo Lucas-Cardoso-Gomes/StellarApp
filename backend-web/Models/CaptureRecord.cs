@@ -63,4 +63,10 @@ public class CaptureRecord
 
     public string? FootprintJson { get; set; }
     public string? WcsJsonPath { get; set; }
+
+    // Mosaic layer composition settings
+    public int LayerOrder { get; set; } = 0;       // Higher value renders on top
+    public double Opacity { get; set; } = 1.0;     // 0.0..1.0 overlap opacity (1 - transparency)
+    public bool IsVisible { get; set; } = true;    // Whether capture is included in mosaic
+    public double FeatherPct { get; set; } = 8.0;  // Edge feather width as % of short side (0..30)
 }

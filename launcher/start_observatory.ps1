@@ -51,36 +51,87 @@ if ($LASTEXITCODE -ne 0) {
 $PythonProc = $null
 $DotnetProc = $null
 
+function Find-FreeTcpPort {
+    param(
+        [int]$StartPort,
+        [int]$MaxTries = 50
+    )
+    for ($offset = 0; $offset -lt $MaxTries; $offset++) {
+        $candidate = $StartPort + $offset
+        $listener = $null
+        try {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $candidate)
+            $listener.Start()
+            $listener.Stop()
+            return $candidate
+        } catch {
+            if ($listener) {
+                try { $listener.Stop() } catch {}
+            }
+        }
+    }
+    throw "Nenhuma porta TCP livre encontrada a partir da porta $StartPort."
+}
+
+$PreferredPyPort = if ($env:ASTRO_PYTHON_PORT) { [int]$env:ASTRO_PYTHON_PORT } else { 8011 }
+$WebPort = if ($env:ASTRO_WEB_PORT) { [int]$env:ASTRO_WEB_PORT } else { 5000 }
+$PythonPort = Find-FreeTcpPort -StartPort $PreferredPyPort
+if ($PythonPort -ne $PreferredPyPort) {
+    Write-Host "      Porta $PreferredPyPort ja estava ocupada; usando porta livre $PythonPort para o motor Python." -ForegroundColor Yellow
+}
+
+$env:ASTRO_PYTHON_PORT = "$PythonPort"
+$env:ASTRO_PYTHON_URL = "http://127.0.0.1:$PythonPort"
+$env:ASTRO_BACKEND_URL = "http://127.0.0.1:$WebPort"
+
 try {
-    # 4. Start Python scientific engine (127.0.0.1:8001)
-    Write-Host "[4/5] Iniciando motor cientifico Python em http://127.0.0.1:8001..." -ForegroundColor Yellow
+    # 4. Start Python scientific engine (127.0.0.1:$PythonPort)
+    Write-Host "[4/5] Iniciando motor cientifico Python em http://127.0.0.1:$PythonPort..." -ForegroundColor Yellow
     $PythonProc = Start-Process -FilePath $VenvPython `
-        -ArgumentList "-m uvicorn main:app --host 127.0.0.1 --port 8001 --log-level warning" `
+        -ArgumentList "-m uvicorn main:app --host 127.0.0.1 --port $PythonPort --log-level warning" `
         -WorkingDirectory $EngineDir `
         -PassThru `
         -NoNewWindow
 
     $pyReady = $false
-    for ($i = 0; $i -lt 30; $i++) {
+    $pyHealth = $null
+    for ($i = 0; $i -lt 40; $i++) {
         Start-Sleep -Milliseconds 500
+        if ($PythonProc.HasExited) {
+            throw "Motor Python encerrou inesperadamente ao iniciar (codigo $($PythonProc.ExitCode))."
+        }
         try {
-            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8001/health" -UseBasicParsing -TimeoutSec 2
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$PythonPort/health" -UseBasicParsing -TimeoutSec 2
             if ($resp.StatusCode -eq 200) {
-                $pyReady = $true
-                break
+                $health = $resp.Content | ConvertFrom-Json
+                if ($health.service -eq "astro-observatory-engine") {
+                    $pyReady = $true
+                    $pyHealth = $health
+                    break
+                }
             }
         } catch {}
     }
     if (-not $pyReady) {
-        throw "Motor Python nao respondeu em http://127.0.0.1:8001/health"
+        throw "Motor Python nao respondeu como astro-observatory-engine em http://127.0.0.1:$PythonPort/health"
     }
-    Write-Host "      Motor Python online!" -ForegroundColor Green
+    Write-Host "      Motor Python online em http://127.0.0.1:$PythonPort!" -ForegroundColor Green
+    if ($pyHealth -and $pyHealth.hardware) {
+        $hw = $pyHealth.hardware
+        if ($hw.using_gpu) {
+            Write-Host "      Aceleracao GPU ativa ($($hw.active_backend)): $($hw.device_name) ($($hw.global_mem_mb) MB)" -ForegroundColor Cyan
+        } elseif ($hw.fallback_active) {
+            Write-Host "      Aceleracao em Fallback CPU: $($hw.device_name) ($($hw.fallback_reason))" -ForegroundColor Yellow
+        } else {
+            Write-Host "      Modo CPU ativo: $($hw.device_name)" -ForegroundColor DarkGray
+        }
+    }
 
-    # 5. Start C# ASP.NET Core web server bound to 0.0.0.0:5000 (LAN Wi-Fi accessible)
-    Write-Host "[5/5] Iniciando servidor web C# em http://0.0.0.0:5000..." -ForegroundColor Yellow
+    # 5. Start C# ASP.NET Core web server bound to 0.0.0.0:$WebPort (LAN Wi-Fi accessible)
+    Write-Host "[5/5] Iniciando servidor web C# em http://0.0.0.0:$WebPort..." -ForegroundColor Yellow
     $DllPath = Join-Path $BackendDir "bin\Release\net8.0\AstroObservatory.dll"
     $DotnetProc = Start-Process -FilePath "dotnet" `
-        -ArgumentList "`"$DllPath`" --urls http://0.0.0.0:5000" `
+        -ArgumentList "`"$DllPath`" --urls http://0.0.0.0:$WebPort" `
         -WorkingDirectory $BackendDir `
         -PassThru `
         -NoNewWindow
@@ -88,8 +139,11 @@ try {
     $webReady = $false
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Milliseconds 500
+        if ($DotnetProc.HasExited) {
+            throw "Servidor ASP.NET Core encerrou inesperadamente (codigo $($DotnetProc.ExitCode)). Verifique se a porta $WebPort ja esta em uso."
+        }
         try {
-            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:5000/api/health" -UseBasicParsing -TimeoutSec 2
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$WebPort/api/health" -UseBasicParsing -TimeoutSec 2
             if ($resp.StatusCode -eq 200) {
                 $webReady = $true
                 break
@@ -97,24 +151,24 @@ try {
         } catch {}
     }
     if (-not $webReady) {
-        throw "Servidor ASP.NET Core nao respondeu em http://127.0.0.1:5000/api/health"
+        throw "Servidor ASP.NET Core nao respondeu em http://127.0.0.1:$WebPort/api/health"
     }
 
     Write-Host ""
     Write-Host "Observatorio pronto!" -ForegroundColor Green
-    Write-Host "  Interface Web Local: http://localhost:5000" -ForegroundColor White
+    Write-Host "  Interface Web Local: http://localhost:$WebPort" -ForegroundColor White
 
     $LanIps = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -ne "127.0.0.1" -and $_.PrefixOrigin -ne "WellKnown" } |
         Select-Object -ExpandProperty IPAddress -Unique
     foreach ($ip in $LanIps) {
-        Write-Host "  IP na Rede Wi-Fi (configurar no AstroStacker): http://${ip}:5000" -ForegroundColor Cyan
+        Write-Host "  IP na Rede Wi-Fi (configurar no AstroStacker): http://${ip}:$WebPort" -ForegroundColor Cyan
     }
 
     Write-Host ""
     Write-Host "Pressione Ctrl+C ou feche esta janela para encerrar o Observatorio." -ForegroundColor DarkGray
 
-    Start-Process "http://localhost:5000"
+    Start-Process "http://localhost:$WebPort"
     Wait-Process -Id $DotnetProc.Id
 }
 finally {

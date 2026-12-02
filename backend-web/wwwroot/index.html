@@ -18,33 +18,62 @@
     </div>
 
     <div class="topbar-actions">
+      <div class="view-mode-switch" role="group" aria-label="Modo de visualização do céu">
+        <button id="btnMode2D" class="mode-btn active" type="button" title="Visualização plana equiretangular 2D">2D</button>
+        <button id="btnModeSphere" class="mode-btn" type="button" title="Visualização esférica celeste 3D">Esférico</button>
+      </div>
       <div class="layer-toggles">
         <label class="toggle-chip"><input type="checkbox" id="chkGrid" checked /> Grade RA/Dec</label>
         <label class="toggle-chip"><input type="checkbox" id="chkConstellations" checked /> Constelações</label>
         <label class="toggle-chip"><input type="checkbox" id="chkDso" checked /> Messier / NGC</label>
         <label class="toggle-chip"><input type="checkbox" id="chkFootprints" checked /> Footprints</label>
       </div>
+      <button id="btnPhotoConfig" class="btn btn-outline btn-config-photos" title="Configurar sobreposições, ordem e transparência das fotos">
+        ⚙ Configurar Fotos <span id="overlapCountBadge" class="badge-pill hidden">0</span>
+      </button>
       <button id="btnNightMode" class="btn btn-outline" title="Alternar visão noturna vermelha">Modo Noturno</button>
-      <button id="btnUploadModal" class="btn btn-primary">+ Upload Manual</button>
+      <button id="btnUploadModal" class="btn btn-outline">+ Upload Manual</button>
+      <button id="btnBatchModal" class="btn btn-primary">+ Importar em Lote</button>
       <button id="btnReprocess" class="btn btn-outline">Reprocessar Mosaico</button>
     </div>
   </header>
 
   <main class="workspace">
-    <!-- Interactive Sky Canvas -->
+    <!-- Interactive Sky Canvas (2D DeepZoom + 3D Spherical View) -->
     <section class="sky-stage">
       <div id="osdViewer" class="osd-viewer"></div>
       <canvas id="skyOverlayCanvas" class="sky-overlay"></canvas>
+
+      <!-- Spherical Celestial Mode Container -->
+      <div id="sphereContainer" class="sphere-container hidden">
+        <canvas id="sphereGlCanvas" class="sphere-gl-canvas"></canvas>
+        <canvas id="sphereOverlayCanvas" class="sky-overlay"></canvas>
+        <div class="sphere-controls">
+          <div class="sphere-submode-switch" role="group" aria-label="Tipo de projeção esférica">
+            <button id="btnSphereGlobe" class="sphere-sub-btn active" type="button" title="Visualização externa da esfera celeste 3D">Globo 3D</button>
+            <button id="btnSphereDome" class="sphere-sub-btn" type="button" title="Visualização interna estilo planetário">Cúpula</button>
+          </div>
+          <div class="sphere-nav-btns">
+            <button id="btnSphereZoomIn" class="sphere-nav-btn" type="button" title="Aproximar">+</button>
+            <button id="btnSphereZoomOut" class="sphere-nav-btn" type="button" title="Afastar">−</button>
+            <button id="btnSphereReset" class="sphere-nav-btn" type="button" title="Resetar esfera">⌂</button>
+          </div>
+        </div>
+      </div>
 
       <!-- Live RA/Dec Cursor HUD -->
       <div class="coord-hud" id="coordHud">
         <div><span class="hud-lbl">RA (J2000):</span> <span id="hudRa">--h --m --.--s</span></div>
         <div><span class="hud-lbl">DEC:</span> <span id="hudDec">+--° --' --"</span></div>
         <div><span class="hud-lbl">Graus:</span> <span id="hudDeg">---.---°, --.---°</span></div>
+        <div id="hudModeRow" class="hud-mode-row"><span class="hud-lbl">Modo:</span> <span id="hudModeLabel">2D Equiretangular</span></div>
       </div>
 
       <!-- Click-to-inspect popup -->
       <div id="inspectPopup" class="inspect-popup hidden"></div>
+
+      <!-- Status & Reprocess Notifications -->
+      <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="false"></div>
     </section>
 
     <!-- Observatory Telemetry & Captures Sidebar -->
@@ -72,18 +101,38 @@
         <div id="lanUrls" class="lan-urls">Detectando IP local...</div>
       </div>
 
+      <div class="hw-box" id="hwAccelBox">
+        <div class="hw-header">
+          <span class="hw-title">Aceleração de Hardware</span>
+          <span id="hwBackendBadge" class="hw-badge hw-badge-cpu">Detectando...</span>
+        </div>
+        <div id="hwDeviceName" class="hw-device">Verificando GPU / CPU...</div>
+        <div class="hw-controls-row">
+          <div class="hw-mode-switch" role="group" aria-label="Modo de aceleração de hardware">
+            <button type="button" id="btnHwAuto" class="hw-mode-btn active" data-hw-mode="auto" title="Usa GPU automaticamente com fallback seguro para CPU">Auto</button>
+            <button type="button" id="btnHwGpu" class="hw-mode-btn" data-hw-mode="gpu" title="Prioriza GPU OpenCL (com fallback automático para CPU)">GPU</button>
+            <button type="button" id="btnHwCpu" class="hw-mode-btn" data-hw-mode="cpu" title="Força processamento somente via CPU">CPU</button>
+          </div>
+          <span id="hwOpsMeta" class="hw-ops-meta"></span>
+        </div>
+        <div id="hwFallbackNote" class="hw-fallback-note hidden"></div>
+      </div>
+
       <div class="captures-header">
         <h2>Capturas &amp; Astrometria</h2>
-        <button id="btnRefresh" class="btn-mini">Atualizar</button>
+        <div class="captures-header-actions">
+          <button id="btnRetryFailed" class="btn-mini btn-warn hidden" title="Reenfileirar fotos que falharam">Re-resolver Falhas</button>
+          <button id="btnRefresh" class="btn-mini">Atualizar</button>
+        </div>
       </div>
 
       <div id="capturesList" class="captures-list">
-        <div class="empty-state">Nenhuma captura integrada ainda. Envie pelo app AstroStacker ou clique em "+ Upload Manual".</div>
+        <div class="empty-state">Nenhuma captura integrada ainda. Envie pelo app AstroStacker ou clique em "+ Importar em Lote".</div>
       </div>
     </aside>
   </main>
 
-  <!-- Manual Upload Modal -->
+  <!-- Single Manual Upload Modal -->
   <div id="uploadModal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-header">
@@ -92,8 +141,8 @@
       </div>
       <form id="uploadForm" class="modal-form">
         <label>
-          <span>Imagem Empilhada (TIFF 16-bit, PNG ou JPEG)*</span>
-          <input type="file" id="fileImage" accept=".tif,.tiff,.png,.jpg,.jpeg" required />
+          <span>Imagem Empilhada (TIFF 16-bit, PNG, JPEG ou WebP)*</span>
+          <input type="file" id="fileImage" accept=".tif,.tiff,.png,.jpg,.jpeg,.webp" required />
         </label>
         <label>
           <span>Telemetria JSON (Opcional — omita para <em>Blind Plate Solving</em>)</span>
@@ -108,6 +157,124 @@
     </div>
   </div>
 
+  <!-- Batch Import Modal -->
+  <div id="batchModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3>Importar Fotos em Lote</h3>
+        <button id="btnCloseBatchModal" class="btn-mini">✕</button>
+      </div>
+
+      <div id="batchDropzone" class="dropzone">
+        <div class="dropzone-icon">✦</div>
+        <p class="dropzone-title">Arraste e solte várias fotos astronômicas aqui</p>
+        <p class="dropzone-sub">Suporta TIFF 16-bit, PNG, JPEG e WebP (+ arquivos .json de telemetria opcionais)</p>
+        <div class="dropzone-buttons">
+          <button type="button" id="btnPickBatchImages" class="btn btn-primary">Selecionar Fotos</button>
+          <button type="button" id="btnPickBatchFolder" class="btn btn-outline">Selecionar Pasta</button>
+        </div>
+        <input type="file" id="fileBatchImages" multiple accept=".tif,.tiff,.png,.jpg,.jpeg,.webp,.json" class="hidden" />
+        <input type="file" id="fileBatchFolder" webkitdirectory directory multiple class="hidden" />
+      </div>
+
+      <div class="batch-meta-row">
+        <span id="batchSummary" class="batch-summary">Nenhum arquivo selecionado.</span>
+        <button type="button" id="btnClearBatch" class="btn-mini hidden">Limpar Lista</button>
+      </div>
+
+      <div id="batchFileList" class="batch-file-list hidden"></div>
+
+      <div id="batchProgressWrap" class="batch-progress-wrap hidden">
+        <div class="batch-progress-bar">
+          <div id="batchProgressFill" class="batch-progress-fill" style="width: 0%"></div>
+        </div>
+        <div id="batchStatus" class="upload-status"></div>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" id="btnCancelBatch" class="btn btn-outline">Cancelar</button>
+        <button type="button" id="btnSubmitBatch" class="btn btn-primary" disabled>Importar Lote &amp; Resolver</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Original Photo Lightbox Modal -->
+  <div id="imageLightbox" class="modal-backdrop hidden">
+    <div class="modal-card lightbox-modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="lightboxTitle">Visualização da Captura</h3>
+          <p id="lightboxMeta" class="subtitle"></p>
+        </div>
+        <button id="btnCloseLightbox" class="btn-mini">✕</button>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightboxImg" src="" alt="Captura original" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Photo Layers & Overlap Configuration Modal -->
+  <div id="photoConfigModal" class="modal-backdrop hidden">
+    <div class="modal-card photo-config-modal">
+      <div class="modal-header photo-config-header">
+        <div>
+          <h3>Configuração de Fotos &amp; Sobreposições</h3>
+          <p class="subtitle">Escolha qual foto fica por cima e ajuste a transparência entre fotos que se sobrepõem no mosaico</p>
+        </div>
+        <div class="photo-config-tabs">
+          <button type="button" id="tabConfigOverlaps" class="config-tab-btn active">Sobreposições (0)</button>
+          <button type="button" id="tabConfigLayers" class="config-tab-btn">Ordem das Camadas (0)</button>
+          <button type="button" id="btnClosePhotoConfig" class="btn-mini">✕</button>
+        </div>
+      </div>
+
+      <div class="photo-config-body">
+        <!-- Left Panel: Overlapping Pairs / Global Z-Order Stack -->
+        <div id="photoConfigList" class="photo-config-list"></div>
+
+        <!-- Right Panel: Live WCS-Aligned Overlap Preview + Layer Sliders -->
+        <div class="photo-config-editor">
+          <div class="preview-toolbar">
+            <div class="preview-title-wrap">
+              <strong id="overlapPreviewTitle">Preview de Sobreposição</strong>
+              <span id="overlapPreviewSub" class="subtitle"></span>
+            </div>
+            <div class="preview-toolbar-actions">
+              <button type="button" id="btnSwapOverlapPair" class="btn btn-outline btn-sm hidden" title="Trocar qual foto fica por cima">⇅ Inverter Ordem</button>
+              <button type="button" id="btnMarkOverlapResolved" class="btn btn-outline btn-sm btn-resolve-pair hidden" title="Marcar esta combinação como tratada e ocultar da lista">✓ Marcar Tratada</button>
+              <label class="toggle-chip toggle-chip-sm"><input type="checkbox" id="chkPreviewBorders" checked /> Bordas</label>
+              <button type="button" id="btnLocateOverlap" class="btn-mini hidden" title="Centralizar esta região no mapa principal">Localizar no Mapa</button>
+            </div>
+          </div>
+
+          <div class="overlap-preview-stage">
+            <canvas id="overlapPreviewCanvas" width="540" height="330"></canvas>
+            <div id="overlapPreviewLoading" class="preview-loading hidden">Projetando astrometria (TAN-SIP)...</div>
+            <div class="preview-zoom-controls">
+              <button type="button" id="btnPreviewZoomIn" class="btn-mini" title="Aproximar preview">+</button>
+              <button type="button" id="btnPreviewZoomOut" class="btn-mini" title="Afastar preview">−</button>
+              <button type="button" id="btnPreviewZoomReset" class="btn-mini" title="Zoom padrão">1×</button>
+            </div>
+          </div>
+
+          <div id="overlapLayerControls" class="overlap-layer-controls"></div>
+        </div>
+      </div>
+
+      <div class="photo-config-footer">
+        <div id="photoConfigStatus" class="upload-status"></div>
+        <div class="modal-actions">
+          <button type="button" id="btnResetPhotoConfig" class="btn btn-outline">Restaurar Padrões</button>
+          <button type="button" id="btnCancelPhotoConfig" class="btn btn-outline">Fechar</button>
+          <button type="button" id="btnApplyPhotoConfig" class="btn btn-primary">Aplicar no Mosaico</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/js/sphere-viewer.js"></script>
+  <script src="/js/photo-config.js"></script>
   <script src="/js/observatory.js"></script>
 </body>
 </html>

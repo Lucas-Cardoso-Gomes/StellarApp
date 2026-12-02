@@ -14,7 +14,7 @@ StellarApp/
 │   ├── app/src/main/cpp/        # Motor C++: raw_demosaic, star_align, sigma_stacker, stretch_export, jni_bridge
 │   ├── app/src/main/java/...    # Camera2 manual, Intervalômetro, Sensores/GPS, Retrofit Wi-Fi, UI Compose
 │   └── README.md                # Guia de configuração do OpenCV Android SDK e build do APK
-├── astro-engine/                # Motor Científico Python (FastAPI 127.0.0.1:8001)
+├── astro-engine/                # Motor Científico Python (FastAPI 127.0.0.1:8011)
 │   ├── init_catalog.py          # Gera catálogo offline SQLite (star_catalog.db) + Messier/constelações
 │   ├── telemetry_to_radec.py    # Conversão Alt-Az + UTC + GPS -> (RA, Dec) inicial e escala de placa
 │   ├── wcs_utils.py             # Projeção tangencial TAN + distorção polinomial SIP
@@ -46,7 +46,7 @@ O script realiza automaticamente:
 1. Cria `astro-engine\.venv` e instala as dependências Python (usando `astro-engine\wheelhouse\` se presente para operação sem internet, ou `pip --prefer-binary`).
 2. Gera o catálogo estelar offline (`data/star_catalog.db`), constelações/DSOs (`data/deep_sky_catalog.json`) e o manifesto DeepZoom inicial (`data/mosaic_tiles/sky_mosaic.dzi`).
 3. Compila o backend **C# ASP.NET Core** e inicia:
-   - Motor científico Python em `http://127.0.0.1:8001`
+   - Motor científico Python em `http://127.0.0.1:8011` (ou próxima porta livre se ocupada)
    - Servidor web do Observatório em `http://0.0.0.0:5000` (aberto na rede Wi-Fi local)
 4. Exibe o IP local da máquina (ex.: `http://192.168.1.50:5000`) para configurar na aba **Sincronizar** do app Android **AstroStacker** e abre `http://localhost:5000` no navegador.
 
