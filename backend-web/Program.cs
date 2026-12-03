@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -48,6 +49,7 @@ builder.Services.AddHttpClient<PythonEngineClient>(client =>
 });
 builder.Services.AddHostedService<PendingCaptureRecoveryService>();
 
+builder.Services.AddSingleton<AdminAuthService>();
 builder.Services.AddSingleton(new BlankTileProvider(mosaicTilesDir));
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
 
@@ -160,11 +162,51 @@ using (var scope = app.Services.CreateScope())
         CREATE INDEX IF NOT EXISTS "IX_ResolvedOverlaps_CaptureIdA" ON "ResolvedOverlaps" ("CaptureIdA");
         CREATE INDEX IF NOT EXISTS "IX_ResolvedOverlaps_CaptureIdB" ON "ResolvedOverlaps" ("CaptureIdB");
         """);
+
+    // Ensure AdminSettings table exists for existing SQLite databases
+    db.Database.ExecuteSqlRaw("""
+        CREATE TABLE IF NOT EXISTS "AdminSettings" (
+            "Key" TEXT NOT NULL CONSTRAINT "PK_AdminSettings" PRIMARY KEY,
+            "Value" TEXT NOT NULL,
+            "UpdatedUtc" TEXT NOT NULL
+        );
+        """);
+
+    var adminAuth = scope.ServiceProvider.GetRequiredService<AdminAuthService>();
+    adminAuth.Initialize(db);
 }
 
 // Serve static web UI (offline OpenSeadragon + Observatory interface)
 app.UseDefaultFiles();
 app.UseStaticFiles();
+
+// Protect sensitive static artifacts (/solved/* and /captures/*.json) from unauthenticated access
+app.Use(async (ctx, next) =>
+{
+    var path = ctx.Request.Path;
+    if (path.StartsWithSegments("/solved", StringComparison.OrdinalIgnoreCase))
+    {
+        var auth = ctx.RequestServices.GetRequiredService<AdminAuthService>();
+        if (!auth.IsAdmin(ctx))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+    }
+    else if (path.StartsWithSegments("/captures", StringComparison.OrdinalIgnoreCase) &&
+             path.Value is not null &&
+             path.Value.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+    {
+        var auth = ctx.RequestServices.GetRequiredService<AdminAuthService>();
+        if (!auth.IsAdmin(ctx))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+    }
+
+    await next();
+});
 
 var contentTypeProvider = new FileExtensionContentTypeProvider();
 contentTypeProvider.Mappings[".tiff"] = "image/tiff";
@@ -184,6 +226,36 @@ app.UseStaticFiles(new StaticFileOptions
     FileProvider = new PhysicalFileProvider(solvedDir),
     RequestPath = "/solved",
     ContentTypeProvider = contentTypeProvider
+});
+
+app.UseRouting();
+
+app.Use(async (ctx, next) =>
+{
+    var endpoint = ctx.GetEndpoint();
+    if (endpoint is not null)
+    {
+        if (endpoint.Metadata.GetMetadata<RequireLoopbackMetadata>() is not null &&
+            !AdminAuthService.IsLoopbackRequest(ctx))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await ctx.Response.WriteAsJsonAsync(new { error = "Acesso restrito ao loopback local." });
+            return;
+        }
+
+        if (endpoint.Metadata.GetMetadata<RequireAdminMetadata>() is not null)
+        {
+            var auth = ctx.RequestServices.GetRequiredService<AdminAuthService>();
+            if (!auth.IsAdmin(ctx))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Acesso restrito ao administrador." });
+                return;
+            }
+        }
+    }
+
+    await next();
 });
 
 static List<string> GetLocalLanUrls(int port)
@@ -338,8 +410,136 @@ static void ApplyImageMetadataToRecord(CaptureRecord record, string? imagePath, 
 
 // --- API Endpoints ---
 
-app.MapGet("/api/health", async (PythonEngineClient py) =>
+static IResult UnauthorizedAdminResult() =>
+    Results.Json(new { error = "Acesso restrito ao administrador." }, statusCode: StatusCodes.Status401Unauthorized);
+
+app.MapGet("/api/auth/status", (HttpContext ctx, AdminAuthService auth) =>
 {
+    return Results.Ok(new
+    {
+        setupRequired = auth.IsSetupRequired,
+        isAdmin = auth.IsAdmin(ctx)
+    });
+});
+
+app.MapPost("/api/auth/setup", async (
+    HttpContext ctx,
+    AuthPasswordRequestDto req,
+    ObservatoryDbContext db,
+    AdminAuthService auth) =>
+{
+    if (auth.IsRateLimited(ctx))
+    {
+        return Results.Json(
+            new { error = "Muitas tentativas. Aguarde alguns minutos." },
+            statusCode: StatusCodes.Status429TooManyRequests);
+    }
+
+    if (!auth.IsSetupRequired)
+    {
+        auth.RecordFailedAttempt(ctx);
+        return Results.Json(
+            new { error = "Administrador já configurado." },
+            statusCode: StatusCodes.Status403Forbidden);
+    }
+
+    var password = req.Password ?? string.Empty;
+    if (password.Length < 6)
+    {
+        auth.RecordFailedAttempt(ctx);
+        return Results.BadRequest(new { error = "A senha deve ter pelo menos 6 caracteres." });
+    }
+
+    var created = await auth.TrySetupPasswordAsync(db, password);
+    if (!created)
+    {
+        auth.RecordFailedAttempt(ctx);
+        return Results.Json(
+            new { error = "Administrador já configurado." },
+            statusCode: StatusCodes.Status403Forbidden);
+    }
+
+    auth.ClearFailedAttempts(ctx);
+    auth.SetSessionCookie(ctx);
+    return Results.Ok(new { setupRequired = false, isAdmin = true });
+});
+
+app.MapPost("/api/auth/login", (
+    HttpContext ctx,
+    AuthPasswordRequestDto req,
+    AdminAuthService auth) =>
+{
+    if (auth.IsRateLimited(ctx))
+    {
+        return Results.Json(
+            new { error = "Muitas tentativas. Aguarde alguns minutos." },
+            statusCode: StatusCodes.Status429TooManyRequests);
+    }
+
+    if (auth.IsSetupRequired)
+    {
+        return Results.BadRequest(new { error = "Configuração inicial necessária." });
+    }
+
+    if (!auth.VerifyCurrentPassword(req.Password))
+    {
+        auth.RecordFailedAttempt(ctx);
+        return Results.Json(
+            new { error = "Senha incorreta." },
+            statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    auth.ClearFailedAttempts(ctx);
+    auth.SetSessionCookie(ctx);
+    return Results.Ok(new { setupRequired = false, isAdmin = true });
+});
+
+app.MapPost("/api/auth/logout", (HttpContext ctx, AdminAuthService auth) =>
+{
+    auth.ClearSessionCookie(ctx);
+    return Results.Ok(new { setupRequired = auth.IsSetupRequired, isAdmin = false });
+});
+
+app.MapPost("/api/auth/change-password", async (
+    HttpContext ctx,
+    ChangePasswordRequestDto req,
+    ObservatoryDbContext db,
+    AdminAuthService auth) =>
+{
+    if (!auth.IsAdmin(ctx))
+    {
+        return UnauthorizedAdminResult();
+    }
+
+    if (!auth.VerifyCurrentPassword(req.CurrentPassword))
+    {
+        return Results.Json(
+            new { error = "Senha atual incorreta." },
+            statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    var newPassword = req.NewPassword ?? string.Empty;
+    if (newPassword.Length < 6)
+    {
+        return Results.BadRequest(new { error = "A nova senha deve ter pelo menos 6 caracteres." });
+    }
+
+    await auth.UpdatePasswordAsync(db, newPassword);
+    auth.SetSessionCookie(ctx);
+    return Results.Ok(new { ok = true });
+});
+
+app.MapGet("/api/health", async (HttpContext ctx, AdminAuthService auth, PythonEngineClient py) =>
+{
+    if (!auth.IsAdmin(ctx))
+    {
+        return Results.Ok(new
+        {
+            status = "ok",
+            timestampUtc = DateTime.UtcNow.ToString("O")
+        });
+    }
+
     var (pyHealthy, _, _, _, hw, reprocessStatus) = await py.GetEngineStatusWithHardwareAsync();
     return Results.Ok(new
     {
@@ -356,7 +556,7 @@ app.MapGet("/api/hardware/status", async (PythonEngineClient py) =>
 {
     var hw = await py.GetHardwareStatusAsync();
     return hw is null ? Results.StatusCode(503) : Results.Ok(hw);
-});
+}).WithMetadata(new RequireAdminMetadata());
 
 app.MapPut("/api/hardware/mode", async (SetHardwareModeRequestDto req, PythonEngineClient py) =>
 {
@@ -366,7 +566,7 @@ app.MapPut("/api/hardware/mode", async (SetHardwareModeRequestDto req, PythonEng
 
     var hw = await py.SetHardwareModeAsync(mode);
     return hw is null ? Results.StatusCode(503) : Results.Ok(hw);
-});
+}).WithMetadata(new RequireAdminMetadata());
 
 static bool IsSupportedImageFile(IFormFile file)
 {
@@ -489,14 +689,30 @@ async Task<(CaptureRecord Record, bool Queued)> SaveSingleCaptureAsync(
 }
 
 app.MapPost("/api/captures/upload", async (
+    HttpContext ctx,
     HttpRequest request,
     ObservatoryDbContext db,
-    PythonEngineClient pyClient) =>
+    PythonEngineClient pyClient,
+    AdminAuthService auth) =>
 {
+    bool isAdmin = auth.IsAdmin(ctx);
+    if (!isAdmin && !AdminAuthService.IsPrivateLanOrLoopback(ctx))
+        return UnauthorizedAdminResult();
+
     if (!request.HasFormContentType)
-        return Results.BadRequest(new { error = "Expected multipart/form-data" });
+        return isAdmin
+            ? Results.BadRequest(new { error = "Expected multipart/form-data" })
+            : UnauthorizedAdminResult();
 
     var form = await request.ReadFormAsync();
+    if (!isAdmin)
+    {
+        var hasStackedTiff = form.Files.GetFile("stacked_linear.tiff") is not null;
+        var hasTelemetryJson = form.Files.GetFile("telemetry.json") is not null;
+        if (!hasStackedTiff || !hasTelemetryJson)
+            return UnauthorizedAdminResult();
+    }
+
     var tiffFormFile = form.Files.GetFile("stacked_linear.tiff")
         ?? form.Files.GetFile("image")
         ?? form.Files.FirstOrDefault(IsSupportedImageFile);
@@ -610,7 +826,7 @@ app.MapPost("/api/captures/upload-batch", async (
         failed,
         items = results
     });
-});
+}).WithMetadata(new RequireAdminMetadata());
 
 app.MapPost("/api/captures/retry-failed", async (
     ObservatoryDbContext db,
@@ -647,52 +863,288 @@ app.MapPost("/api/captures/retry-failed", async (
     }
 
     return Results.Accepted(value: new { queued = queuedCount, total_failed = failedCaps.Count });
-});
+}).WithMetadata(new RequireAdminMetadata());
 
 app.MapPost("/api/captures/process-pending", async (PythonEngineClient pyClient) =>
 {
     var ok = await pyClient.ProcessPendingCapturesAsync();
     return ok ? Results.Accepted() : Results.StatusCode(503);
-});
+}).WithMetadata(new RequireAdminMetadata());
 
-app.MapGet("/api/captures", async (ObservatoryDbContext db) =>
+var technicalMetaCache = new ConcurrentDictionary<string, CachedTechnicalMeta>(StringComparer.Ordinal);
+
+async Task<WcsParsedMeta> ParseWcsJsonAsync(string? wcsPath)
 {
-    var list = await db.Captures
-        .OrderByDescending(c => c.LayerOrder)
-        .ThenByDescending(c => c.CreatedUtc)
-        .Select(c => new
+    if (string.IsNullOrWhiteSpace(wcsPath))
+        return new WcsParsedMeta(null, null, null, null, null, null, null, null);
+
+    var raw = await TryReadAllTextSharedAsync(wcsPath);
+    if (string.IsNullOrWhiteSpace(raw))
+        return new WcsParsedMeta(null, null, null, null, null, null, null, null);
+
+    try
+    {
+        using var doc = JsonDocument.Parse(raw);
+        var r = doc.RootElement;
+
+        int? imgW = r.TryGetProperty("image_width", out var iwP) && iwP.TryGetInt32(out var iw) && iw > 0 ? iw : null;
+        int? imgH = r.TryGetProperty("image_height", out var ihP) && ihP.TryGetInt32(out var ih) && ih > 0 ? ih : null;
+        double? pxScale = r.TryGetProperty("pixel_scale_arcsec", out var psP) && psP.TryGetDouble(out var ps) && double.IsFinite(ps) && ps > 0
+            ? Math.Round(ps, 4)
+            : null;
+
+        int aSipLen = 0;
+        if (r.TryGetProperty("a_sip", out var aSipP) && aSipP.ValueKind == JsonValueKind.Array)
         {
-            c.CaptureId,
-            c.CreatedUtc,
-            c.Status,
-            c.ErrorMessage,
-            c.IsBlindSolve,
-            c.SolveMode,
-            c.ImageFileName,
-            c.PreviewFileName,
-            c.HasTelemetry,
-            c.TimestampUtc,
-            c.DeviceModel,
-            c.FrameCount,
-            c.SingleExposureSec,
-            c.TotalIntegrationSec,
-            c.ExposureSource,
-            c.Iso,
-            c.SolvedRaDeg,
-            c.SolvedDecDeg,
-            c.SolvedFovHorizontalDeg,
-            c.SolvedFovVerticalDeg,
-            c.SolvedRotationDeg,
-            c.RmsErrorArcsec,
-            c.MatchedStars,
-            c.FootprintJson,
-            c.LayerOrder,
-            c.Opacity,
-            c.IsVisible,
-            c.FeatherPct
-        })
-        .ToListAsync();
-    return Results.Ok(list);
+            aSipLen = aSipP.GetArrayLength();
+        }
+        string wcsProj = aSipLen > 0 ? "TAN-SIP" : "TAN";
+        int sipOrder = aSipLen >= 7 ? 3 : (aSipLen >= 3 ? 2 : 0);
+
+        double? crpixX = r.TryGetProperty("crpix_x", out var cxP) && cxP.TryGetDouble(out var cx) && double.IsFinite(cx) ? Math.Round(cx, 3) : null;
+        double? crpixY = r.TryGetProperty("crpix_y", out var cyP) && cyP.TryGetDouble(out var cy) && double.IsFinite(cy) ? Math.Round(cy, 3) : null;
+
+        double[][]? cdMatrix = null;
+        if (r.TryGetProperty("cd", out var cdP) && cdP.ValueKind == JsonValueKind.Array && cdP.GetArrayLength() == 2)
+        {
+            var row0 = cdP[0];
+            var row1 = cdP[1];
+            if (row0.ValueKind == JsonValueKind.Array && row0.GetArrayLength() == 2 &&
+                row1.ValueKind == JsonValueKind.Array && row1.GetArrayLength() == 2 &&
+                row0[0].TryGetDouble(out var c00) && row0[1].TryGetDouble(out var c01) &&
+                row1[0].TryGetDouble(out var c10) && row1[1].TryGetDouble(out var c11) &&
+                double.IsFinite(c00) && double.IsFinite(c01) && double.IsFinite(c10) && double.IsFinite(c11))
+            {
+                cdMatrix = new[]
+                {
+                    new[] { c00, c01 },
+                    new[] { c10, c11 }
+                };
+            }
+        }
+
+        return new WcsParsedMeta(imgW, imgH, pxScale, wcsProj, sipOrder, crpixX, crpixY, cdMatrix);
+    }
+    catch
+    {
+        return new WcsParsedMeta(null, null, null, null, null, null, null, null);
+    }
+}
+
+async Task<CachedTechnicalMeta> GetTechnicalMetaAsync(CaptureRecord cap)
+{
+    var capDir = Path.Combine(capturesDir, cap.CaptureId);
+    var imgPath = FindCaptureImagePath(capDir, cap.ImageFileName);
+
+    var defaultWcsPath = Path.Combine(solvedDir, $"{cap.CaptureId}_wcs.json");
+    string? wcsPath = File.Exists(defaultWcsPath)
+        ? defaultWcsPath
+        : (!string.IsNullOrWhiteSpace(cap.WcsJsonPath) && File.Exists(cap.WcsJsonPath) ? cap.WcsJsonPath : null);
+
+    long imgTicks = imgPath is not null && File.Exists(imgPath) ? File.GetLastWriteTimeUtc(imgPath).Ticks : -1L;
+    long wcsTicks = wcsPath is not null && File.Exists(wcsPath) ? File.GetLastWriteTimeUtc(wcsPath).Ticks : -1L;
+
+    if (technicalMetaCache.TryGetValue(cap.CaptureId, out var cached) &&
+        cached.ImageTicks == imgTicks &&
+        cached.WcsTicks == wcsTicks &&
+        string.Equals(cached.ImagePath, imgPath, StringComparison.Ordinal) &&
+        string.Equals(cached.WcsPath, wcsPath, StringComparison.Ordinal))
+    {
+        return cached;
+    }
+
+    var imgMeta = ImageMetadataExtractor.ExtractDetailedFromFile(imgPath ?? string.Empty);
+    var wcsMeta = await ParseWcsJsonAsync(wcsPath);
+    var fresh = new CachedTechnicalMeta(imgTicks, imgPath, wcsTicks, wcsPath, imgMeta, wcsMeta);
+    technicalMetaCache[cap.CaptureId] = fresh;
+    return fresh;
+}
+
+static (double X, double Y, double Z) RaDecToUnitVec(double raDeg, double decDeg)
+{
+    double r = raDeg * Math.PI / 180.0;
+    double d = decDeg * Math.PI / 180.0;
+    double cd = Math.Cos(d);
+    return (cd * Math.Cos(r), cd * Math.Sin(r), Math.Sin(d));
+}
+
+static double? ComputeSkyAreaSqDeg(CaptureRecord cap)
+{
+    if (!string.IsNullOrWhiteSpace(cap.FootprintJson) && cap.SolvedRaDeg.HasValue && cap.SolvedDecDeg.HasValue)
+    {
+        try
+        {
+            var raw = JsonSerializer.Deserialize<List<List<double>>>(cap.FootprintJson);
+            if (raw is not null && raw.Count >= 3)
+            {
+                var verts = new List<(double X, double Y, double Z)>(raw.Count);
+                foreach (var pt in raw)
+                {
+                    if (pt.Count >= 2 && double.IsFinite(pt[0]) && double.IsFinite(pt[1]))
+                    {
+                        verts.Add(RaDecToUnitVec(pt[0], pt[1]));
+                    }
+                }
+
+                if (verts.Count >= 3)
+                {
+                    var v0 = RaDecToUnitVec(cap.SolvedRaDeg.Value, cap.SolvedDecDeg.Value);
+                    double sumSr = 0.0;
+                    int n = verts.Count;
+                    for (int i = 0; i < n; i++)
+                    {
+                        var v1 = verts[i];
+                        var v2 = verts[(i + 1) % n];
+
+                        double cx = v1.Y * v2.Z - v1.Z * v2.Y;
+                        double cy = v1.Z * v2.X - v1.X * v2.Z;
+                        double cz = v1.X * v2.Y - v1.Y * v2.X;
+                        double det = v0.X * cx + v0.Y * cy + v0.Z * cz;
+
+                        double d01 = v0.X * v1.X + v0.Y * v1.Y + v0.Z * v1.Z;
+                        double d12 = v1.X * v2.X + v1.Y * v2.Y + v1.Z * v2.Z;
+                        double d20 = v2.X * v0.X + v2.Y * v0.Y + v2.Z * v0.Z;
+                        double denom = 1.0 + d01 + d12 + d20;
+
+                        sumSr += 2.0 * Math.Atan2(det, denom);
+                    }
+
+                    const double rad2ToDeg2 = (180.0 / Math.PI) * (180.0 / Math.PI);
+                    double sqDeg = Math.Abs(sumSr) * rad2ToDeg2;
+                    if (double.IsFinite(sqDeg) && sqDeg > 0)
+                    {
+                        return Math.Round(sqDeg, 2);
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    if (cap.SolvedFovHorizontalDeg.HasValue && cap.SolvedFovVerticalDeg.HasValue)
+    {
+        double fallback = cap.SolvedFovHorizontalDeg.Value * cap.SolvedFovVerticalDeg.Value;
+        if (double.IsFinite(fallback) && fallback > 0)
+            return Math.Round(fallback, 2);
+    }
+
+    return null;
+}
+
+static void PopulateTechnicalMeta(CaptureTechnicalMetadataDto dto, CaptureRecord cap, CachedTechnicalMeta cached)
+{
+    var img = cached.ImageMeta;
+    var wcs = cached.WcsMeta;
+
+    int? width = img.ImageWidth ?? wcs.ImageWidth;
+    int? height = img.ImageHeight ?? wcs.ImageHeight;
+    double? megapixels = (width is > 0 && height is > 0)
+        ? Math.Round(width.Value * (double)height.Value / 1_000_000.0, 2)
+        : null;
+
+    double? solvedDiag = (cap.SolvedFovHorizontalDeg.HasValue && cap.SolvedFovVerticalDeg.HasValue &&
+        double.IsFinite(cap.SolvedFovHorizontalDeg.Value) && double.IsFinite(cap.SolvedFovVerticalDeg.Value))
+        ? Math.Round(Math.Sqrt(
+            cap.SolvedFovHorizontalDeg.Value * cap.SolvedFovHorizontalDeg.Value +
+            cap.SolvedFovVerticalDeg.Value * cap.SolvedFovVerticalDeg.Value), 4)
+        : null;
+
+    double? pixelScale = wcs.PixelScaleArcsec;
+    double? rmsPixels = (cap.RmsErrorArcsec.HasValue && double.IsFinite(cap.RmsErrorArcsec.Value) && pixelScale is > 0)
+        ? Math.Round(cap.RmsErrorArcsec.Value / pixelScale.Value, 3)
+        : null;
+
+    var (capturedAt, dateSource) = ImageMetadataExtractor.ResolveCaptureDate(
+        cap.TimestampUtc,
+        img.ExifCaptureTime,
+        cap.ImageFileName,
+        cap.CreatedUtc);
+
+    dto.FileFormat = img.FileFormat;
+    dto.FileSizeBytes = img.FileSizeBytes;
+    dto.ImageWidth = width;
+    dto.ImageHeight = height;
+    dto.Megapixels = megapixels;
+    dto.BitsPerSample = img.BitsPerSample;
+    dto.FNumber = img.FNumber;
+    dto.FocalLengthMm = img.FocalLengthMm;
+    dto.FocalLength35mm = img.FocalLength35mm;
+    dto.Software = img.Software;
+    dto.CapturedAt = capturedAt;
+    dto.DateSource = dateSource;
+    dto.AzimuthTrueDeg = cap.AzimuthTrueDeg;
+    dto.AltitudeDeg = cap.AltitudeDeg;
+    dto.RollDeg = cap.RollDeg;
+    dto.TelemetryFovHorizontalDeg = cap.FovHorizontalDeg;
+    dto.TelemetryFovVerticalDeg = cap.FovVerticalDeg;
+    dto.SolvedDiagonalDeg = solvedDiag;
+    dto.SkyAreaSqDeg = ComputeSkyAreaSqDeg(cap);
+    dto.PixelScaleArcsec = pixelScale;
+    dto.RmsErrorPixels = rmsPixels;
+    dto.WcsProjection = wcs.WcsProjection;
+    dto.SipOrder = wcs.SipOrder;
+    dto.CrpixX = wcs.CrpixX;
+    dto.CrpixY = wcs.CrpixY;
+    dto.CdMatrix = wcs.CdMatrix;
+}
+
+static CaptureListItemDto BuildCaptureListItemDto(CaptureRecord cap, CachedTechnicalMeta cached, bool isAdmin)
+{
+    var dto = new CaptureListItemDto
+    {
+        CaptureId = cap.CaptureId,
+        CreatedUtc = cap.CreatedUtc,
+        Status = cap.Status,
+        ErrorMessage = isAdmin ? cap.ErrorMessage : null,
+        IsBlindSolve = cap.IsBlindSolve,
+        SolveMode = cap.SolveMode,
+        ImageFileName = cap.ImageFileName,
+        PreviewFileName = cap.PreviewFileName,
+        HasTelemetry = cap.HasTelemetry,
+        TimestampUtc = cap.TimestampUtc,
+        DeviceModel = cap.DeviceModel ?? cached.ImageMeta.DeviceModel,
+        FrameCount = cap.FrameCount,
+        SingleExposureSec = cap.SingleExposureSec,
+        TotalIntegrationSec = cap.TotalIntegrationSec,
+        ExposureSource = cap.ExposureSource,
+        Iso = cap.Iso ?? cached.ImageMeta.Iso,
+        SolvedRaDeg = cap.SolvedRaDeg,
+        SolvedDecDeg = cap.SolvedDecDeg,
+        SolvedFovHorizontalDeg = cap.SolvedFovHorizontalDeg,
+        SolvedFovVerticalDeg = cap.SolvedFovVerticalDeg,
+        SolvedRotationDeg = cap.SolvedRotationDeg,
+        RmsErrorArcsec = cap.RmsErrorArcsec,
+        MatchedStars = cap.MatchedStars,
+        FootprintJson = cap.FootprintJson,
+        LayerOrder = isAdmin ? cap.LayerOrder : 0,
+        Opacity = isAdmin ? cap.Opacity : 1.0,
+        IsVisible = isAdmin ? cap.IsVisible : true,
+        FeatherPct = isAdmin ? cap.FeatherPct : 8.0
+    };
+    PopulateTechnicalMeta(dto, cap, cached);
+    return dto;
+}
+
+app.MapGet("/api/captures", async (HttpContext ctx, ObservatoryDbContext db, AdminAuthService auth) =>
+{
+    bool isAdmin = auth.IsAdmin(ctx);
+    var records = isAdmin
+        ? await db.Captures
+            .OrderByDescending(c => c.LayerOrder)
+            .ThenByDescending(c => c.CreatedUtc)
+            .ToListAsync()
+        : await db.Captures
+            .Where(c => c.Status == "COMPLETED" && c.IsVisible)
+            .OrderByDescending(c => c.CreatedUtc)
+            .ToListAsync();
+
+    var result = new List<CaptureListItemDto>(records.Count);
+    foreach (var cap in records)
+    {
+        var meta = await GetTechnicalMetaAsync(cap);
+        result.Add(BuildCaptureListItemDto(cap, meta, isAdmin));
+    }
+    return Results.Ok(result);
 });
 
 static double AngularSepDeg(double ra1, double dec1, double ra2, double dec2)
@@ -982,7 +1434,7 @@ app.MapGet("/api/captures/overlaps", async (ObservatoryDbContext db, PythonEngin
         resolvedCount = fallbackResolvedKeys.Count,
         pendingCount = Math.Max(0, pairs.Count - fallbackResolvedKeys.Count)
     });
-});
+}).WithMetadata(new RequireAdminMetadata());
 
 app.MapPost("/api/captures/overlaps/resolve", async (
     OverlapResolutionRequestDto req,
@@ -1001,7 +1453,7 @@ app.MapPost("/api/captures/overlaps/resolve", async (
         pairKeys = parsed.Select(x => x.PairKey).ToList(),
         totalResolved
     });
-});
+}).WithMetadata(new RequireAdminMetadata());
 
 app.MapPost("/api/captures/overlaps/unresolve", async (
     OverlapResolutionRequestDto req,
@@ -1025,7 +1477,7 @@ app.MapPost("/api/captures/overlaps/unresolve", async (
         pairKeys = toRemove.Select(r => r.PairKey).ToList(),
         totalResolved
     });
-});
+}).WithMetadata(new RequireAdminMetadata());
 
 app.MapPut("/api/captures/layers", async (
     UpdateCaptureLayersRequestDto req,
@@ -1077,12 +1529,94 @@ app.MapPut("/api/captures/layers", async (
     }
 
     return Results.Ok(new { updated, resolvedOverlaps = resolvedCount, reprocessing, reprocessJobId, reprocessStatus });
-});
+}).WithMetadata(new RequireAdminMetadata());
 
-app.MapGet("/api/captures/{id}", async (string id, ObservatoryDbContext db) =>
+app.MapGet("/api/captures/{id}", async (string id, HttpContext ctx, ObservatoryDbContext db, AdminAuthService auth) =>
 {
     var cap = await db.Captures.FindAsync(id);
-    return cap is null ? Results.NotFound() : Results.Ok(cap);
+    if (cap is null) return Results.NotFound();
+
+    bool isAdmin = auth.IsAdmin(ctx);
+    if (!isAdmin && (cap.Status != "COMPLETED" || !cap.IsVisible))
+        return Results.NotFound();
+
+    var cached = await GetTechnicalMetaAsync(cap);
+
+    if (!isAdmin)
+    {
+        var pubDto = new CapturePublicDetailDto
+        {
+            CaptureId = cap.CaptureId,
+            CreatedUtc = cap.CreatedUtc,
+            Status = cap.Status,
+            IsBlindSolve = cap.IsBlindSolve,
+            SolveMode = cap.SolveMode,
+            ImageFileName = cap.ImageFileName,
+            PreviewFileName = cap.PreviewFileName,
+            HasTelemetry = cap.HasTelemetry,
+            TimestampUtc = cap.TimestampUtc,
+            DeviceModel = cap.DeviceModel ?? cached.ImageMeta.DeviceModel,
+            FovHorizontalDeg = cap.FovHorizontalDeg,
+            FovVerticalDeg = cap.FovVerticalDeg,
+            FrameCount = cap.FrameCount,
+            SingleExposureSec = cap.SingleExposureSec,
+            TotalIntegrationSec = cap.TotalIntegrationSec,
+            Iso = cap.Iso ?? cached.ImageMeta.Iso,
+            ExposureSource = cap.ExposureSource,
+            SolvedRaDeg = cap.SolvedRaDeg,
+            SolvedDecDeg = cap.SolvedDecDeg,
+            SolvedFovHorizontalDeg = cap.SolvedFovHorizontalDeg,
+            SolvedFovVerticalDeg = cap.SolvedFovVerticalDeg,
+            SolvedRotationDeg = cap.SolvedRotationDeg,
+            RmsErrorArcsec = cap.RmsErrorArcsec,
+            MatchedStars = cap.MatchedStars,
+            FootprintJson = cap.FootprintJson,
+            IsVisible = true
+        };
+        PopulateTechnicalMeta(pubDto, cap, cached);
+        return Results.Ok(pubDto);
+    }
+
+    var adminDto = new CaptureAdminDetailDto
+    {
+        CaptureId = cap.CaptureId,
+        CreatedUtc = cap.CreatedUtc,
+        Status = cap.Status,
+        ErrorMessage = cap.ErrorMessage,
+        IsBlindSolve = cap.IsBlindSolve,
+        SolveMode = cap.SolveMode,
+        ImageFileName = cap.ImageFileName,
+        PreviewFileName = cap.PreviewFileName,
+        HasTelemetry = cap.HasTelemetry,
+        TelemetryJson = cap.TelemetryJson,
+        TimestampUtc = cap.TimestampUtc,
+        DeviceModel = cap.DeviceModel ?? cached.ImageMeta.DeviceModel,
+        Latitude = cap.Latitude,
+        Longitude = cap.Longitude,
+        AltitudeM = cap.AltitudeM,
+        FovHorizontalDeg = cap.FovHorizontalDeg,
+        FovVerticalDeg = cap.FovVerticalDeg,
+        FrameCount = cap.FrameCount,
+        SingleExposureSec = cap.SingleExposureSec,
+        TotalIntegrationSec = cap.TotalIntegrationSec,
+        Iso = cap.Iso ?? cached.ImageMeta.Iso,
+        ExposureSource = cap.ExposureSource,
+        SolvedRaDeg = cap.SolvedRaDeg,
+        SolvedDecDeg = cap.SolvedDecDeg,
+        SolvedFovHorizontalDeg = cap.SolvedFovHorizontalDeg,
+        SolvedFovVerticalDeg = cap.SolvedFovVerticalDeg,
+        SolvedRotationDeg = cap.SolvedRotationDeg,
+        RmsErrorArcsec = cap.RmsErrorArcsec,
+        MatchedStars = cap.MatchedStars,
+        FootprintJson = cap.FootprintJson,
+        WcsJsonPath = cap.WcsJsonPath,
+        LayerOrder = cap.LayerOrder,
+        Opacity = cap.Opacity,
+        IsVisible = cap.IsVisible,
+        FeatherPct = cap.FeatherPct
+    };
+    PopulateTechnicalMeta(adminDto, cap, cached);
+    return Results.Ok(adminDto);
 });
 
 static async Task<byte[]?> TryReadAllBytesSharedAsync(string path)
@@ -1167,8 +1701,10 @@ app.MapDelete("/api/captures/{id}", async (string id, ObservatoryDbContext db) =
     }
     catch { }
 
+    technicalMetaCache.TryRemove(id, out _);
+
     return Results.Ok(new { deleted = id });
-});
+}).WithMetadata(new RequireAdminMetadata());
 
 app.MapPost("/api/internal/captures/{id}/status", async (
     string id,
@@ -1222,15 +1758,15 @@ app.MapPost("/api/internal/captures/{id}/status", async (
 
     await db.SaveChangesAsync();
     return Results.Ok(new { updated = id, status = cap.Status });
-});
+}).WithMetadata(new RequireLoopbackMetadata());
 
-app.MapGet("/api/observatory/stats", async (ObservatoryDbContext db, PythonEngineClient pyClient) =>
+app.MapGet("/api/observatory/stats", async (
+    HttpContext ctx,
+    ObservatoryDbContext db,
+    PythonEngineClient pyClient,
+    AdminAuthService auth) =>
 {
-    var all = await db.Captures.ToListAsync();
-    var completed = all.Where(c => c.Status == "COMPLETED").ToList();
-    var processing = all.Count(c =>
-        c.Status is "PENDING" or "SOLVING_WCS" or "BLENDING_MOSAIC" or "GENERATING_TILES");
-    var failed = all.Count(c => c.Status == "FAILED");
+    bool isAdmin = auth.IsAdmin(ctx);
 
     double coveragePct = 0.0;
     double coverageSqDeg = 0.0;
@@ -1255,6 +1791,43 @@ app.MapGet("/api/observatory/stats", async (ObservatoryDbContext db, PythonEngin
         }
         catch { }
     }
+
+    if (!isAdmin)
+    {
+        var completedPublic = await db.Captures
+            .Where(c => c.Status == "COMPLETED" && c.IsVisible)
+            .ToListAsync();
+
+        return Results.Ok(new ObservatoryStatsDto
+        {
+            TotalCaptures = completedPublic.Count,
+            CompletedCaptures = completedPublic.Count,
+            ProcessingCaptures = 0,
+            FailedCaptures = 0,
+            TotalIntegrationSec = completedPublic
+                .Where(c => c.TotalIntegrationSec.HasValue && double.IsFinite(c.TotalIntegrationSec.Value) && c.TotalIntegrationSec.Value > 0)
+                .Sum(c => c.TotalIntegrationSec!.Value),
+            WithExposureCaptures = completedPublic.Count(c =>
+                c.TotalIntegrationSec.HasValue && double.IsFinite(c.TotalIntegrationSec.Value) && c.TotalIntegrationSec.Value > 0),
+            MissingExposureCaptures = 0,
+            SkyCoveragePct = coveragePct,
+            SkyCoverageSqDeg = coverageSqDeg,
+            ActiveChunks = activeChunks,
+            MosaicVersion = mosaicVersion,
+            PythonEngineOnline = true,
+            EngineBusy = false,
+            ActiveJob = null,
+            Hardware = null,
+            ReprocessStatus = null,
+            LocalLanUrls = new List<string>()
+        });
+    }
+
+    var all = await db.Captures.ToListAsync();
+    var completed = all.Where(c => c.Status == "COMPLETED").ToList();
+    var processing = all.Count(c =>
+        c.Status is "PENDING" or "SOLVING_WCS" or "BLENDING_MOSAIC" or "GENERATING_TILES");
+    var failed = all.Count(c => c.Status == "FAILED");
 
     var (pyOnline, engineBusy, activeJob, _, hwStatus, reprocessStatus) = await pyClient.GetEngineStatusWithHardwareAsync();
 
@@ -1284,38 +1857,64 @@ app.MapGet("/api/observatory/stats", async (ObservatoryDbContext db, PythonEngin
     });
 });
 
-app.MapGet("/api/observatory/overlays", async (ObservatoryDbContext db) =>
+app.MapGet("/api/observatory/overlays", async (HttpContext ctx, ObservatoryDbContext db, AdminAuthService auth) =>
 {
+    bool isAdmin = auth.IsAdmin(ctx);
+
     object? catalog = null;
     if (File.Exists(deepSkyJsonPath))
     {
         catalog = JsonSerializer.Deserialize<JsonElement>(await File.ReadAllTextAsync(deepSkyJsonPath));
     }
 
-    var footprints = await db.Captures
-        .Where(c => c.Status == "COMPLETED" && c.FootprintJson != null)
-        .OrderBy(c => c.LayerOrder)
-        .ThenBy(c => c.CreatedUtc)
-        .Select(c => new
-        {
-            c.CaptureId,
-            c.ImageFileName,
-            c.PreviewFileName,
-            c.TimestampUtc,
-            c.SolveMode,
-            c.SolvedRaDeg,
-            c.SolvedDecDeg,
-            c.SolvedFovHorizontalDeg,
-            c.SolvedFovVerticalDeg,
-            c.RmsErrorArcsec,
-            c.TotalIntegrationSec,
-            c.FootprintJson,
-            c.LayerOrder,
-            c.Opacity,
-            c.IsVisible,
-            c.FeatherPct
-        })
-        .ToListAsync();
+    var footprints = isAdmin
+        ? await db.Captures
+            .Where(c => c.Status == "COMPLETED" && c.FootprintJson != null)
+            .OrderBy(c => c.LayerOrder)
+            .ThenBy(c => c.CreatedUtc)
+            .Select(c => new
+            {
+                c.CaptureId,
+                c.ImageFileName,
+                c.PreviewFileName,
+                c.TimestampUtc,
+                c.SolveMode,
+                c.SolvedRaDeg,
+                c.SolvedDecDeg,
+                c.SolvedFovHorizontalDeg,
+                c.SolvedFovVerticalDeg,
+                c.RmsErrorArcsec,
+                c.TotalIntegrationSec,
+                c.FootprintJson,
+                c.LayerOrder,
+                c.Opacity,
+                c.IsVisible,
+                c.FeatherPct
+            })
+            .ToListAsync()
+        : await db.Captures
+            .Where(c => c.Status == "COMPLETED" && c.IsVisible && c.FootprintJson != null)
+            .OrderBy(c => c.CreatedUtc)
+            .Select(c => new
+            {
+                c.CaptureId,
+                c.ImageFileName,
+                c.PreviewFileName,
+                c.TimestampUtc,
+                c.SolveMode,
+                c.SolvedRaDeg,
+                c.SolvedDecDeg,
+                c.SolvedFovHorizontalDeg,
+                c.SolvedFovVerticalDeg,
+                c.RmsErrorArcsec,
+                c.TotalIntegrationSec,
+                c.FootprintJson,
+                LayerOrder = 0,
+                Opacity = 1.0,
+                IsVisible = true,
+                FeatherPct = 8.0
+            })
+            .ToListAsync();
 
     var activeChunks = new List<int[]>();
     if (Directory.Exists(mosaicChunksDir))
@@ -1351,7 +1950,7 @@ app.MapPost("/api/mosaic/reprocess", async (PythonEngineClient pyClient) =>
         recoveredPending,
         reprocessStatus
     });
-});
+}).WithMetadata(new RequireAdminMetadata());
 
 // DeepZoom manifest & seamless missing-tile dark-sky fallback (prevents 404 floods on unmapped sky)
 app.MapGet("/mosaic_tiles/sky_mosaic.dzi", async (HttpResponse response) =>
@@ -1391,3 +1990,24 @@ app.MapGet("/mosaic_tiles/sky_mosaic_files/{level:int}/{fileName}", async (
 });
 
 app.Run();
+
+sealed class RequireAdminMetadata { }
+sealed class RequireLoopbackMetadata { }
+
+sealed record WcsParsedMeta(
+    int? ImageWidth,
+    int? ImageHeight,
+    double? PixelScaleArcsec,
+    string? WcsProjection,
+    int? SipOrder,
+    double? CrpixX,
+    double? CrpixY,
+    double[][]? CdMatrix);
+
+sealed record CachedTechnicalMeta(
+    long ImageTicks,
+    string? ImagePath,
+    long WcsTicks,
+    string? WcsPath,
+    DetailedImageMetadataResult ImageMeta,
+    WcsParsedMeta WcsMeta);

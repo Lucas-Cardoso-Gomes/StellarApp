@@ -3,11 +3,25 @@
   const MOSAIC_H = 8192;
   const SUPPORTED_IMG_RE = /\.(tiff?|png|jpe?g|webp)$/i;
 
+  const PAGE_TO_HASH = {
+    sky: "#/mapa",
+    captures: "#/capturas",
+    system: "#/sistema",
+  };
+
   const state = {
+    auth: {
+      setupRequired: false,
+      isAdmin: false,
+      loaded: false,
+    },
+    currentPage: "sky", // "sky" | "captures" | "system"
     captures: [],
     footprints: [],
     activeChunks: null,
     catalog: { constellations: [], objects: [] },
+    lastStats: null,
+    pendingOverlapsCount: 0,
     selectedCaptureId: null,
     lastCompletedCount: -1,
     lastMosaicVersion: null,
@@ -131,6 +145,7 @@
     viewer.open(`/mosaic_tiles/sky_mosaic.dzi?t=${encodeURIComponent(cacheToken)}`);
   }
 
+  // --- Core DOM references ---
   const osdEl = document.getElementById("osdViewer");
   const canvas = document.getElementById("skyOverlayCanvas");
   const ctx = canvas.getContext("2d");
@@ -141,9 +156,34 @@
   const btnSphereGlobe = document.getElementById("btnSphereGlobe");
   const btnSphereDome = document.getElementById("btnSphereDome");
   const overlapCountBadge = document.getElementById("overlapCountBadge");
+
+  const pageSky = document.getElementById("pageSky");
+  const pageCaptures = document.getElementById("pageCaptures");
+  const pageSystem = document.getElementById("pageSystem");
+  const navTabSky = document.getElementById("navTabSky");
+  const navTabCaptures = document.getElementById("navTabCaptures");
+  const navTabSystem = document.getElementById("navTabSystem");
+  const navCapturesCount = document.getElementById("navCapturesCount");
+  const navSystemDot = document.getElementById("navSystemDot");
+  const topSkySummary = document.getElementById("topSkySummary");
+  const setupBannerPill = document.getElementById("setupBannerPill");
+  const btnAuthAction = document.getElementById("btnAuthAction");
+
+  // Sky HUD collapse toggle (for narrow screens)
+  const skyHudTopLeft = document.getElementById("skyHudTopLeft");
+  const btnToggleSkyHud = document.getElementById("btnToggleSkyHud");
+  if (skyHudTopLeft && btnToggleSkyHud) {
+    btnToggleSkyHud.addEventListener("click", () => {
+      const collapsed = skyHudTopLeft.classList.toggle("collapsed");
+      btnToggleSkyHud.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    });
+  }
+
+  // Hardware UI refs (inside #pageSystem)
   const hwBackendBadge = document.getElementById("hwBackendBadge");
   const hwDeviceName = document.getElementById("hwDeviceName");
   const hwOpsMeta = document.getElementById("hwOpsMeta");
+  const hwExtraMeta = document.getElementById("hwExtraMeta");
   const hwFallbackNote = document.getElementById("hwFallbackNote");
   const hwModeButtons = Array.from(document.querySelectorAll(".hw-mode-btn"));
   let hwSwitching = false;
@@ -153,9 +193,10 @@
     if (engineOnline === false || !hw) {
       hwBackendBadge.textContent = engineOnline === false ? "Offline" : "Indisponível";
       hwBackendBadge.className = "hw-badge hw-badge-err";
-      hwDeviceName.textContent = "Motor Python offline";
+      hwDeviceName.textContent = engineOnline === false ? "Motor Python offline" : "Aguardando diagnóstico";
       hwDeviceName.title = "";
       if (hwOpsMeta) hwOpsMeta.textContent = "";
+      if (hwExtraMeta) hwExtraMeta.textContent = "";
       if (hwFallbackNote) hwFallbackNote.classList.add("hidden");
       return;
     }
@@ -207,6 +248,17 @@
       }
     }
 
+    if (hwExtraMeta) {
+      const extra = [];
+      if (hw.deviceVendor) extra.push(hw.deviceVendor);
+      if (hw.openclVersion) extra.push(hw.openclVersion);
+      if (hw.computeUnits > 0) extra.push(`${hw.computeUnits} CUs`);
+      if (hw.globalMemMb > 0) extra.push(`VRAM ${hw.globalMemMb} MB`);
+      if (hw.cpuThreads > 0) extra.push(`${hw.cpuThreads} threads CPU`);
+      if (hw.tuningSummary) extra.push(hw.tuningSummary);
+      hwExtraMeta.textContent = extra.join(" • ");
+    }
+
     if (hwFallbackNote) {
       if ((hw.fallbackActive || (hw.cpuFallbackOpsCount || 0) > 0) && hw.fallbackReason) {
         hwFallbackNote.textContent = `Fallback automático para CPU: ${hw.fallbackReason}`;
@@ -220,6 +272,7 @@
 
   for (const btn of hwModeButtons) {
     btn.addEventListener("click", async () => {
+      if (!state.auth.isAdmin) return;
       const mode = btn.dataset.hwMode;
       if (!mode || hwSwitching) return;
       hwSwitching = true;
@@ -230,6 +283,10 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode }),
         });
+        if (res.status === 401) {
+          await fetchAuthStatus();
+          return;
+        }
         if (res.ok) {
           const hw = await res.json();
           hwSwitching = false;
@@ -257,8 +314,9 @@
     }
   }
 
-  function showInspectPopup(ra, dec) {
+  function showInspectPopup(ra, dec, customTargetLabel = null) {
     const popup = document.getElementById("inspectPopup");
+    if (!popup) return;
     let nearestObj = null;
     let bestSep = 4.0;
     for (const obj of state.catalog?.objects || []) {
@@ -271,12 +329,21 @@
     }
 
     popup.innerHTML =
-      `<strong>Coordenada Celeste (J2000)</strong><br/>` +
-      `RA: ${formatRaHms(ra)} (${ra.toFixed(3)}°)<br/>` +
-      `Dec: ${formatDecDms(dec)} (${dec.toFixed(3)}°)` +
+      `<div class="inspect-popup-header">` +
+        `<strong>Coordenada Celeste (J2000)</strong>` +
+        `<button type="button" id="btnCloseInspectPopup" class="inspect-popup-close" title="Fechar inspeção">✕</button>` +
+      `</div>` +
+      (customTargetLabel ? `<div style="margin-bottom:4px;color:var(--accent);font-weight:600;">${escapeHtml(customTargetLabel)}</div>` : "") +
+      `<div>RA: ${formatRaHms(ra)} (${ra.toFixed(3)}°)</div>` +
+      `<div>Dec: ${formatDecDms(dec)} (${dec.toFixed(3)}°)</div>` +
       (nearestObj
-        ? `<br/><br/><strong>Objeto Próximo:</strong> ${escapeHtml(nearestObj.id)} — ${escapeHtml(nearestObj.name)} (Mag ${nearestObj.mag})`
+        ? `<div style="margin-top:6px;"><strong>Objeto Próximo:</strong> ${escapeHtml(nearestObj.id)} — ${escapeHtml(nearestObj.name)} (Mag ${nearestObj.mag})</div>`
         : "");
+
+    const closeBtn = document.getElementById("btnCloseInspectPopup");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => popup.classList.add("hidden"));
+    }
     popup.classList.remove("hidden");
   }
 
@@ -518,7 +585,7 @@
     }
   }
 
-  // --- Initialize Photo Layers & Overlap Configurator ---
+  // --- Fast Polling for Reprocess Jobs ---
   let fastRefreshTimer = null;
   let fastRefreshTicks = 0;
 
@@ -536,7 +603,6 @@
     fastRefreshTimer = setInterval(() => {
       fastRefreshTicks++;
       refreshAll();
-      // Safety ceiling (~5 min) in case backend disconnects permanently
       if (fastRefreshTicks >= 420) {
         stopFastReprocessPolling();
       }
@@ -544,6 +610,7 @@
   }
 
   async function requestMosaicReprocess(reasonLabel = "Reprocessamento", opts = {}) {
+    if (!state.auth.isAdmin) return false;
     const initialTitle = opts.initialTitle || "Reprocessando mosaico...";
     const initialDetail = opts.initialDetail || "Enviando solicitação ao motor científico...";
 
@@ -560,6 +627,12 @@
 
     try {
       const res = await fetch("/api/mosaic/reprocess", { method: "POST" });
+      if (res.status === 401) {
+        state.reprocessRequested = false;
+        setReprocessButtonBusy(false);
+        await fetchAuthStatus();
+        return false;
+      }
       if (!res.ok) {
         let errMsg = "Motor científico Python offline ou indisponível.";
         try {
@@ -610,10 +683,14 @@
     }
   }
 
+  // --- Photo Layers & Overlap Configurator (Admin-only) ---
   const photoConfig = window.PhotoConfigModal
     ? new window.PhotoConfigModal({
         getCaptures: () => state.captures,
-        onLocateOnMap: (ra, dec, fov) => locateOnSky(ra, dec, fov),
+        onLocateOnMap: (ra, dec, fov) => {
+          navigateTo("sky");
+          requestAnimationFrame(() => locateOnSky(ra, dec, fov));
+        },
         onApplied: (result) => {
           if (result && result.reprocessing) {
             state.trackedReprocessJobId = result.reprocessJobId || -1;
@@ -631,20 +708,27 @@
           refreshAll();
         },
         onOverlapCountUpdate: (count) => {
-          if (count > 0) {
-            overlapCountBadge.textContent = String(count);
-            overlapCountBadge.classList.remove("hidden");
-          } else {
-            overlapCountBadge.classList.add("hidden");
+          const n = Math.max(0, Number(count) || 0);
+          state.pendingOverlapsCount = n;
+          if (overlapCountBadge) {
+            if (state.auth.isAdmin && n > 0) {
+              overlapCountBadge.textContent = String(n);
+              overlapCountBadge.classList.remove("hidden");
+            } else {
+              overlapCountBadge.classList.add("hidden");
+            }
           }
+          syncCapturesPage();
         },
       })
     : null;
 
   document.getElementById("btnPhotoConfig").addEventListener("click", () => {
+    if (!state.auth.isAdmin) return;
     if (photoConfig) photoConfig.open();
   });
 
+  // --- 2D Canvas Overlays (Sacred Coordinate & Projection Logic) ---
   function imgPtToScreen(px, py) {
     const vp = viewer.viewport.imageToViewportCoordinates(px, py);
     return viewer.viewport.pixelFromPoint(vp, true);
@@ -873,23 +957,146 @@
     showInspectPopup(ra, dec);
   });
 
+  // --- SPA Page Navigation ---
+  function pageFromHash(hash) {
+    const h = String(hash || "").toLowerCase();
+    if (h === "#/capturas" || h === "#capturas") return "captures";
+    if (h === "#/sistema" || h === "#sistema") return "system";
+    return "sky";
+  }
+
+  function navigateTo(page, { updateHash = true } = {}) {
+    let target = page === "captures" || page === "system" ? page : "sky";
+    if (target === "system" && !state.auth.isAdmin) {
+      target = "sky";
+      updateHash = true;
+    }
+    state.currentPage = target;
+
+    if (pageSky) pageSky.classList.toggle("hidden", target !== "sky");
+    if (pageCaptures) pageCaptures.classList.toggle("hidden", target !== "captures");
+    if (pageSystem) pageSystem.classList.toggle("hidden", target !== "system");
+
+    if (navTabSky) navTabSky.classList.toggle("active", target === "sky");
+    if (navTabCaptures) navTabCaptures.classList.toggle("active", target === "captures");
+    if (navTabSystem) navTabSystem.classList.toggle("active", target === "system");
+
+    if (updateHash) {
+      const desiredHash = PAGE_TO_HASH[target] || "#/mapa";
+      if (window.location.hash !== desiredHash) {
+        window.history.replaceState(null, "", desiredHash);
+      }
+    }
+
+    if (capturesPage) {
+      capturesPage.setActive(target === "captures");
+    }
+
+    if (target === "sky") {
+      requestAnimationFrame(() => {
+        window.dispatchEvent(new Event("resize"));
+        if (viewer && viewer.world.getItemCount() > 0 && typeof viewer.forceRedraw === "function") {
+          viewer.forceRedraw();
+        }
+        redrawActiveOverlays();
+      });
+    }
+  }
+
+  if (navTabSky) navTabSky.addEventListener("click", () => navigateTo("sky"));
+  if (navTabCaptures) navTabCaptures.addEventListener("click", () => navigateTo("captures"));
+  if (navTabSystem) navTabSystem.addEventListener("click", () => navigateTo("system"));
+
+  window.addEventListener("hashchange", () => {
+    navigateTo(pageFromHash(window.location.hash), { updateHash: false });
+  });
+
+  // --- Captures Page Controller Wiring ---
+  const capturesPage =
+    window.CapturesPageController && pageCaptures
+      ? new window.CapturesPageController({
+          containerEl: pageCaptures,
+          onViewOnMap: (cap) => {
+            navigateTo("sky");
+            requestAnimationFrame(() => centerOnCapture(cap));
+          },
+          onOpenLightbox: (cap) => openLightbox(cap),
+          onOpenLayerConfig: (captureId) => {
+            if (state.auth.isAdmin && photoConfig) {
+              photoConfig.open(captureId || null);
+            }
+          },
+          onOpenUploadModal: () => openUploadModal(),
+          onOpenBatchModal: () => openBatchModal(),
+          onDeleteCapture: (cap, btnEl) => deleteCapture(cap, btnEl),
+          onRetryFailed: async () => {
+            await retryFailedCaptures();
+          },
+          onRefreshRequested: () => refreshAll(),
+        })
+      : null;
+
+  function syncCapturesPage() {
+    if (!capturesPage) return;
+    capturesPage.update({
+      captures: state.captures,
+      stats: state.lastStats,
+      catalog: state.catalog,
+      isAdmin: state.auth.isAdmin,
+      selectedCaptureId: state.selectedCaptureId,
+      deletingCaptureIds: state.deletingCaptureIds,
+      pendingOverlapsCount: state.pendingOverlapsCount,
+    });
+  }
+
   function centerOnCapture(cap) {
-    if (cap.solvedRaDeg == null || cap.solvedDecDeg == null) return;
+    if (!cap || cap.solvedRaDeg == null || cap.solvedDecDeg == null) return;
     state.selectedCaptureId = cap.captureId;
-    renderCaptures();
+    syncCapturesPage();
     redrawActiveOverlays();
 
     const fovDeg = Math.max(10, cap.solvedFovHorizontalDeg || 45);
     locateOnSky(cap.solvedRaDeg, cap.solvedDecDeg, fovDeg);
+    showInspectPopup(
+      cap.solvedRaDeg,
+      cap.solvedDecDeg,
+      cap.imageFileName && !/^input\./i.test(cap.imageFileName)
+        ? cap.imageFileName
+        : `Captura ${String(cap.captureId || "").slice(0, 8)}`
+    );
   }
 
-  // Lightbox for original photo inspection
+  // --- Offline Quick Celestial Search Wiring ---
+  if (window.SkySearchController) {
+    new window.SkySearchController({
+      getCatalog: () => state.catalog,
+      getCaptures: () => state.captures,
+      formatRaHms,
+      formatDecDms,
+      onSelectTarget: (target) => {
+        if (!target) return;
+        if (target.capture && target.capture.captureId) {
+          state.selectedCaptureId = target.capture.captureId;
+          syncCapturesPage();
+        }
+        navigateTo("sky");
+        requestAnimationFrame(() => {
+          locateOnSky(target.ra, target.dec, target.fov || 30);
+          showInspectPopup(target.ra, target.dec, target.title || null);
+          redrawActiveOverlays();
+        });
+      },
+    });
+  }
+
+  // --- Lightbox for photo inspection ---
   const lightbox = document.getElementById("imageLightbox");
   const lightboxImg = document.getElementById("lightboxImg");
   const lightboxTitle = document.getElementById("lightboxTitle");
   const lightboxMeta = document.getElementById("lightboxMeta");
 
   function openLightbox(cap) {
+    if (!cap) return;
     const isTiff = /\.tiff?$/i.test(cap.imageFileName || "");
     const fileToShow = isTiff
       ? (cap.previewFileName || "preview_stretched.jpg")
@@ -903,16 +1110,53 @@
       parts.push(`RA ${formatRaHms(cap.solvedRaDeg)} • Dec ${formatDecDms(cap.solvedDecDeg)}`);
     }
     if (cap.solvedFovHorizontalDeg != null && cap.solvedFovVerticalDeg != null) {
-      parts.push(`FOV ${cap.solvedFovHorizontalDeg.toFixed(1)}°×${cap.solvedFovVerticalDeg.toFixed(1)}°`);
+      let fovText = `FOV ${cap.solvedFovHorizontalDeg.toFixed(1)}°×${cap.solvedFovVerticalDeg.toFixed(1)}°`;
+      if (cap.skyAreaSqDeg != null && Number(cap.skyAreaSqDeg) > 0) {
+        fovText += ` (${Number(cap.skyAreaSqDeg).toFixed(1)} deg²)`;
+      }
+      parts.push(fovText);
+    } else if (cap.skyAreaSqDeg != null && Number(cap.skyAreaSqDeg) > 0) {
+      parts.push(`${Number(cap.skyAreaSqDeg).toFixed(1)} deg²`);
+    }
+    if (cap.pixelScaleArcsec != null && Number(cap.pixelScaleArcsec) > 0) {
+      parts.push(`${Number(cap.pixelScaleArcsec).toFixed(2)}"/px`);
     }
     if (cap.matchedStars != null) {
       parts.push(`${cap.matchedStars}★`);
     }
+    if (cap.rmsErrorArcsec != null && Number.isFinite(Number(cap.rmsErrorArcsec))) {
+      parts.push(`RMS ${Number(cap.rmsErrorArcsec).toFixed(2)}"`);
+    }
     if (cap.totalIntegrationSec != null && cap.totalIntegrationSec > 0) {
-      parts.push(`Exp ${formatDuration(cap.totalIntegrationSec)}`);
+      let expText = `Exp ${formatDuration(cap.totalIntegrationSec)}`;
+      if (cap.frameCount > 0 && cap.singleExposureSec > 0) {
+        expText += ` (${cap.frameCount}×${formatDuration(cap.singleExposureSec)})`;
+      }
+      parts.push(expText);
     }
     if (cap.iso != null && cap.iso > 0) {
       parts.push(`ISO ${cap.iso}`);
+    }
+    if (cap.fNumber != null && Number(cap.fNumber) > 0) {
+      parts.push(`f/${Number(cap.fNumber).toFixed(1).replace(/\.0$/, "")}`);
+    }
+    if (cap.focalLengthMm != null && Number(cap.focalLengthMm) > 0) {
+      parts.push(`${Number(cap.focalLengthMm).toFixed(1).replace(/\.0$/, "")} mm`);
+    }
+    if (cap.imageWidth > 0 && cap.imageHeight > 0) {
+      let dimText = `${cap.imageWidth}×${cap.imageHeight}`;
+      if (cap.megapixels != null && Number(cap.megapixels) > 0) {
+        dimText += ` (${Number(cap.megapixels).toFixed(1)} MP)`;
+      }
+      parts.push(dimText);
+    }
+    const fileParts = [];
+    if (cap.fileFormat) fileParts.push(cap.fileFormat);
+    if (cap.fileSizeBytes != null && Number(cap.fileSizeBytes) > 0) {
+      fileParts.push(formatBytes(Number(cap.fileSizeBytes)));
+    }
+    if (fileParts.length) {
+      parts.push(fileParts.join(" • "));
     }
     lightboxMeta.textContent = parts.join("  |  ") || cap.status;
     lightboxImg.src = `/captures/${encodeURIComponent(cap.captureId)}/${encodeURIComponent(fileToShow)}`;
@@ -930,9 +1174,193 @@
     }
   });
 
+  // --- Admin Auth UI & Strict Role Guarding ---
+  const authModal = document.getElementById("authModal");
+  const authModalTitle = document.getElementById("authModalTitle");
+  const authModalSubtitle = document.getElementById("authModalSubtitle");
+  const authSetupNotice = document.getElementById("authSetupNotice");
+  const authForm = document.getElementById("authForm");
+  const authPasswordLabel = document.getElementById("authPasswordLabel");
+  const authPassword = document.getElementById("authPassword");
+  const authConfirmGroup = document.getElementById("authConfirmGroup");
+  const authConfirmPassword = document.getElementById("authConfirmPassword");
+  const authStatus = document.getElementById("authStatus");
+  const btnAuthSubmit = document.getElementById("btnAuthSubmit");
+
+  function openAuthModal(mode = null) {
+    if (!authModal) return;
+    const isSetup = mode === "setup" || (mode !== "login" && state.auth.setupRequired);
+    authStatus.textContent = "";
+    authForm.reset();
+
+    if (isSetup) {
+      authModalTitle.textContent = "Configuração Inicial do Administrador";
+      authModalSubtitle.textContent = "Crie a senha de administrador para liberar upload, camadas e diagnóstico";
+      authPasswordLabel.textContent = "Nova Senha de Administrador (mín. 6 caracteres)";
+      authPassword.setAttribute("autocomplete", "new-password");
+      authSetupNotice.classList.remove("hidden");
+      authConfirmGroup.classList.remove("hidden");
+      authConfirmPassword.required = true;
+      btnAuthSubmit.textContent = "Definir Senha e Entrar";
+    } else {
+      authModalTitle.textContent = "Acesso Administrativo";
+      authModalSubtitle.textContent = "Entre com a senha de administrador para gerenciar capturas, camadas e sistema";
+      authPasswordLabel.textContent = "Senha de Administrador";
+      authPassword.setAttribute("autocomplete", "current-password");
+      authSetupNotice.classList.add("hidden");
+      authConfirmGroup.classList.add("hidden");
+      authConfirmPassword.required = false;
+      btnAuthSubmit.textContent = "Entrar";
+    }
+
+    authModal.classList.remove("hidden");
+    requestAnimationFrame(() => authPassword.focus());
+  }
+
+  function closeAuthModal() {
+    if (!authModal) return;
+    authModal.classList.add("hidden");
+    authStatus.textContent = "";
+  }
+
+  document.getElementById("btnCloseAuthModal").addEventListener("click", closeAuthModal);
+  document.getElementById("btnCancelAuth").addEventListener("click", closeAuthModal);
+  authModal.addEventListener("click", (e) => {
+    if (e.target === authModal) closeAuthModal();
+  });
+
+  if (setupBannerPill) {
+    setupBannerPill.addEventListener("click", () => openAuthModal("setup"));
+  }
+
+  if (btnAuthAction) {
+    btnAuthAction.addEventListener("click", () => {
+      if (state.auth.isAdmin) {
+        navigateTo("system");
+      } else if (state.auth.setupRequired) {
+        openAuthModal("setup");
+      } else {
+        openAuthModal("login");
+      }
+    });
+  }
+
+  function applyAuthUi() {
+    const isAdmin = state.auth.isAdmin === true;
+    const setupRequired = state.auth.setupRequired === true;
+
+    document.querySelectorAll(".admin-only").forEach((el) => {
+      el.classList.toggle("hidden", !isAdmin);
+    });
+
+    if (setupBannerPill) {
+      setupBannerPill.classList.toggle("hidden", isAdmin || !setupRequired);
+    }
+
+    if (btnAuthAction) {
+      btnAuthAction.classList.remove("is-admin", "is-setup");
+      if (isAdmin) {
+        btnAuthAction.textContent = "🔓 Admin";
+        btnAuthAction.classList.add("is-admin");
+        btnAuthAction.title = "Sessão administrativa ativa — abrir painel Sistema";
+      } else if (setupRequired) {
+        btnAuthAction.textContent = "🔐 Configurar Admin";
+        btnAuthAction.classList.add("is-setup");
+        btnAuthAction.title = "Configurar senha inicial de administrador";
+      } else {
+        btnAuthAction.textContent = "🔒 Admin";
+        btnAuthAction.title = "Entrar como administrador";
+      }
+    }
+
+    if (!isAdmin) {
+      state.pendingOverlapsCount = 0;
+      if (overlapCountBadge) overlapCountBadge.classList.add("hidden");
+      if (state.currentPage === "system") {
+        navigateTo("sky");
+      }
+      // Close any admin-only modals if session expired or logged out
+      if (photoConfig && photoConfig.isOpen) photoConfig.close();
+      const upModal = document.getElementById("uploadModal");
+      if (upModal) upModal.classList.add("hidden");
+      const bModal = document.getElementById("batchModal");
+      if (bModal && !state.batchUploading) bModal.classList.add("hidden");
+    }
+
+    syncCapturesPage();
+  }
+
+  async function fetchAuthStatus() {
+    try {
+      const res = await fetch("/api/auth/status");
+      if (res.ok) {
+        const data = await res.json();
+        state.auth.setupRequired = Boolean(data.setupRequired);
+        state.auth.isAdmin = Boolean(data.isAdmin);
+        state.auth.loaded = true;
+      }
+    } catch {
+      state.auth.loaded = true;
+    }
+    applyAuthUi();
+  }
+
+  authForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const pwd = authPassword.value || "";
+    const isSetup = state.auth.setupRequired === true;
+
+    if (pwd.length < 6) {
+      authStatus.textContent = "A senha deve ter pelo menos 6 caracteres.";
+      return;
+    }
+    if (isSetup && pwd !== (authConfirmPassword.value || "")) {
+      authStatus.textContent = "A confirmação de senha não confere.";
+      return;
+    }
+
+    btnAuthSubmit.disabled = true;
+    authStatus.textContent = isSetup ? "Salvando senha inicial..." : "Verificando credenciais...";
+
+    try {
+      const endpoint = isSetup ? "/api/auth/setup" : "/api/auth/login";
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: pwd }),
+      });
+
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        authStatus.textContent = body.error || `Falha na autenticação (HTTP ${res.status}).`;
+        return;
+      }
+
+      state.auth.setupRequired = Boolean(body.setupRequired);
+      state.auth.isAdmin = Boolean(body.isAdmin);
+      state.lastCompletedCount = -1; // Force overlap/tile sync on elevation
+      closeAuthModal();
+      applyAuthUi();
+      await refreshAll();
+
+      upsertToast("auth_ok", {
+        kind: "ok",
+        title: isSetup ? "Senha de administrador configurada" : "Sessão administrativa iniciada",
+        detail: "Gerenciamento de capturas, camadas e sistema liberado.",
+        autoHideMs: 4000,
+      });
+    } catch (err) {
+      authStatus.textContent = err?.message || "Erro de rede ao autenticar.";
+    } finally {
+      btnAuthSubmit.disabled = false;
+    }
+  });
+
+  // --- Admin Actions: Delete, Retry, Process Pending, System Dashboard ---
   async function deleteCapture(cap, btnEl = null) {
-    if (!cap || state.deletingCaptureIds.has(cap.captureId)) return;
+    if (!state.auth.isAdmin || !cap || state.deletingCaptureIds.has(cap.captureId)) return;
     state.deletingCaptureIds.add(cap.captureId);
+    syncCapturesPage();
     if (btnEl) {
       btnEl.disabled = true;
       btnEl.textContent = "Excluindo...";
@@ -940,6 +1368,10 @@
 
     try {
       const res = await fetch(`/api/captures/${encodeURIComponent(cap.captureId)}`, { method: "DELETE" });
+      if (res.status === 401) {
+        await fetchAuthStatus();
+        return;
+      }
       if (!res.ok) {
         upsertToast("delete_err", {
           kind: "err",
@@ -975,6 +1407,7 @@
       });
     } finally {
       state.deletingCaptureIds.delete(cap.captureId);
+      syncCapturesPage();
       if (btnEl && document.body.contains(btnEl)) {
         btnEl.disabled = false;
         btnEl.textContent = "Excluir";
@@ -982,90 +1415,296 @@
     }
   }
 
-  function renderCaptures() {
-    const container = document.getElementById("capturesList");
-    if (!state.captures.length) {
-      container.innerHTML =
-        '<div class="empty-state">Nenhuma captura integrada ainda. Envie pelo app AstroStacker ou clique em "+ Importar em Lote".</div>';
-      return;
-    }
-
-    container.innerHTML = "";
-    for (const cap of state.captures) {
-      const card = document.createElement("div");
-      card.className = "capture-item" + (cap.captureId === state.selectedCaptureId ? " selected" : "");
-
-      const thumbUrl = `/captures/${encodeURIComponent(cap.captureId)}/${encodeURIComponent(cap.previewFileName || "preview_stretched.jpg")}`;
-      const coordsText =
-        cap.solvedRaDeg != null && cap.solvedDecDeg != null
-          ? `RA ${formatRaHms(cap.solvedRaDeg)} • Dec ${formatDecDms(cap.solvedDecDeg)}`
-          : cap.errorMessage || "Aguardando solução astrométrica...";
-
-      const detailParts = [];
-      if (cap.solveMode) detailParts.push(cap.solveMode);
-      if (cap.solvedFovHorizontalDeg != null && cap.solvedFovVerticalDeg != null) {
-        detailParts.push(`FOV ${cap.solvedFovHorizontalDeg.toFixed(0)}°×${cap.solvedFovVerticalDeg.toFixed(0)}°`);
+  async function retryFailedCaptures() {
+    if (!state.auth.isAdmin) return;
+    try {
+      const res = await fetch("/api/captures/retry-failed", { method: "POST" });
+      if (res.status === 401) {
+        await fetchAuthStatus();
+        return;
       }
-      if (cap.matchedStars != null) detailParts.push(`${cap.matchedStars}★`);
-      if (cap.rmsErrorArcsec != null) detailParts.push(`RMS ${cap.rmsErrorArcsec.toFixed(1)}"`);
-      if (cap.totalIntegrationSec != null && cap.totalIntegrationSec > 0) {
-        detailParts.push(`Exp ${formatDuration(cap.totalIntegrationSec)}`);
-      }
-
-      const displayName = cap.imageFileName && !/^input\./i.test(cap.imageFileName)
-        ? `${cap.imageFileName} (${cap.captureId.slice(0, 6)})`
-        : `${cap.captureId.slice(0, 8)}…`;
-
-      const layerBadges = [];
-      if (cap.status === "COMPLETED") {
-        if (cap.isVisible === false) {
-          layerBadges.push(`<span class="layer-badge-chip layer-badge-hidden">Oculta</span>`);
-        } else if (cap.opacity != null && Math.round(cap.opacity * 100) < 100) {
-          layerBadges.push(`<span class="layer-badge-chip">Opac. ${Math.round(cap.opacity * 100)}%</span>`);
-        }
-      }
-
-      card.innerHTML = `
-        <img class="capture-thumb clickable" src="${thumbUrl}" title="Clique para ampliar foto original" alt="Preview" onerror="this.style.visibility='hidden'" />
-        <div class="capture-meta">
-          <div class="capture-top">
-            <span class="capture-id" title="${escapeHtml(cap.captureId)}">${escapeHtml(displayName)}</span>
-            <span class="status-badge status-${escapeHtml(cap.status)}">${escapeHtml(cap.status)}</span>
-          </div>
-          <div class="capture-coords">${escapeHtml(coordsText)} ${layerBadges.join(" ")}</div>
-          <div class="capture-detail">${escapeHtml(detailParts.join(" • ") || cap.deviceModel || "Upload Manual")}</div>
-          <div class="capture-actions">
-            ${cap.status === "COMPLETED" ? `<button class="btn-mini btn-center">Centralizar</button>` : ""}
-            ${cap.status === "COMPLETED" ? `<button class="btn-mini btn-layer-cfg" title="Configurar sobreposição, ordem e transparência">⚙ Camada</button>` : ""}
-            <button class="btn-mini btn-inspect">Ver Foto</button>
-            <button class="btn-mini btn-danger btn-delete" title="Remover captura">Excluir</button>
-          </div>
-        </div>
-      `;
-
-      const thumbEl = card.querySelector(".capture-thumb");
-      thumbEl.addEventListener("click", () => openLightbox(cap));
-      card.querySelector(".btn-inspect").addEventListener("click", () => openLightbox(cap));
-      const deleteBtn = card.querySelector(".btn-delete");
-      if (state.deletingCaptureIds.has(cap.captureId)) {
-        deleteBtn.disabled = true;
-        deleteBtn.textContent = "Excluindo...";
-      }
-      deleteBtn.addEventListener("click", () => deleteCapture(cap, deleteBtn));
-      const centerBtn = card.querySelector(".btn-center");
-      if (centerBtn) {
-        centerBtn.addEventListener("click", () => centerOnCapture(cap));
-      }
-      const cfgBtn = card.querySelector(".btn-layer-cfg");
-      if (cfgBtn) {
-        cfgBtn.addEventListener("click", () => {
-          if (photoConfig) photoConfig.open(cap.captureId);
+      if (!res.ok) {
+        upsertToast("retry_err", {
+          kind: "err",
+          title: "Erro ao reenfileirar falhas",
+          detail: `HTTP ${res.status}`,
+          autoHideMs: 5000,
         });
+        return;
       }
-      container.appendChild(card);
+      const data = await res.json().catch(() => ({}));
+      upsertToast("retry_ok", {
+        kind: "info",
+        title: "Capturas com falha reenfileiradas",
+        detail: `${data.queued ?? 0} de ${data.total_failed ?? 0} enviadas ao motor científico.`,
+        autoHideMs: 4000,
+      });
+      await refreshAll();
+    } catch (err) {
+      upsertToast("retry_err", {
+        kind: "err",
+        title: "Erro de rede ao reenfileirar falhas",
+        detail: err?.message || "Tente novamente.",
+        autoHideMs: 5000,
+      });
     }
   }
 
+  async function processPendingCaptures() {
+    if (!state.auth.isAdmin) return;
+    const btn = document.getElementById("btnProcessPending");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch("/api/captures/process-pending", { method: "POST" });
+      if (res.status === 401) {
+        await fetchAuthStatus();
+        return;
+      }
+      if (!res.ok) {
+        upsertToast("proc_pending_err", {
+          kind: "err",
+          title: "Motor Python indisponível",
+          detail: "Não foi possível processar a fila pendente.",
+          autoHideMs: 5000,
+        });
+        return;
+      }
+      upsertToast("proc_pending_ok", {
+        kind: "info",
+        title: "Processamento de fila acionado",
+        detail: "Verificando capturas pendentes no motor científico.",
+        autoHideMs: 3500,
+      });
+      await refreshAll();
+    } catch (err) {
+      upsertToast("proc_pending_err", {
+        kind: "err",
+        title: "Erro ao processar pendentes",
+        detail: err?.message || "Tente novamente.",
+        autoHideMs: 5000,
+      });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderLanUrls(urls) {
+    const container = document.getElementById("lanUrls");
+    if (!container) return;
+    const list = Array.isArray(urls) && urls.length ? urls : [window.location.origin];
+    container.innerHTML = "";
+    for (const url of list) {
+      const row = document.createElement("div");
+      row.className = "lan-url-row";
+
+      const span = document.createElement("span");
+      span.className = "lan-url-text";
+      span.textContent = url;
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn-mini";
+      copyBtn.textContent = "Copiar";
+      copyBtn.addEventListener("click", async () => {
+        let copied = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try {
+            await navigator.clipboard.writeText(url);
+            copied = true;
+          } catch {}
+        }
+        if (!copied) {
+          const ta = document.createElement("textarea");
+          ta.value = url;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          try {
+            copied = document.execCommand("copy");
+          } catch {}
+          document.body.removeChild(ta);
+        }
+        copyBtn.textContent = copied ? "Copiado!" : "Falhou";
+        setTimeout(() => {
+          if (document.body.contains(copyBtn)) copyBtn.textContent = "Copiar";
+        }, 1600);
+      });
+
+      row.appendChild(span);
+      row.appendChild(copyBtn);
+      container.appendChild(row);
+    }
+  }
+
+  function renderSystemDashboard(st, reprocessRunning) {
+    const rs = st.reprocessStatus || null;
+    const engineBadge = document.getElementById("sysEngineBadge");
+    if (engineBadge) {
+      if (st.pythonEngineOnline === false) {
+        engineBadge.textContent = "Motor Python Offline";
+        engineBadge.className = "hw-badge hw-badge-err";
+      } else if (reprocessRunning || st.engineBusy) {
+        engineBadge.textContent = "Processando";
+        engineBadge.className = "hw-badge hw-badge-warn";
+      } else {
+        engineBadge.textContent = "Python Online";
+        engineBadge.className = "hw-badge hw-badge-gpu";
+      }
+    }
+
+    const activeJobEl = document.getElementById("sysActiveJob");
+    if (activeJobEl) {
+      activeJobEl.textContent = st.activeJob || (reprocessRunning ? "REPROCESS_MOSAIC" : "Ocioso");
+    }
+
+    const phaseEl = document.getElementById("sysPhase");
+    if (phaseEl) {
+      if (st.pythonEngineOnline === false) {
+        phaseEl.textContent = "Sem conexão com o motor científico Python";
+      } else if (reprocessRunning) {
+        phaseEl.textContent = rs?.phase || "Reconstruindo mosaico...";
+      } else if (st.processingCaptures > 0) {
+        phaseEl.textContent = `Resolvendo ${st.processingCaptures} captura(s) na fila`;
+      } else {
+        phaseEl.textContent = "Pronto";
+      }
+    }
+
+    const setTxt = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = val;
+    };
+    setTxt("sysStatTotal", String(st.totalCaptures ?? 0));
+    setTxt("sysStatCompleted", String(st.completedCaptures ?? 0));
+    setTxt("sysStatProcessing", String(st.processingCaptures ?? 0));
+    setTxt("sysStatFailed", String(st.failedCaptures ?? 0));
+    setTxt("sysStatMissingExposure", String(st.missingExposureCaptures ?? 0));
+    setTxt("sysStatIntegration", formatDuration(st.totalIntegrationSec));
+    setTxt("sysStatCoverage", `${Number(st.skyCoveragePct || 0).toFixed(3)}%`);
+    setTxt("sysStatCoverageDeg", `${Number(st.skyCoverageSqDeg || 0).toFixed(2)} deg²`);
+    setTxt("sysStatChunks", String(st.activeChunks ?? 0));
+    setTxt("sysStatMosaicVersion", `v${st.mosaicVersion ?? 0}`);
+
+    const retryBtn = document.getElementById("btnRetryFailed");
+    if (retryBtn) {
+      if (st.failedCaptures > 0) {
+        retryBtn.textContent = `Re-resolver Falhas (${st.failedCaptures})`;
+        retryBtn.classList.remove("hidden");
+      } else {
+        retryBtn.classList.add("hidden");
+      }
+    }
+
+    renderLanUrls(st.localLanUrls);
+    renderHardwareStatus(st.hardware, st.pythonEngineOnline);
+  }
+
+  // System Dashboard event listeners
+  const btnSystemRefresh = document.getElementById("btnSystemRefresh");
+  if (btnSystemRefresh) {
+    btnSystemRefresh.addEventListener("click", () => {
+      refreshAll();
+    });
+  }
+
+  const btnProcessPending = document.getElementById("btnProcessPending");
+  if (btnProcessPending) {
+    btnProcessPending.addEventListener("click", () => processPendingCaptures());
+  }
+
+  const btnRetryFailed = document.getElementById("btnRetryFailed");
+  if (btnRetryFailed) {
+    btnRetryFailed.addEventListener("click", () => retryFailedCaptures());
+  }
+
+  if (btnReprocess) {
+    btnReprocess.addEventListener("click", async () => {
+      if (!state.auth.isAdmin || btnReprocess.disabled) return;
+      await requestMosaicReprocess("Reprocessamento", {
+        initialTitle: "Reprocessando mosaico...",
+        initialDetail: "Reconstruindo todas as fotos integradas e atualizando os tiles...",
+      });
+    });
+  }
+
+  const changePasswordForm = document.getElementById("changePasswordForm");
+  const changePasswordStatus = document.getElementById("changePasswordStatus");
+  if (changePasswordForm) {
+    changePasswordForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.auth.isAdmin) return;
+      const curPwd = document.getElementById("currentPassword").value || "";
+      const newPwd = document.getElementById("newPassword").value || "";
+      const confPwd = document.getElementById("confirmNewPassword").value || "";
+
+      if (newPwd.length < 6) {
+        changePasswordStatus.textContent = "A nova senha deve ter pelo menos 6 caracteres.";
+        return;
+      }
+      if (newPwd !== confPwd) {
+        changePasswordStatus.textContent = "A confirmação da nova senha não confere.";
+        return;
+      }
+
+      changePasswordStatus.textContent = "Atualizando senha...";
+      try {
+        const res = await fetch("/api/auth/change-password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ currentPassword: curPwd, newPassword: newPwd }),
+        });
+        if (res.status === 401) {
+          const body = await res.json().catch(() => ({}));
+          changePasswordStatus.textContent = body.error || "Senha atual incorreta ou sessão expirada.";
+          return;
+        }
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          changePasswordStatus.textContent = body.error || `Erro HTTP ${res.status}`;
+          return;
+        }
+        changePasswordForm.reset();
+        changePasswordStatus.textContent = "Senha alterada com sucesso!";
+        upsertToast("pwd_changed", {
+          kind: "ok",
+          title: "Senha do administrador atualizada",
+          detail: "Sessões anteriores em outros dispositivos foram invalidadas.",
+          autoHideMs: 4500,
+        });
+      } catch (err) {
+        changePasswordStatus.textContent = err?.message || "Erro de rede.";
+      }
+    });
+  }
+
+  const btnLogoutAdmin = document.getElementById("btnLogoutAdmin");
+  if (btnLogoutAdmin) {
+    btnLogoutAdmin.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/auth/logout", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        state.auth.isAdmin = false;
+        if (typeof data.setupRequired === "boolean") {
+          state.auth.setupRequired = data.setupRequired;
+        }
+      } catch {
+        state.auth.isAdmin = false;
+      }
+      state.lastCompletedCount = -1;
+      applyAuthUi();
+      navigateTo("sky");
+      await refreshAll();
+      upsertToast("logout_ok", {
+        kind: "info",
+        title: "Sessão administrativa encerrada",
+        detail: "Modo visitante público ativo.",
+        autoHideMs: 3500,
+      });
+    });
+  }
+
+  // --- Main Polling & Data Sync ---
   async function refreshAll() {
     try {
       const [statsRes, capsRes, overlaysRes] = await Promise.all([
@@ -1082,7 +1721,6 @@
 
       if (caps) {
         state.captures = caps;
-        renderCaptures();
       }
 
       // Apply overlays & activeChunks BEFORE any mosaic tile reload so Sphere Viewer
@@ -1098,160 +1736,168 @@
       }
 
       if (st) {
+        state.lastStats = st;
         const rs = st.reprocessStatus || null;
         const reprocessRunning =
           st.activeJob === "REPROCESS_MOSAIC" ||
           (rs && (rs.state === "queued" || rs.state === "running"));
 
-        document.getElementById("statCompleted").textContent = st.completedCaptures;
-        document.getElementById("statTotal").textContent = `${st.totalCaptures} recebidas`;
-        document.getElementById("statIntegration").textContent = formatDuration(st.totalIntegrationSec);
-
-        const missingExpEl = document.getElementById("statMissingExposure");
-        if (missingExpEl) {
-          const missingCount = Number(st.missingExposureCaptures || 0);
-          if (missingCount > 0) {
-            missingExpEl.textContent = `${missingCount} ${missingCount === 1 ? "imagem" : "imagens"} sem dados de exposição`;
-            missingExpEl.classList.remove("hidden");
-          } else {
-            missingExpEl.textContent = "";
-            missingExpEl.classList.add("hidden");
-          }
+        // Public topbar summary pill & captures badge
+        if (topSkySummary) {
+          const count = st.completedCaptures ?? 0;
+          const cov = Number(st.skyCoveragePct || 0).toFixed(3);
+          topSkySummary.textContent = `${count} ${count === 1 ? "foto" : "fotos"} • ${cov}% do céu`;
+        }
+        if (navCapturesCount) {
+          navCapturesCount.textContent = String(
+            caps ? caps.length : (st.completedCaptures ?? 0)
+          );
         }
 
-        document.getElementById("statProcessing").textContent =
-          st.pythonEngineOnline === false
-            ? "Motor Python offline!"
-            : reprocessRunning
-              ? (rs?.phase || "Reconstruindo mosaico...")
-              : `${st.processingCaptures} em fila`;
-        document.getElementById("statCoverage").textContent = `${Number(st.skyCoveragePct || 0).toFixed(3)}%`;
-        document.getElementById("statCoverageDeg").textContent = `${Number(st.skyCoverageSqDeg || 0).toFixed(1)} deg² mapeados`;
-
-        const retryBtn = document.getElementById("btnRetryFailed");
-        if (st.failedCaptures > 0) {
-          retryBtn.textContent = `Re-resolver Falhas (${st.failedCaptures})`;
-          retryBtn.classList.remove("hidden");
-        } else {
-          retryBtn.classList.add("hidden");
+        // System status dot (admin-only)
+        if (navSystemDot) {
+          navSystemDot.className = "system-dot " + (
+            st.pythonEngineOnline === false
+              ? "offline"
+              : (reprocessRunning || st.engineBusy || (st.processingCaptures || 0) > 0)
+                ? "busy"
+                : "online"
+          );
         }
 
-        const urlsEl = document.getElementById("lanUrls");
-        urlsEl.textContent = (st.localLanUrls && st.localLanUrls.length)
-          ? st.localLanUrls.join("  |  ")
-          : window.location.origin;
+        if (state.auth.isAdmin) {
+          renderSystemDashboard(st, reprocessRunning);
 
-        renderHardwareStatus(st.hardware, st.pythonEngineOnline);
-
-        // Live reprocess button & notification status tracking
-        let reprocessJustCompleted = false;
-        if (st.pythonEngineOnline === false) {
-          if (state.trackedReprocessJobId !== null) {
-            state.trackedReprocessJobId = null;
-            stopFastReprocessPolling();
-            upsertToast("reprocess", {
-              kind: "err",
-              title: "Motor científico Python offline",
-              detail: "Não foi possível concluir o reprocessamento do mosaico.",
-              autoHideMs: 7000,
-            });
-          }
-          setReprocessButtonBusy(false);
-        } else if (reprocessRunning) {
-          setReprocessButtonBusy(true, "Reprocessando...");
-          startFastReprocessPolling();
-          if (rs && rs.jobId && state.trackedReprocessJobId === null) {
-            state.trackedReprocessJobId = rs.jobId;
-          }
-          const pct =
-            rs && rs.totalCaptures > 0 && rs.state === "running"
-              ? Math.min(96, Math.round((rs.processedCaptures / rs.totalCaptures) * 85) + 8)
-              : "indeterminate";
-          upsertToast("reprocess", {
-            kind: "info",
-            title: state.reprocessActionLabel === "Exclusão"
-              ? "Atualizando mosaico após exclusão..."
-              : state.reprocessActionLabel === "Camadas"
-                ? "Aplicando configuração de camadas..."
-                : "Reprocessando mosaico...",
-            detail: rs?.phase || "Reconstruindo chunks e pirâmide de tiles...",
-            progress: pct,
-            busy: true,
-          });
-        } else {
-          if (!state.reprocessRequested) {
-            setReprocessButtonBusy(false);
-          }
-
-          if (
-            rs &&
-            state.trackedReprocessJobId !== null &&
-            (state.trackedReprocessJobId === -1 || rs.jobId >= state.trackedReprocessJobId) &&
-            rs.jobId > state.lastNotifiedReprocessJobId
-          ) {
-            if (rs.state === "completed") {
-              state.lastNotifiedReprocessJobId = rs.jobId;
-              state.trackedReprocessJobId = null;
-              stopFastReprocessPolling();
-              reprocessJustCompleted = true;
-
-              const covPct = Number(rs.skyCoveragePct ?? st.skyCoveragePct ?? 0).toFixed(2);
-              const detailParts = [];
-              if (rs.processedCaptures > 0) {
-                detailParts.push(`${rs.processedCaptures} foto(s) no mosaico • ${covPct}% do céu`);
-              } else {
-                detailParts.push("Nenhuma foto visível no mosaico.");
-              }
-              if (rs.skippedCaptures > 0) {
-                detailParts.push(`${rs.skippedCaptures} ignorada(s)`);
-              }
-              upsertToast("reprocess", {
-                kind: "ok",
-                title: state.reprocessActionLabel === "Exclusão"
-                  ? "Mosaico atualizado após exclusão!"
-                  : "Mosaico reprocessado com sucesso!",
-                detail: detailParts.join(" • "),
-                progress: 100,
-                autoHideMs: 5000,
-              });
-              state.reprocessActionLabel = "Reprocessamento";
-            } else if (rs.state === "error") {
-              state.lastNotifiedReprocessJobId = rs.jobId;
+          // Live reprocess button & notification status tracking
+          let reprocessJustCompleted = false;
+          if (st.pythonEngineOnline === false) {
+            if (state.trackedReprocessJobId !== null) {
               state.trackedReprocessJobId = null;
               stopFastReprocessPolling();
               upsertToast("reprocess", {
                 kind: "err",
-                title: "Erro ao reprocessar mosaico",
-                detail: rs.errorMessage || "Ocorreu uma falha inesperada no motor científico.",
-                autoHideMs: 8000,
+                title: "Motor científico Python offline",
+                detail: "Não foi possível concluir o reprocessamento do mosaico.",
+                autoHideMs: 7000,
               });
-              state.reprocessActionLabel = "Reprocessamento";
             }
-          } else if (state.trackedReprocessJobId === null) {
-            stopFastReprocessPolling();
+            setReprocessButtonBusy(false);
+          } else if (reprocessRunning) {
+            setReprocessButtonBusy(true, "Reprocessando...");
+            startFastReprocessPolling();
+            if (rs && rs.jobId && state.trackedReprocessJobId === null) {
+              state.trackedReprocessJobId = rs.jobId;
+            }
+            const pct =
+              rs && rs.totalCaptures > 0 && rs.state === "running"
+                ? Math.min(96, Math.round((rs.processedCaptures / rs.totalCaptures) * 85) + 8)
+                : "indeterminate";
+            upsertToast("reprocess", {
+              kind: "info",
+              title: state.reprocessActionLabel === "Exclusão"
+                ? "Atualizando mosaico após exclusão..."
+                : state.reprocessActionLabel === "Camadas"
+                  ? "Aplicando configuração de camadas..."
+                  : "Reprocessando mosaico...",
+              detail: rs?.phase || "Reconstruindo chunks e pirâmide de tiles...",
+              progress: pct,
+              busy: true,
+            });
+          } else {
+            if (!state.reprocessRequested) {
+              setReprocessButtonBusy(false);
+            }
+
+            if (
+              rs &&
+              state.trackedReprocessJobId !== null &&
+              (state.trackedReprocessJobId === -1 || rs.jobId >= state.trackedReprocessJobId) &&
+              rs.jobId > state.lastNotifiedReprocessJobId
+            ) {
+              if (rs.state === "completed") {
+                state.lastNotifiedReprocessJobId = rs.jobId;
+                state.trackedReprocessJobId = null;
+                stopFastReprocessPolling();
+                reprocessJustCompleted = true;
+
+                const covPct = Number(rs.skyCoveragePct ?? st.skyCoveragePct ?? 0).toFixed(2);
+                const detailParts = [];
+                if (rs.processedCaptures > 0) {
+                  detailParts.push(`${rs.processedCaptures} foto(s) no mosaico • ${covPct}% do céu`);
+                } else {
+                  detailParts.push("Nenhuma foto visível no mosaico.");
+                }
+                if (rs.skippedCaptures > 0) {
+                  detailParts.push(`${rs.skippedCaptures} ignorada(s)`);
+                }
+                upsertToast("reprocess", {
+                  kind: "ok",
+                  title: state.reprocessActionLabel === "Exclusão"
+                    ? "Mosaico atualizado após exclusão!"
+                    : "Mosaico reprocessado com sucesso!",
+                  detail: detailParts.join(" • "),
+                  progress: 100,
+                  autoHideMs: 5000,
+                });
+                state.reprocessActionLabel = "Reprocessamento";
+              } else if (rs.state === "error") {
+                state.lastNotifiedReprocessJobId = rs.jobId;
+                state.trackedReprocessJobId = null;
+                stopFastReprocessPolling();
+                upsertToast("reprocess", {
+                  kind: "err",
+                  title: "Erro ao reprocessar mosaico",
+                  detail: rs.errorMessage || "Ocorreu uma falha inesperada no motor científico.",
+                  autoHideMs: 8000,
+                });
+                state.reprocessActionLabel = "Reprocessamento";
+              }
+            } else if (state.trackedReprocessJobId === null) {
+              stopFastReprocessPolling();
+            }
           }
-        }
 
-        const isInitial = state.lastCompletedCount === -1;
-        const versionChanged =
-          !isInitial &&
-          st.mosaicVersion > 0 &&
-          st.mosaicVersion !== state.lastMosaicVersion;
-        const completedChanged =
-          !isInitial && st.completedCaptures !== state.lastCompletedCount;
+          const isInitial = state.lastCompletedCount === -1;
+          const versionChanged =
+            !isInitial &&
+            st.mosaicVersion > 0 &&
+            st.mosaicVersion !== state.lastMosaicVersion;
+          const completedChanged =
+            !isInitial && st.completedCaptures !== state.lastCompletedCount;
 
-        if (isInitial || completedChanged || reprocessJustCompleted) {
-          shouldRefreshOverlaps = true;
-        }
+          if (isInitial || completedChanged || reprocessJustCompleted) {
+            shouldRefreshOverlaps = true;
+          }
 
-        if (st.mosaicVersion > 0) {
-          state.lastMosaicVersion = st.mosaicVersion;
-        }
-        state.lastCompletedCount = st.completedCaptures;
+          if (st.mosaicVersion > 0) {
+            state.lastMosaicVersion = st.mosaicVersion;
+          }
+          state.lastCompletedCount = st.completedCaptures;
 
-        if (reprocessJustCompleted) {
-          reloadMosaicPreservingView(rs?.mosaicVersion || st.mosaicVersion || Date.now(), true);
-        } else if (!reprocessRunning) {
+          if (reprocessJustCompleted) {
+            reloadMosaicPreservingView(rs?.mosaicVersion || st.mosaicVersion || Date.now(), true);
+          } else if (!reprocessRunning) {
+            if (versionChanged || (completedChanged && st.completedCaptures >= 0)) {
+              reloadMosaicPreservingView(st.mosaicVersion || Date.now(), st.completedCaptures === 0);
+            } else if (isInitial && sphereViewer && st.mosaicVersion > 0) {
+              sphereViewer.invalidateTiles(st.mosaicVersion);
+            }
+          }
+        } else {
+          // Public visitor mosaic version check (never touch overlaps or admin toasts)
+          const isInitial = state.lastCompletedCount === -1;
+          const versionChanged =
+            !isInitial &&
+            st.mosaicVersion > 0 &&
+            st.mosaicVersion !== state.lastMosaicVersion;
+          const completedChanged =
+            !isInitial && st.completedCaptures !== state.lastCompletedCount;
+
+          if (st.mosaicVersion > 0) {
+            state.lastMosaicVersion = st.mosaicVersion;
+          }
+          state.lastCompletedCount = st.completedCaptures;
+
           if (versionChanged || (completedChanged && st.completedCaptures >= 0)) {
             reloadMosaicPreservingView(st.mosaicVersion || Date.now(), st.completedCaptures === 0);
           } else if (isInitial && sphereViewer && st.mosaicVersion > 0) {
@@ -1260,7 +1906,10 @@
         }
       }
 
-      if (shouldRefreshOverlaps && photoConfig) {
+      syncCapturesPage();
+
+      // Strictly gate /api/captures/overlaps on admin session
+      if (state.auth.isAdmin && shouldRefreshOverlaps && photoConfig) {
         photoConfig.refreshOverlapBadge();
       }
     } catch (err) {
@@ -1268,17 +1917,7 @@
     }
   }
 
-  // Controls
-  document.getElementById("btnRefresh").addEventListener("click", () => {
-    refreshAll();
-    if (photoConfig) photoConfig.refreshOverlapBadge();
-  });
-
-  document.getElementById("btnRetryFailed").addEventListener("click", async () => {
-    await fetch("/api/captures/retry-failed", { method: "POST" });
-    refreshAll();
-  });
-
+  // --- Night Mode ---
   document.getElementById("btnNightMode").addEventListener("click", () => {
     state.nightMode = !state.nightMode;
     document.body.classList.toggle("night-mode", state.nightMode);
@@ -1286,26 +1925,23 @@
     redrawActiveOverlays();
   });
 
-  btnReprocess.addEventListener("click", async () => {
-    if (btnReprocess.disabled) return;
-    await requestMosaicReprocess("Reprocessamento", {
-      initialTitle: "Reprocessando mosaico...",
-      initialDetail: "Reconstruindo todas as fotos integradas e atualizando os tiles...",
-    });
-  });
-
-  // Single Upload Modal
+  // --- Single Upload Modal (Admin-only) ---
   const modal = document.getElementById("uploadModal");
   const uploadStatus = document.getElementById("uploadStatus");
-  document.getElementById("btnUploadModal").addEventListener("click", () => {
+
+  function openUploadModal() {
+    if (!state.auth.isAdmin) return;
     uploadStatus.textContent = "";
     modal.classList.remove("hidden");
-  });
+  }
+
+  document.getElementById("btnUploadModal").addEventListener("click", openUploadModal);
   document.getElementById("btnCloseModal").addEventListener("click", () => modal.classList.add("hidden"));
   document.getElementById("btnCancelUpload").addEventListener("click", () => modal.classList.add("hidden"));
 
   document.getElementById("uploadForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (!state.auth.isAdmin) return;
     const imgInput = document.getElementById("fileImage");
     const telInput = document.getElementById("fileTelemetry");
     if (!imgInput.files.length) return;
@@ -1318,6 +1954,11 @@
 
     uploadStatus.textContent = "Enviando para o motor científico...";
     const res = await fetch("/api/captures/upload", { method: "POST", body: fd });
+    if (res.status === 401) {
+      modal.classList.add("hidden");
+      await fetchAuthStatus();
+      return;
+    }
     if (res.ok) {
       uploadStatus.textContent = "Recebido! Resolvendo astrometria em segundo plano...";
       e.target.reset();
@@ -1331,7 +1972,7 @@
     }
   });
 
-  // --- Batch Import Modal ---
+  // --- Batch Import Modal (Admin-only) ---
   const batchModal = document.getElementById("batchModal");
   const batchDropzone = document.getElementById("batchDropzone");
   const fileBatchImages = document.getElementById("fileBatchImages");
@@ -1386,7 +2027,6 @@
       });
     }
 
-    // Also attach JSONs dropped separately to already-queued images
     for (const item of state.batchItems) {
       if (!item.telemetryFile) {
         const s = stemOf(item.imageFile.name);
@@ -1449,12 +2089,15 @@
     renderBatchList();
   }
 
-  document.getElementById("btnBatchModal").addEventListener("click", () => {
+  function openBatchModal() {
+    if (!state.auth.isAdmin) return;
     batchProgressWrap.classList.add("hidden");
     batchStatus.textContent = "";
     renderBatchList();
     batchModal.classList.remove("hidden");
-  });
+  }
+
+  document.getElementById("btnBatchModal").addEventListener("click", openBatchModal);
   document.getElementById("btnCloseBatchModal").addEventListener("click", () => {
     if (!state.batchUploading) batchModal.classList.add("hidden");
   });
@@ -1495,6 +2138,7 @@
   });
 
   btnSubmitBatch.addEventListener("click", async () => {
+    if (!state.auth.isAdmin) return;
     const queue = state.batchItems.filter((it) => it.status === "pending" || it.status === "error");
     if (!queue.length || state.batchUploading) return;
 
@@ -1505,11 +2149,12 @@
     let completed = 0;
     let okCount = 0;
     let errCount = 0;
+    let unauthorized = false;
     const total = queue.length;
     let cursor = 0;
 
     async function worker() {
-      while (cursor < total) {
+      while (cursor < total && !unauthorized) {
         const idx = cursor++;
         const item = queue[idx];
         item.status = "uploading";
@@ -1523,7 +2168,11 @@
 
         try {
           const res = await fetch("/api/captures/upload", { method: "POST", body: fd });
-          if (res.ok) {
+          if (res.status === 401) {
+            unauthorized = true;
+            item.status = "error";
+            errCount++;
+          } else if (res.ok) {
             item.status = "queued";
             okCount++;
           } else {
@@ -1545,6 +2194,11 @@
 
     await Promise.all([worker(), worker()]);
     state.batchUploading = false;
+    if (unauthorized) {
+      batchModal.classList.add("hidden");
+      await fetchAuthStatus();
+      return;
+    }
     batchStatus.textContent = errCount
       ? `Concluído: ${okCount} foto(s) enviada(s), ${errCount} falha(s).`
       : `Lote enviado (${okCount}/${total})! Resolvendo astrometria e montando mosaico em segundo plano...`;
@@ -1559,6 +2213,13 @@
     }
   });
 
-  refreshAll();
-  setInterval(refreshAll, 3000);
+  // --- Boot Sequence ---
+  async function boot() {
+    await fetchAuthStatus();
+    navigateTo(pageFromHash(window.location.hash), { updateHash: true });
+    await refreshAll();
+    setInterval(refreshAll, 3000);
+  }
+
+  boot();
 })();

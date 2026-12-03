@@ -117,3 +117,117 @@ public class OverlapResolutionRequestDto
     public List<string>? PairKeys { get; set; }
     public List<OverlapPairKeyItemDto>? Pairs { get; set; }
 }
+
+public class AuthPasswordRequestDto
+{
+    public string? Password { get; set; }
+}
+
+public class ChangePasswordRequestDto
+{
+    public string? CurrentPassword { get; set; }
+    public string? NewPassword { get; set; }
+}
+
+public class CaptureTechnicalMetadataDto
+{
+    public string? FileFormat { get; set; }
+    public long? FileSizeBytes { get; set; }
+    public int? ImageWidth { get; set; }
+    public int? ImageHeight { get; set; }
+    public double? Megapixels { get; set; }
+    public int? BitsPerSample { get; set; }
+    public double? FNumber { get; set; }
+    public double? FocalLengthMm { get; set; }
+    public int? FocalLength35mm { get; set; }
+    public string? Software { get; set; }
+    public string CapturedAt { get; set; } = string.Empty;
+    public string DateSource { get; set; } = "IMPORT";
+    public double? AzimuthTrueDeg { get; set; }
+    public double? AltitudeDeg { get; set; }
+    public double? RollDeg { get; set; }
+    public double? TelemetryFovHorizontalDeg { get; set; }
+    public double? TelemetryFovVerticalDeg { get; set; }
+    public double? SolvedDiagonalDeg { get; set; }
+    public double? SkyAreaSqDeg { get; set; }
+    public double? PixelScaleArcsec { get; set; }
+    public double? RmsErrorPixels { get; set; }
+    public string? WcsProjection { get; set; }
+    public int? SipOrder { get; set; }
+    public double? CrpixX { get; set; }
+    public double? CrpixY { get; set; }
+    public double[][]? CdMatrix { get; set; }
+}
+
+public class CapturePublicDetailDto : CaptureTechnicalMetadataDto
+{
+    public string CaptureId { get; set; } = string.Empty;
+    public DateTime CreatedUtc { get; set; }
+    public string Status { get; set; } = string.Empty;
+    public bool IsBlindSolve { get; set; }
+    public string? SolveMode { get; set; }
+    public string ImageFileName { get; set; } = string.Empty;
+    public string PreviewFileName { get; set; } = string.Empty;
+    public bool HasTelemetry { get; set; }
+    public string? TimestampUtc { get; set; }
+    public string? DeviceModel { get; set; }
+    public double? FovHorizontalDeg { get; set; }
+    public double? FovVerticalDeg { get; set; }
+    public int? FrameCount { get; set; }
+    public double? SingleExposureSec { get; set; }
+    public double? TotalIntegrationSec { get; set; }
+    public int? Iso { get; set; }
+    public string? ExposureSource { get; set; }
+    public double? SolvedRaDeg { get; set; }
+    public double? SolvedDecDeg { get; set; }
+    public double? SolvedFovHorizontalDeg { get; set; }
+    public double? SolvedFovVerticalDeg { get; set; }
+    public double? SolvedRotationDeg { get; set; }
+    public double? RmsErrorArcsec { get; set; }
+    public int? MatchedStars { get; set; }
+    public string? FootprintJson { get; set; }
+    public bool IsVisible { get; set; } = true;
+}
+
+public class CaptureListItemDto : CaptureTechnicalMetadataDto
+{
+    public string CaptureId { get; set; } = string.Empty;
+    public DateTime CreatedUtc { get; set; }
+    public string Status { get; set; } = string.Empty;
+    public string? ErrorMessage { get; set; }
+    public bool IsBlindSolve { get; set; }
+    public string? SolveMode { get; set; }
+    public string ImageFileName { get; set; } = string.Empty;
+    public string PreviewFileName { get; set; } = string.Empty;
+    public bool HasTelemetry { get; set; }
+    public string? TimestampUtc { get; set; }
+    public string? DeviceModel { get; set; }
+    public int? FrameCount { get; set; }
+    public double? SingleExposureSec { get; set; }
+    public double? TotalIntegrationSec { get; set; }
+    public string? ExposureSource { get; set; }
+    public int? Iso { get; set; }
+    public double? SolvedRaDeg { get; set; }
+    public double? SolvedDecDeg { get; set; }
+    public double? SolvedFovHorizontalDeg { get; set; }
+    public double? SolvedFovVerticalDeg { get; set; }
+    public double? SolvedRotationDeg { get; set; }
+    public double? RmsErrorArcsec { get; set; }
+    public int? MatchedStars { get; set; }
+    public string? FootprintJson { get; set; }
+    public int LayerOrder { get; set; }
+    public double Opacity { get; set; }
+    public bool IsVisible { get; set; }
+    public double FeatherPct { get; set; }
+}
+
+public class CaptureAdminDetailDto : CaptureListItemDto
+{
+    public string? TelemetryJson { get; set; }
+    public double? Latitude { get; set; }
+    public double? Longitude { get; set; }
+    public double? AltitudeM { get; set; }
+    public double? FovHorizontalDeg { get; set; }
+    public double? FovVerticalDeg { get; set; }
+    public string? WcsJsonPath { get; set; }
+}

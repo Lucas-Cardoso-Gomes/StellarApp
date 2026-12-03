@@ -11,10 +11,25 @@ public sealed record ImageMetadataResult(
     int? Iso,
     string? DeviceModel);
 
+public sealed record DetailedImageMetadataResult(
+    double? ExposureSec,
+    string? ExposureSource,
+    int? Iso,
+    string? DeviceModel,
+    long? FileSizeBytes,
+    string? FileFormat,
+    int? ImageWidth,
+    int? ImageHeight,
+    int? BitsPerSample,
+    double? FNumber,
+    double? FocalLengthMm,
+    int? FocalLength35mm,
+    string? Software,
+    string? ExifCaptureTime);
+
 /// <summary>
 /// Zero-dependency, offline-friendly image metadata extractor for JPEG, TIFF, PNG, and WebP.
-/// Reads EXIF (ExposureTime 0x829A, ShutterSpeedValue 0x9201, ISO 0x8827/0x8833, Make/Model)
-/// and XMP / text metadata chunks to determine exposure time without relying on hardcoded defaults.
+/// Reads EXIF, XMP, and image container headers (JPEG SOF, PNG IHDR, WebP VP8/VP8L/VP8X, TIFF IFD).
 /// </summary>
 public static partial class ImageMetadataExtractor
 {
@@ -23,61 +38,145 @@ public static partial class ImageMetadataExtractor
 
     public static ImageMetadataResult ExtractFromFile(string filePath)
     {
+        var detailed = ExtractDetailedFromFile(filePath);
+        return new ImageMetadataResult(
+            detailed.ExposureSec,
+            detailed.ExposureSource,
+            detailed.Iso,
+            detailed.DeviceModel);
+    }
+
+    public static DetailedImageMetadataResult ExtractDetailedFromFile(string filePath)
+    {
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
-            return new ImageMetadataResult(null, null, null, null);
+            return EmptyDetailed();
 
         try
         {
             using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (fs.Length < 12)
-                return new ImageMetadataResult(null, null, null, null);
+            long fileSize = fs.Length;
+            if (fileSize < 12)
+                return EmptyDetailed(fileSize);
 
             Span<byte> sig = stackalloc byte[12];
             int read = fs.Read(sig);
             if (read < 12)
-                return new ImageMetadataResult(null, null, null, null);
+                return EmptyDetailed(fileSize);
 
             fs.Position = 0;
 
             // JPEG: FF D8
             if (sig[0] == 0xFF && sig[1] == 0xD8)
-                return ParseJpeg(fs);
+                return ParseJpeg(fs, fileSize);
 
             // TIFF: II 2A 00 or MM 00 2A
             if ((sig[0] == (byte)'I' && sig[1] == (byte)'I' && sig[2] == 0x2A && sig[3] == 0x00) ||
                 (sig[0] == (byte)'M' && sig[1] == (byte)'M' && sig[2] == 0x00 && sig[3] == 0x2A))
-                return ParseTiffStream(fs);
+                return ParseTiffStream(fs, fileSize);
 
             // PNG: 89 50 4E 47 0D 0A 1A 0A
             if (sig[0] == 0x89 && sig[1] == 0x50 && sig[2] == 0x4E && sig[3] == 0x47 &&
                 sig[4] == 0x0D && sig[5] == 0x0A && sig[6] == 0x1A && sig[7] == 0x0A)
-                return ParsePng(fs);
+                return ParsePng(fs, fileSize);
 
             // WebP: RIFF .... WEBP
             if (sig[0] == (byte)'R' && sig[1] == (byte)'I' && sig[2] == (byte)'F' && sig[3] == (byte)'F' &&
                 sig[8] == (byte)'W' && sig[9] == (byte)'E' && sig[10] == (byte)'B' && sig[11] == (byte)'P')
-                return ParseWebP(fs);
+                return ParseWebP(fs, fileSize);
 
-            return new ImageMetadataResult(null, null, null, null);
+            return EmptyDetailed(fileSize);
         }
         catch
         {
-            return new ImageMetadataResult(null, null, null, null);
+            return EmptyDetailed();
         }
     }
 
+    public static (string CapturedAt, string DateSource) ResolveCaptureDate(
+        string? timestampUtc,
+        string? exifCaptureTime,
+        string? imageFileName,
+        DateTime createdUtc)
+    {
+        if (!string.IsNullOrWhiteSpace(timestampUtc))
+            return (timestampUtc.Trim(), "TELEMETRY");
+
+        if (!string.IsNullOrWhiteSpace(exifCaptureTime))
+            return (exifCaptureTime.Trim(), "EXIF");
+
+        var fromName = TryParseDateFromFileName(imageFileName);
+        if (!string.IsNullOrWhiteSpace(fromName))
+            return (fromName, "FILENAME");
+
+        return (createdUtc.ToString("O", CultureInfo.InvariantCulture), "IMPORT");
+    }
+
+    public static string? TryParseDateFromFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) return null;
+        var baseName = Path.GetFileNameWithoutExtension(fileName);
+        if (string.IsNullOrWhiteSpace(baseName)) return null;
+
+        var m = FileNameDateRegex().Match(baseName);
+        if (!m.Success) return null;
+
+        if (!int.TryParse(m.Groups["y"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int y) ||
+            !int.TryParse(m.Groups["m"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int mo) ||
+            !int.TryParse(m.Groups["d"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int d))
+        {
+            return null;
+        }
+
+        if (mo < 1 || mo > 12 || d < 1 || d > DateTime.DaysInMonth(y, mo))
+            return null;
+
+        if (m.Groups["hms"].Success && m.Groups["hms"].Value.Length == 6)
+        {
+            var hms = m.Groups["hms"].Value;
+            if (int.TryParse(hms.AsSpan(0, 2), NumberStyles.None, CultureInfo.InvariantCulture, out int hh) &&
+                int.TryParse(hms.AsSpan(2, 2), NumberStyles.None, CultureInfo.InvariantCulture, out int mm) &&
+                int.TryParse(hms.AsSpan(4, 2), NumberStyles.None, CultureInfo.InvariantCulture, out int ss) &&
+                hh is >= 0 and <= 23 && mm is >= 0 and <= 59 && ss is >= 0 and <= 59)
+            {
+                return $"{y:D4}-{mo:D2}-{d:D2} {hh:D2}:{mm:D2}:{ss:D2}";
+            }
+        }
+
+        return $"{y:D4}-{mo:D2}-{d:D2}";
+    }
+
+    private static DetailedImageMetadataResult EmptyDetailed(long? fileSize = null) =>
+        new(null, null, null, null, fileSize, null, null, null, null, null, null, null, null, null);
+
     private sealed class MutableMeta
     {
+        public long? FileSizeBytes;
+        public string? FileFormat;
+        public int? HeaderWidth;
+        public int? HeaderHeight;
+        public int? IfdWidth;
+        public int? IfdHeight;
+        public int? ExifWidth;
+        public int? ExifHeight;
+        public int? BitsPerSample;
+
         public double? ExposureSec;
         public string? ExposureSource;
         public double? ShutterSpeedApex;
         public int? Iso;
+        public double? FNumber;
+        public double? FocalLengthMm;
+        public int? FocalLength35mm;
         public string? Make;
         public string? Model;
+        public string? Software;
+        public string? DateTimeOriginal;
+        public string? DateTimeDigitized;
+        public string? DateTimeBasic;
         public string? XmpText;
         public readonly List<string> ExtraText = new();
 
-        public ImageMetadataResult Build()
+        public DetailedImageMetadataResult Build()
         {
             double? exp = ExposureSec;
             string? src = ExposureSource;
@@ -132,8 +231,44 @@ public static partial class ImageMetadataExtractor
             }
 
             string? device = FormatDeviceModel(Make, Model);
-            return new ImageMetadataResult(exp, src, Iso, device);
+            int? width = HeaderWidth ?? ExifWidth ?? IfdWidth;
+            int? height = HeaderHeight ?? ExifHeight ?? IfdHeight;
+            if (width is <= 0) width = null;
+            if (height is <= 0) height = null;
+
+            string? exifCaptureTime = NormalizeExifDateTime(DateTimeOriginal)
+                ?? NormalizeExifDateTime(DateTimeDigitized)
+                ?? NormalizeExifDateTime(DateTimeBasic);
+
+            return new DetailedImageMetadataResult(
+                exp,
+                src,
+                Iso,
+                device,
+                FileSizeBytes,
+                FileFormat,
+                width,
+                height,
+                BitsPerSample is > 0 ? BitsPerSample : null,
+                FNumber,
+                FocalLengthMm,
+                FocalLength35mm,
+                string.IsNullOrWhiteSpace(Software) ? null : Software.Trim(),
+                exifCaptureTime);
         }
+    }
+
+    private static string? NormalizeExifDateTime(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.Trim();
+        if (s.StartsWith("0000:00:00", StringComparison.Ordinal)) return null;
+        var m = ExifDateTimeRegex().Match(s);
+        if (m.Success)
+        {
+            return $"{m.Groups[1].Value}-{m.Groups[2].Value}-{m.Groups[3].Value}{m.Groups[4].Value}";
+        }
+        return s;
     }
 
     private static bool IsValidExposure(double? sec) =>
@@ -151,12 +286,15 @@ public static partial class ImageMetadataExtractor
     }
 
     // --- JPEG ---
-    private static ImageMetadataResult ParseJpeg(Stream s)
+    private static DetailedImageMetadataResult ParseJpeg(Stream s, long fileSize)
     {
-        var meta = new MutableMeta();
+        var meta = new MutableMeta
+        {
+            FileSizeBytes = fileSize,
+            FileFormat = "JPEG"
+        };
         s.Position = 2; // skip FF D8
 
-        Span<byte> hdr = stackalloc byte[4];
         while (s.Position + 2 <= s.Length)
         {
             int b = s.ReadByte();
@@ -185,7 +323,26 @@ public static partial class ImageMetadataExtractor
             long nextPos = s.Position + payloadLen;
             if (nextPos > s.Length) break;
 
-            if (marker == 0xE1 && payloadLen > 6 && payloadLen <= 2 * 1024 * 1024) // APP1
+            if (marker is >= 0xC0 and <= 0xCB && marker != 0xC4 && marker != 0xC8 && payloadLen >= 5) // SOF0..SOF11
+            {
+                var sofBuf = new byte[5];
+                if (ReadExact(s, sofBuf))
+                {
+                    int precision = sofBuf[0];
+                    int h = BinaryPrimitives.ReadUInt16BigEndian(sofBuf.AsSpan(1, 2));
+                    int w = BinaryPrimitives.ReadUInt16BigEndian(sofBuf.AsSpan(3, 2));
+                    if (w > 0 && h > 0)
+                    {
+                        meta.HeaderWidth ??= w;
+                        meta.HeaderHeight ??= h;
+                    }
+                    if (precision > 0)
+                    {
+                        meta.BitsPerSample ??= precision;
+                    }
+                }
+            }
+            else if (marker == 0xE1 && payloadLen > 6 && payloadLen <= 2 * 1024 * 1024) // APP1
             {
                 var buf = new byte[payloadLen];
                 if (ReadExact(s, buf))
@@ -224,17 +381,25 @@ public static partial class ImageMetadataExtractor
     }
 
     // --- TIFF ---
-    private static ImageMetadataResult ParseTiffStream(Stream s)
+    private static DetailedImageMetadataResult ParseTiffStream(Stream s, long fileSize)
     {
-        var meta = new MutableMeta();
+        var meta = new MutableMeta
+        {
+            FileSizeBytes = fileSize,
+            FileFormat = "TIFF"
+        };
         ParseTiffInto(s, meta);
         return meta.Build();
     }
 
     // --- PNG ---
-    private static ImageMetadataResult ParsePng(Stream s)
+    private static DetailedImageMetadataResult ParsePng(Stream s, long fileSize)
     {
-        var meta = new MutableMeta();
+        var meta = new MutableMeta
+        {
+            FileSizeBytes = fileSize,
+            FileFormat = "PNG"
+        };
         s.Position = 8; // skip PNG signature
 
         Span<byte> chunkHdr = stackalloc byte[8];
@@ -247,7 +412,26 @@ public static partial class ImageMetadataExtractor
             long nextPos = dataStart + length + 4; // +4 CRC
             if (nextPos > s.Length) break;
 
-            if (type == "eXIf" && length >= 8 && length <= 2 * 1024 * 1024)
+            if (type == "IHDR" && length >= 13)
+            {
+                var ihdr = new byte[13];
+                if (ReadExact(s, ihdr))
+                {
+                    uint w = BinaryPrimitives.ReadUInt32BigEndian(ihdr.AsSpan(0, 4));
+                    uint h = BinaryPrimitives.ReadUInt32BigEndian(ihdr.AsSpan(4, 4));
+                    byte bitDepth = ihdr[8];
+                    if (w > 0 && w <= int.MaxValue && h > 0 && h <= int.MaxValue)
+                    {
+                        meta.HeaderWidth = (int)w;
+                        meta.HeaderHeight = (int)h;
+                    }
+                    if (bitDepth > 0)
+                    {
+                        meta.BitsPerSample = bitDepth;
+                    }
+                }
+            }
+            else if (type == "eXIf" && length >= 8 && length <= 2 * 1024 * 1024)
             {
                 var buf = new byte[length];
                 if (ReadExact(s, buf))
@@ -289,9 +473,13 @@ public static partial class ImageMetadataExtractor
     }
 
     // --- WebP ---
-    private static ImageMetadataResult ParseWebP(Stream s)
+    private static DetailedImageMetadataResult ParseWebP(Stream s, long fileSize)
     {
-        var meta = new MutableMeta();
+        var meta = new MutableMeta
+        {
+            FileSizeBytes = fileSize,
+            FileFormat = "WEBP"
+        };
         s.Position = 12; // skip RIFF + size + WEBP
 
         Span<byte> chunkHdr = stackalloc byte[8];
@@ -305,7 +493,53 @@ public static partial class ImageMetadataExtractor
             long nextPos = dataStart + paddedLen;
             if (nextPos > s.Length) break;
 
-            if (fourcc == "EXIF" && length >= 8 && length <= 2 * 1024 * 1024)
+            if (fourcc == "VP8 " && length >= 10)
+            {
+                var buf = new byte[10];
+                if (ReadExact(s, buf) && buf[3] == 0x9D && buf[4] == 0x01 && buf[5] == 0x2A)
+                {
+                    int w = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(6, 2)) & 0x3FFF;
+                    int h = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(8, 2)) & 0x3FFF;
+                    if (w > 0 && h > 0)
+                    {
+                        meta.HeaderWidth ??= w;
+                        meta.HeaderHeight ??= h;
+                    }
+                    meta.BitsPerSample ??= 8;
+                }
+            }
+            else if (fourcc == "VP8L" && length >= 5)
+            {
+                var buf = new byte[5];
+                if (ReadExact(s, buf) && buf[0] == 0x2F)
+                {
+                    uint bits = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(1, 4));
+                    int w = (int)(bits & 0x3FFF) + 1;
+                    int h = (int)((bits >> 14) & 0x3FFF) + 1;
+                    if (w > 0 && h > 0)
+                    {
+                        meta.HeaderWidth ??= w;
+                        meta.HeaderHeight ??= h;
+                    }
+                    meta.BitsPerSample ??= 8;
+                }
+            }
+            else if (fourcc == "VP8X" && length >= 10)
+            {
+                var buf = new byte[10];
+                if (ReadExact(s, buf))
+                {
+                    int w = 1 + (buf[4] | (buf[5] << 8) | (buf[6] << 16));
+                    int h = 1 + (buf[7] | (buf[8] << 8) | (buf[9] << 16));
+                    if (w > 0 && h > 0)
+                    {
+                        meta.HeaderWidth ??= w;
+                        meta.HeaderHeight ??= h;
+                    }
+                    meta.BitsPerSample ??= 8;
+                }
+            }
+            else if (fourcc == "EXIF" && length >= 8 && length <= 2 * 1024 * 1024)
             {
                 var buf = new byte[length];
                 if (ReadExact(s, buf))
@@ -395,6 +629,41 @@ public static partial class ImageMetadataExtractor
                     ReadIfd(s, subOffset, littleEndian, meta, visited, depth + 1);
                     break;
                 }
+                case 0x0100: // ImageWidth
+                {
+                    var val = ReadNumericTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    if (val.HasValue && val.Value >= 1 && val.Value <= 1_000_000 && !meta.IfdWidth.HasValue)
+                        meta.IfdWidth = (int)Math.Round(val.Value);
+                    break;
+                }
+                case 0x0101: // ImageLength
+                {
+                    var val = ReadNumericTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    if (val.HasValue && val.Value >= 1 && val.Value <= 1_000_000 && !meta.IfdHeight.HasValue)
+                        meta.IfdHeight = (int)Math.Round(val.Value);
+                    break;
+                }
+                case 0x0102: // BitsPerSample
+                {
+                    var val = ReadNumericTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    if (val.HasValue && val.Value >= 1 && val.Value <= 64 && !meta.BitsPerSample.HasValue)
+                        meta.BitsPerSample = (int)Math.Round(val.Value);
+                    break;
+                }
+                case 0xA002: // PixelXDimension
+                {
+                    var val = ReadNumericTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    if (val.HasValue && val.Value >= 1 && val.Value <= 1_000_000)
+                        meta.ExifWidth = (int)Math.Round(val.Value);
+                    break;
+                }
+                case 0xA003: // PixelYDimension
+                {
+                    var val = ReadNumericTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    if (val.HasValue && val.Value >= 1 && val.Value <= 1_000_000)
+                        meta.ExifHeight = (int)Math.Round(val.Value);
+                    break;
+                }
                 case 0x829A: // ExposureTime (RATIONAL)
                 {
                     var val = ReadNumericTagValue(s, type, numValues, valueOrOffset, littleEndian);
@@ -411,6 +680,35 @@ public static partial class ImageMetadataExtractor
                     if (val.HasValue && double.IsFinite(val.Value) && val.Value >= -20.0 && val.Value <= 30.0)
                     {
                         meta.ShutterSpeedApex = val.Value;
+                    }
+                    break;
+                }
+                case 0x829D: // FNumber (RATIONAL)
+                {
+                    var val = ReadNumericTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    if (val.HasValue && double.IsFinite(val.Value) && val.Value >= 0.5 && val.Value <= 64.0)
+                    {
+                        meta.FNumber = Math.Round(val.Value, 2);
+                    }
+                    break;
+                }
+                case 0x920A: // FocalLength (RATIONAL)
+                {
+                    var val = ReadNumericTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    if (val.HasValue && double.IsFinite(val.Value) && val.Value >= 0.5 && val.Value <= 10_000.0)
+                    {
+                        meta.FocalLengthMm = Math.Round(val.Value, 2);
+                    }
+                    break;
+                }
+                case 0xA405: // FocalLengthIn35mmFilm (SHORT)
+                {
+                    var val = ReadNumericTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    if (val.HasValue && double.IsFinite(val.Value))
+                    {
+                        int fl35 = (int)Math.Round(val.Value);
+                        if (fl35 >= 1 && fl35 <= 2000)
+                            meta.FocalLength35mm = fl35;
                     }
                     break;
                 }
@@ -435,6 +733,30 @@ public static partial class ImageMetadataExtractor
                 {
                     if (string.IsNullOrWhiteSpace(meta.Model))
                         meta.Model = ReadAsciiTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    break;
+                }
+                case 0x0131: // Software
+                {
+                    if (string.IsNullOrWhiteSpace(meta.Software))
+                        meta.Software = ReadAsciiTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    break;
+                }
+                case 0x0132: // DateTime
+                {
+                    if (string.IsNullOrWhiteSpace(meta.DateTimeBasic))
+                        meta.DateTimeBasic = ReadAsciiTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    break;
+                }
+                case 0x9003: // DateTimeOriginal
+                {
+                    if (string.IsNullOrWhiteSpace(meta.DateTimeOriginal))
+                        meta.DateTimeOriginal = ReadAsciiTagValue(s, type, numValues, valueOrOffset, littleEndian);
+                    break;
+                }
+                case 0x9004: // DateTimeDigitized
+                {
+                    if (string.IsNullOrWhiteSpace(meta.DateTimeDigitized))
+                        meta.DateTimeDigitized = ReadAsciiTagValue(s, type, numValues, valueOrOffset, littleEndian);
                     break;
                 }
                 case 0x010E: // ImageDescription
@@ -665,4 +987,10 @@ public static partial class ImageMetadataExtractor
 
     [GeneratedRegex(@"\b(?:EXPTIME|EXPOSURE|ExposureTime)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?(?:\s*/\s*[0-9]+(?:\.[0-9]+)?)?)", RegexOptions.IgnoreCase)]
     private static partial Regex TextExposureRegex();
+
+    [GeneratedRegex(@"^(\d{4}):(\d{2}):(\d{2})(.*)$")]
+    private static partial Regex ExifDateTimeRegex();
+
+    [GeneratedRegex(@"(?<y>20\d{2})[-_]?(?<m>\d{2})[-_]?(?<d>\d{2})(?:[-_ ]?(?<hms>\d{6}))?")]
+    private static partial Regex FileNameDateRegex();
 }

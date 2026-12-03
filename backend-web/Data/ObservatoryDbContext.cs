@@ -11,4 +11,5 @@ public class ObservatoryDbContext : DbContext
 
     public DbSet<CaptureRecord> Captures => Set<CaptureRecord>();
     public DbSet<ResolvedOverlapRecord> ResolvedOverlaps => Set<ResolvedOverlapRecord>();
+    public DbSet<AdminSettingRecord> AdminSettings => Set<AdminSettingRecord>();
 }

@@ -3,44 +3,64 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Observatório Celeste Local • Vera Rubin Inspired Sky Mosaic</title>
+  <title>Observatório Celeste • Mosaico Astronômico &amp; Astrometria</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%2305070c' stroke='%2338bdf8' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%2338bdf8'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/css/observatory.css" />
+  <link rel="stylesheet" href="/css/captures-page.css" />
   <script src="/lib/openseadragon/openseadragon.min.js"></script>
 </head>
 <body class="theme-astro">
   <header class="topbar">
-    <div class="brand">
-      <span class="brand-dot"></span>
-      <div>
-        <h1>Observatório Celeste Local</h1>
-        <p class="subtitle">Mosaico Contínuo Offline • Astrometria TAN-SIP &amp; DeepZoom</p>
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div class="brand-text">
+          <h1>Observatório Celeste</h1>
+        </div>
       </div>
+      <div id="topSkySummary" class="top-sky-pill" title="Resumo público do mosaico celeste">
+        0 fotos • 0.000% do céu
+      </div>
+      <button type="button" id="setupBannerPill" class="setup-pill hidden" title="Definir senha de administrador no primeiro acesso">
+        🔐 Primeiro acesso: configurar senha
+      </button>
     </div>
 
-    <div class="topbar-actions">
-      <div class="view-mode-switch" role="group" aria-label="Modo de visualização do céu">
-        <button id="btnMode2D" class="mode-btn active" type="button" title="Visualização plana equiretangular 2D">2D</button>
-        <button id="btnModeSphere" class="mode-btn" type="button" title="Visualização esférica celeste 3D">Esférico</button>
-      </div>
-      <div class="layer-toggles">
-        <label class="toggle-chip"><input type="checkbox" id="chkGrid" checked /> Grade RA/Dec</label>
-        <label class="toggle-chip"><input type="checkbox" id="chkConstellations" checked /> Constelações</label>
-        <label class="toggle-chip"><input type="checkbox" id="chkDso" checked /> Messier / NGC</label>
-        <label class="toggle-chip"><input type="checkbox" id="chkFootprints" checked /> Footprints</label>
-      </div>
-      <button id="btnPhotoConfig" class="btn btn-outline btn-config-photos" title="Configurar sobreposições, ordem e transparência das fotos">
-        ⚙ Configurar Fotos <span id="overlapCountBadge" class="badge-pill hidden">0</span>
+    <nav class="nav-tabs" aria-label="Navegação principal">
+      <button type="button" id="navTabSky" class="nav-tab active" data-page="sky" data-hash="#/mapa">
+        Mapa Celeste
       </button>
-      <button id="btnNightMode" class="btn btn-outline" title="Alternar visão noturna vermelha">Modo Noturno</button>
-      <button id="btnUploadModal" class="btn btn-outline">+ Upload Manual</button>
-      <button id="btnBatchModal" class="btn btn-primary">+ Importar em Lote</button>
-      <button id="btnReprocess" class="btn btn-outline">Reprocessar Mosaico</button>
+      <button type="button" id="navTabCaptures" class="nav-tab" data-page="captures" data-hash="#/capturas">
+        Capturas &amp; Astrometria
+        <span id="navCapturesCount" class="nav-badge">0</span>
+      </button>
+      <button type="button" id="navTabSystem" class="nav-tab admin-only hidden" data-page="system" data-hash="#/sistema">
+        <span id="navSystemDot" class="system-dot" title="Status do motor científico"></span>
+        Sistema
+      </button>
+    </nav>
+
+    <div class="topbar-actions">
+      <button type="button" id="btnOpenSkySearch" class="btn btn-outline btn-search-trigger" title="Buscar objeto celeste, constelação ou coordenada (Ctrl+K)">
+        🔍 <span class="btn-label">Buscar</span> <kbd class="kbd-hint">Ctrl+K</kbd>
+      </button>
+      <button type="button" id="btnNightMode" class="btn btn-outline" title="Alternar visão noturna vermelha">
+        ☾ <span class="btn-label">Modo Noturno</span>
+      </button>
+      <button type="button" id="btnPhotoConfig" class="btn btn-outline btn-config-photos admin-only hidden" title="Configurar sobreposições, ordem e transparência das fotos">
+        ⚙ Camadas <span id="overlapCountBadge" class="badge-pill hidden">0</span>
+      </button>
+      <button type="button" id="btnUploadModal" class="btn btn-outline admin-only hidden">+ Upload</button>
+      <button type="button" id="btnBatchModal" class="btn btn-primary admin-only hidden">+ Lote</button>
+      <button type="button" id="btnAuthAction" class="btn btn-outline btn-auth-action" title="Acesso administrativo">
+        🔒 Admin
+      </button>
     </div>
   </header>
 
-  <main class="workspace">
-    <!-- Interactive Sky Canvas (2D DeepZoom + 3D Spherical View) -->
-    <section class="sky-stage">
+  <main class="app-main">
+    <!-- Page 1: Full-bleed Interactive Sky Canvas (2D DeepZoom + 3D Spherical View) -->
+    <section id="pageSky" class="app-page sky-stage" aria-label="Mapa Celeste Interativo">
       <div id="osdViewer" class="osd-viewer"></div>
       <canvas id="skyOverlayCanvas" class="sky-overlay"></canvas>
 
@@ -61,6 +81,28 @@
         </div>
       </div>
 
+      <!-- Floating Top-Left Sky Controls HUD -->
+      <div id="skyHudTopLeft" class="sky-hud-top-left">
+        <button type="button" id="btnToggleSkyHud" class="sky-hud-collapse-btn" aria-expanded="true" title="Recolher ou expandir controles do mapa">
+          ☰ Guias
+        </button>
+        <div id="skyHudBody" class="sky-hud-body">
+          <div class="view-mode-switch" role="group" aria-label="Modo de visualização do céu">
+            <button id="btnMode2D" class="mode-btn active" type="button" title="Visualização plana equiretangular 2D">2D</button>
+            <button id="btnModeSphere" class="mode-btn" type="button" title="Visualização esférica celeste 3D">Esférico</button>
+          </div>
+          <div class="layer-toggles">
+            <label class="toggle-chip"><input type="checkbox" id="chkGrid" checked /> Grade RA/Dec</label>
+            <label class="toggle-chip"><input type="checkbox" id="chkConstellations" checked /> Constelações</label>
+            <label class="toggle-chip"><input type="checkbox" id="chkDso" checked /> Messier / NGC</label>
+            <label class="toggle-chip"><input type="checkbox" id="chkFootprints" checked /> Footprints</label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Click-to-inspect popup positioned cleanly below .sky-hud-top-left -->
+      <div id="inspectPopup" class="inspect-popup hidden"></div>
+
       <!-- Live RA/Dec Cursor HUD -->
       <div class="coord-hud" id="coordHud">
         <div><span class="hud-lbl">RA (J2000):</span> <span id="hudRa">--h --m --.--s</span></div>
@@ -68,70 +110,225 @@
         <div><span class="hud-lbl">Graus:</span> <span id="hudDeg">---.---°, --.---°</span></div>
         <div id="hudModeRow" class="hud-mode-row"><span class="hud-lbl">Modo:</span> <span id="hudModeLabel">2D Equiretangular</span></div>
       </div>
-
-      <!-- Click-to-inspect popup -->
-      <div id="inspectPopup" class="inspect-popup hidden"></div>
-
-      <!-- Status & Reprocess Notifications -->
-      <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="false"></div>
     </section>
 
-    <!-- Observatory Telemetry & Captures Sidebar -->
-    <aside class="sidebar">
-      <div class="stats-grid">
-        <div class="stat-card">
-          <span class="stat-label">Fotos Integradas</span>
-          <strong class="stat-value" id="statCompleted">0</strong>
-          <span class="stat-sub" id="statTotal">0 recebidas</span>
-          <span class="stat-sub" id="statProcessing">0 em fila</span>
-        </div>
-        <div class="stat-card">
-          <span class="stat-label">Exposição Total</span>
-          <strong class="stat-value" id="statIntegration">0s</strong>
-          <span class="stat-sub stat-sub-warn hidden" id="statMissingExposure"></span>
-        </div>
-        <div class="stat-card wide">
-          <span class="stat-label">Cobertura da Abóbada Celeste</span>
-          <strong class="stat-value" id="statCoverage">0.000%</strong>
-          <span class="stat-sub" id="statCoverageDeg">0.00 deg² mapeados</span>
-        </div>
-      </div>
+    <!-- Page 2: Dedicated Captures & Astrometry View -->
+    <section id="pageCaptures" class="app-page captures-page hidden" aria-label="Capturas e Astrometria"></section>
 
-      <div class="lan-box">
-        <div class="lan-title">Conexão Wi-Fi (AstroStacker Android)</div>
-        <div id="lanUrls" class="lan-urls">Detectando IP local...</div>
-      </div>
-
-      <div class="hw-box" id="hwAccelBox">
-        <div class="hw-header">
-          <span class="hw-title">Aceleração de Hardware</span>
-          <span id="hwBackendBadge" class="hw-badge hw-badge-cpu">Detectando...</span>
-        </div>
-        <div id="hwDeviceName" class="hw-device">Verificando GPU / CPU...</div>
-        <div class="hw-controls-row">
-          <div class="hw-mode-switch" role="group" aria-label="Modo de aceleração de hardware">
-            <button type="button" id="btnHwAuto" class="hw-mode-btn active" data-hw-mode="auto" title="Usa GPU automaticamente com fallback seguro para CPU">Auto</button>
-            <button type="button" id="btnHwGpu" class="hw-mode-btn" data-hw-mode="gpu" title="Prioriza GPU OpenCL (com fallback automático para CPU)">GPU</button>
-            <button type="button" id="btnHwCpu" class="hw-mode-btn" data-hw-mode="cpu" title="Força processamento somente via CPU">CPU</button>
+    <!-- Page 3: Admin-only System Dashboard -->
+    <section id="pageSystem" class="app-page system-page hidden" aria-label="Sistema e Administração">
+      <div class="system-container">
+        <header class="system-page-header">
+          <div>
+            <h2>Sistema &amp; Administração</h2>
+            <p class="subtitle">Monitoramento do motor científico, aceleração GPU/CPU, rede local e segurança do observatório</p>
           </div>
-          <span id="hwOpsMeta" class="hw-ops-meta"></span>
-        </div>
-        <div id="hwFallbackNote" class="hw-fallback-note hidden"></div>
-      </div>
+          <div class="system-header-actions">
+            <button type="button" id="btnSystemRefresh" class="btn btn-outline">↻ Atualizar Diagnóstico</button>
+          </div>
+        </header>
 
-      <div class="captures-header">
-        <h2>Capturas &amp; Astrometria</h2>
-        <div class="captures-header-actions">
-          <button id="btnRetryFailed" class="btn-mini btn-warn hidden" title="Reenfileirar fotos que falharam">Re-resolver Falhas</button>
-          <button id="btnRefresh" class="btn-mini">Atualizar</button>
+        <div class="system-grid">
+          <!-- Card A: Motor Científico & Mosaico -->
+          <article class="sys-card sys-card-wide">
+            <div class="sys-card-head">
+              <div>
+                <h3>Motor Científico &amp; Mosaico</h3>
+                <p class="subtitle">Pipeline TAN-SIP, empilhamento em chunks e pirâmide DeepZoom</p>
+              </div>
+              <span id="sysEngineBadge" class="hw-badge hw-badge-cpu">Verificando...</span>
+            </div>
+
+            <div class="sys-phase-banner">
+              <div>
+                <span class="sys-meta-lbl">Job Ativo:</span>
+                <strong id="sysActiveJob">Ocioso</strong>
+              </div>
+              <div class="sys-phase-detail">
+                <span class="sys-meta-lbl">Fase:</span>
+                <span id="sysPhase">Aguardando novas capturas</span>
+              </div>
+            </div>
+
+            <div class="sys-metrics-grid">
+              <div class="sys-metric">
+                <span class="sys-metric-lbl">Total Recebidas</span>
+                <strong id="sysStatTotal" class="sys-metric-val">0</strong>
+              </div>
+              <div class="sys-metric">
+                <span class="sys-metric-lbl">Integradas</span>
+                <strong id="sysStatCompleted" class="sys-metric-val sys-val-ok">0</strong>
+              </div>
+              <div class="sys-metric">
+                <span class="sys-metric-lbl">Processando / Fila</span>
+                <strong id="sysStatProcessing" class="sys-metric-val sys-val-warn">0</strong>
+              </div>
+              <div class="sys-metric">
+                <span class="sys-metric-lbl">Falhas</span>
+                <strong id="sysStatFailed" class="sys-metric-val sys-val-err">0</strong>
+              </div>
+              <div class="sys-metric">
+                <span class="sys-metric-lbl">Sem Exposição</span>
+                <strong id="sysStatMissingExposure" class="sys-metric-val">0</strong>
+              </div>
+              <div class="sys-metric">
+                <span class="sys-metric-lbl">Exposição Total</span>
+                <strong id="sysStatIntegration" class="sys-metric-val">0s</strong>
+              </div>
+              <div class="sys-metric">
+                <span class="sys-metric-lbl">Cobertura do Céu</span>
+                <strong id="sysStatCoverage" class="sys-metric-val">0.000%</strong>
+                <span id="sysStatCoverageDeg" class="sys-metric-sub">0.00 deg²</span>
+              </div>
+              <div class="sys-metric">
+                <span class="sys-metric-lbl">Chunks Ativos</span>
+                <strong id="sysStatChunks" class="sys-metric-val">0</strong>
+                <span id="sysStatMosaicVersion" class="sys-metric-sub">v0</span>
+              </div>
+            </div>
+
+            <div class="sys-card-actions">
+              <button type="button" id="btnReprocess" class="btn btn-primary">Reprocessar Mosaico</button>
+              <button type="button" id="btnProcessPending" class="btn btn-outline">Processar Pendentes</button>
+              <button type="button" id="btnRetryFailed" class="btn btn-outline btn-warn hidden">Re-resolver Falhas</button>
+            </div>
+          </article>
+
+          <!-- Card B: Aceleração de Hardware -->
+          <article class="sys-card">
+            <div class="sys-card-head">
+              <div>
+                <h3>Aceleração de Hardware</h3>
+                <p class="subtitle">Reprojeção WCS e blending via OpenCL / CPU</p>
+              </div>
+            </div>
+
+            <div class="hw-box" id="hwAccelBox">
+              <div class="hw-header">
+                <span class="hw-title">Backend Ativo</span>
+                <span id="hwBackendBadge" class="hw-badge hw-badge-cpu">Detectando...</span>
+              </div>
+              <div id="hwDeviceName" class="hw-device">Verificando GPU / CPU...</div>
+              <div class="hw-controls-row">
+                <div class="hw-mode-switch" role="group" aria-label="Modo de aceleração de hardware">
+                  <button type="button" id="btnHwAuto" class="hw-mode-btn active" data-hw-mode="auto" title="Usa GPU automaticamente com fallback seguro para CPU">Auto</button>
+                  <button type="button" id="btnHwGpu" class="hw-mode-btn" data-hw-mode="gpu" title="Prioriza GPU OpenCL (com fallback automático para CPU)">GPU</button>
+                  <button type="button" id="btnHwCpu" class="hw-mode-btn" data-hw-mode="cpu" title="Força processamento somente via CPU">CPU</button>
+                </div>
+                <span id="hwOpsMeta" class="hw-ops-meta"></span>
+              </div>
+              <div id="hwExtraMeta" class="hw-extra-meta"></div>
+              <div id="hwFallbackNote" class="hw-fallback-note hidden"></div>
+            </div>
+          </article>
+
+          <!-- Card C: Conexão Wi-Fi Local (AstroStacker Android) -->
+          <article class="sys-card">
+            <div class="sys-card-head">
+              <div>
+                <h3>Conexão Wi-Fi Local (AstroStacker Android)</h3>
+                <p class="subtitle">Endereços LAN aceitos para envio direto pelo aplicativo móvel</p>
+              </div>
+            </div>
+            <div id="lanUrls" class="lan-urls-list">Detectando IP local...</div>
+            <p class="sys-hint">
+              Uploads via rede local privada com <code>stacked_linear.tiff</code> + <code>telemetry.json</code> são aceitos automaticamente pelo app Android.
+            </p>
+          </article>
+
+          <!-- Card D: Segurança do Administrador -->
+          <article class="sys-card sys-card-wide">
+            <div class="sys-card-head">
+              <div>
+                <h3>Segurança do Administrador</h3>
+                <p class="subtitle">Altere a senha administrativa (invalida sessões anteriores) ou encerre sua sessão atual</p>
+              </div>
+              <button type="button" id="btnLogoutAdmin" class="btn btn-outline btn-danger">Encerrar Sessão Admin</button>
+            </div>
+
+            <form id="changePasswordForm" class="sys-security-form">
+              <label>
+                <span>Senha Atual</span>
+                <input type="password" id="currentPassword" autocomplete="current-password" required />
+              </label>
+              <label>
+                <span>Nova Senha (mín. 6 caracteres)</span>
+                <input type="password" id="newPassword" autocomplete="new-password" minlength="6" required />
+              </label>
+              <label>
+                <span>Confirmar Nova Senha</span>
+                <input type="password" id="confirmNewPassword" autocomplete="new-password" minlength="6" required />
+              </label>
+              <div class="sys-security-submit">
+                <button type="submit" id="btnChangePassword" class="btn btn-primary">Atualizar Senha</button>
+                <span id="changePasswordStatus" class="upload-status"></span>
+              </div>
+            </form>
+          </article>
         </div>
       </div>
+    </section>
 
-      <div id="capturesList" class="captures-list">
-        <div class="empty-state">Nenhuma captura integrada ainda. Envie pelo app AstroStacker ou clique em "+ Importar em Lote".</div>
-      </div>
-    </aside>
+    <!-- Global Status & Reprocess Notifications -->
+    <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="false"></div>
   </main>
+
+  <!-- Quick Celestial Search Modal (Ctrl+K) -->
+  <div id="skySearchModal" class="modal-backdrop sky-search-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="skySearchLabel">
+    <div class="sky-search-card">
+      <div class="sky-search-input-row">
+        <span class="sky-search-icon" aria-hidden="true">🔍</span>
+        <input
+          type="text"
+          id="skySearchInput"
+          class="sky-search-input"
+          aria-labelledby="skySearchLabel"
+          placeholder="Buscar Messier (M42), NGC, constelação, captura ou J2000 (83.82, -5.39 ou 05h 35m -05° 23')..."
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <span id="skySearchLabel" class="sr-only">Busca rápida no mapa celeste</span>
+        <button type="button" id="btnCloseSkySearch" class="btn-mini" title="Fechar (Esc)">Esc</button>
+      </div>
+      <div id="skySearchHint" class="sky-search-hint">
+        Dica: digite <code>M31</code>, <code>Órion</code>, <code>83.82, -5.39</code> ou <code>05h 35m -05° 23'</code> • ↑↓ para navegar, Enter para ir
+      </div>
+      <div id="skySearchResults" class="sky-search-results" role="listbox"></div>
+    </div>
+  </div>
+
+  <!-- Admin Auth / First-Run Setup Modal -->
+  <div id="authModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="modal-card auth-modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="authModalTitle">Acesso Administrativo</h3>
+          <p id="authModalSubtitle" class="subtitle">Entre com a senha do administrador para gerenciar capturas, camadas e sistema</p>
+        </div>
+        <button type="button" id="btnCloseAuthModal" class="btn-mini">✕</button>
+      </div>
+
+      <div id="authSetupNotice" class="auth-setup-notice hidden">
+        <strong>Configuração inicial necessária:</strong> este observatório ainda não possui uma senha de administrador definida. Crie uma senha para proteger uploads, exclusões e telemetria privada.
+      </div>
+
+      <form id="authForm" class="modal-form">
+        <label>
+          <span id="authPasswordLabel">Senha de Administrador</span>
+          <input type="password" id="authPassword" autocomplete="current-password" minlength="6" required />
+        </label>
+        <label id="authConfirmGroup" class="hidden">
+          <span>Confirmar Senha (mín. 6 caracteres)</span>
+          <input type="password" id="authConfirmPassword" autocomplete="new-password" minlength="6" />
+        </label>
+        <div id="authStatus" class="upload-status"></div>
+        <div class="modal-actions">
+          <button type="button" id="btnCancelAuth" class="btn btn-outline">Cancelar</button>
+          <button type="submit" id="btnAuthSubmit" class="btn btn-primary">Entrar</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- Single Manual Upload Modal -->
   <div id="uploadModal" class="modal-backdrop hidden">
@@ -276,6 +473,8 @@
 
   <script src="/js/sphere-viewer.js"></script>
   <script src="/js/photo-config.js"></script>
+  <script src="/js/sky-search.js"></script>
+  <script src="/js/captures-page.js"></script>
   <script src="/js/observatory.js"></script>
 </body>
 </html>
