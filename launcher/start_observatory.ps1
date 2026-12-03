@@ -128,11 +128,11 @@ try {
         }
     }
 
-    # 5. Start C# ASP.NET Core web server bound to 0.0.0.0:$WebPort (LAN Wi-Fi accessible)
-    Write-Host "[5/5] Iniciando servidor web C# em http://0.0.0.0:$WebPort..." -ForegroundColor Yellow
+    # 5. Start C# ASP.NET Core web server bound to *:$WebPort (dual-stack IPv4 + IPv6, LAN Wi-Fi accessible)
+    Write-Host "[5/5] Iniciando servidor web C# em http://*:$WebPort (IPv4 + IPv6)..." -ForegroundColor Yellow
     $DllPath = Join-Path $BackendDir "bin\Release\net8.0\AstroObservatory.dll"
     $DotnetProc = Start-Process -FilePath "dotnet" `
-        -ArgumentList "`"$DllPath`" --urls http://0.0.0.0:$WebPort" `
+        -ArgumentList "`"$DllPath`" --urls http://*:$WebPort" `
         -WorkingDirectory $BackendDir `
         -PassThru `
         -NoNewWindow
@@ -159,11 +159,24 @@ try {
     Write-Host "Observatorio pronto!" -ForegroundColor Green
     Write-Host "  Interface Web Local: http://localhost:$WebPort" -ForegroundColor White
 
-    $LanIps = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    $LanIpsV4 = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -ne "127.0.0.1" -and $_.PrefixOrigin -ne "WellKnown" } |
         Select-Object -ExpandProperty IPAddress -Unique
-    foreach ($ip in $LanIps) {
-        Write-Host "  IP na Rede Wi-Fi (configurar no AstroStacker): http://${ip}:$WebPort" -ForegroundColor Cyan
+    foreach ($ip in $LanIpsV4) {
+        Write-Host "  IPv4 na Rede Wi-Fi (configurar no AstroStacker): http://${ip}:$WebPort" -ForegroundColor Cyan
+    }
+
+    $LanIpsV6 = Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.IPAddress -ne "::1" -and
+            $_.IPAddress -notlike "fe80:*" -and
+            $_.PrefixOrigin -ne "WellKnown" -and
+            $_.AddressState -eq "Preferred"
+        } |
+        ForEach-Object { ($_.IPAddress -split '%')[0] } |
+        Select-Object -Unique
+    foreach ($ip6 in $LanIpsV6) {
+        Write-Host "  IPv6 na Rede Wi-Fi (configurar no AstroStacker): http://[${ip6}]:$WebPort" -ForegroundColor Cyan
     }
 
     Write-Host ""

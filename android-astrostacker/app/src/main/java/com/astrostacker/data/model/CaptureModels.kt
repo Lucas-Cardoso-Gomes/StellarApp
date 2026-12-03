@@ -95,7 +95,18 @@ data class SyncConfig(
     val serverPort: Int = 5000
 ) {
     val baseUrl: String
-        get() = "http://${serverHost.trim()}:$serverPort/"
+        get() {
+            val cleaned = serverHost.trim()
+                .removePrefix("http://")
+                .removePrefix("https://")
+                .trimEnd('/')
+            val formattedHost = if (cleaned.contains(':') && !cleaned.startsWith('[')) {
+                "[$cleaned]"
+            } else {
+                cleaned
+            }
+            return "http://$formattedHost:$serverPort/"
+        }
 }
 
 data class ConnectionTestResult(

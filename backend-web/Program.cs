@@ -199,10 +199,22 @@ static List<string> GetLocalLanUrls(int port)
 
             foreach (var ua in ni.GetIPProperties().UnicastAddresses)
             {
-                if (ua.Address.AddressFamily == AddressFamily.InterNetwork &&
-                    !IPAddress.IsLoopback(ua.Address))
+                if (IPAddress.IsLoopback(ua.Address))
+                    continue;
+
+                if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
                 {
                     urls.Add($"http://{ua.Address}:{port}");
+                }
+                else if (ua.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
+                         !ua.Address.IsIPv6LinkLocal &&
+                         !ua.Address.IsIPv6Multicast &&
+                         !ua.Address.IsIPv6Teredo)
+                {
+                    var ipText = ua.Address.ToString();
+                    var scopeIdx = ipText.IndexOf('%');
+                    if (scopeIdx >= 0) ipText = ipText[..scopeIdx];
+                    urls.Add($"http://[{ipText}]:{port}");
                 }
             }
         }

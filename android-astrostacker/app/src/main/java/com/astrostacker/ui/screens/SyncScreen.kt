@@ -110,7 +110,7 @@ fun SyncScreen(
                     OutlinedTextField(
                         value = syncConfig.serverHost,
                         onValueChange = { onServerChanged(it, syncConfig.serverPort.toString()) },
-                        label = { Text("IP do Servidor") },
+                        label = { Text("IP do Servidor (IPv4/IPv6)") },
                         singleLine = true,
                         modifier = Modifier.weight(2f)
                     )
