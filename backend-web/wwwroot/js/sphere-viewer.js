@@ -168,6 +168,7 @@
       // Interaction & animation state
       this.dragging = false;
       this.dragMoved = false;
+      this.hoverPointer = false;
       this.lastPtrX = 0;
       this.lastPtrY = 0;
       this.downPtrX = 0;
@@ -275,6 +276,15 @@
     setNightMode(isNight) {
       this.nightMode = Boolean(isNight);
       this.requestRender();
+    }
+
+    setHoverPointer(flag) {
+      const next = Boolean(flag);
+      if (this.hoverPointer === next) return;
+      this.hoverPointer = next;
+      if (!this.dragging) {
+        this.glCanvas.style.cursor = this.hoverPointer ? "pointer" : "grab";
+      }
     }
 
     setActiveChunks(chunkCoords) {
@@ -988,25 +998,63 @@
 
       // 4. Solved Capture Footprints (great-circle edges — zero pole/RA-seam distortion!)
       if (showFoot && footprints.length > 0) {
+        const selectedSet = data.selectedCaptureIds instanceof Set
+          ? data.selectedCaptureIds
+          : new Set(Array.isArray(data.selectedCaptureIds) ? data.selectedCaptureIds : []);
+        if (selectedCaptureId) selectedSet.add(selectedCaptureId);
+        const candidateSet = data.candidateCaptureIds instanceof Set
+          ? data.candidateCaptureIds
+          : new Set(Array.isArray(data.candidateCaptureIds) ? data.candidateCaptureIds : []);
+        const hoveredId = data.hoveredCaptureId || null;
+        const hoveredMapSet = data.hoveredMapCaptureIds instanceof Set
+          ? data.hoveredMapCaptureIds
+          : new Set(Array.isArray(data.hoveredMapCaptureIds) ? data.hoveredMapCaptureIds : []);
+
+        const rankOf = (fp) => {
+          const cid = fp.captureId;
+          if (cid === hoveredId || hoveredMapSet.has(cid)) return 3;
+          if (selectedSet.has(cid)) return 2;
+          if (candidateSet.has(cid)) return 1;
+          return 0;
+        };
+
+        const orderedFootprints = [...footprints].sort((a, b) => rankOf(a) - rankOf(b));
+
         ctx.save();
-        for (const fp of footprints) {
-          let poly = [];
-          try {
-            poly = JSON.parse(fp.footprintJson || "[]");
-          } catch {
-            poly = [];
+        for (const fp of orderedFootprints) {
+          let poly = fp._poly;
+          if (!Array.isArray(poly)) {
+            try {
+              poly = JSON.parse(fp.footprintJson || "[]");
+            } catch {
+              poly = [];
+            }
           }
           if (poly.length < 3) continue;
 
-          const isSel = fp.captureId === selectedCaptureId;
+          const cid = fp.captureId;
+          const isHov = cid === hoveredId || hoveredMapSet.has(cid);
+          const isSel = selectedSet.has(cid);
+          const isCand = !isSel && candidateSet.has(cid);
           const isHidden = fp.isVisible === false;
-          ctx.strokeStyle = isSel
-            ? "#22c55e"
-            : isHidden
-              ? "rgba(148, 163, 184, 0.35)"
-              : footColor;
-          ctx.lineWidth = isSel ? 2.4 : 1.3;
-          ctx.setLineDash(isHidden ? [5, 4] : []);
+
+          if (isHov) {
+            ctx.strokeStyle = this.nightMode ? "#ff8a8a" : "#facc15";
+            ctx.lineWidth = 2.7;
+            ctx.setLineDash(isHidden ? [5, 4] : []);
+          } else if (isSel) {
+            ctx.strokeStyle = this.nightMode ? "#ff5555" : "#22c55e";
+            ctx.lineWidth = 2.4;
+            ctx.setLineDash(isHidden ? [5, 4] : []);
+          } else if (isCand) {
+            ctx.strokeStyle = this.nightMode ? "rgba(255, 130, 80, 0.72)" : "rgba(245, 158, 11, 0.75)";
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([6, 4]);
+          } else {
+            ctx.strokeStyle = isHidden ? "rgba(148, 163, 184, 0.35)" : footColor;
+            ctx.lineWidth = 1.3;
+            ctx.setLineDash(isHidden ? [5, 4] : []);
+          }
 
           // Project polygon vertices; if all visible, also draw soft translucent fill
           const projected = [];
@@ -1026,11 +1074,17 @@
               ctx.lineTo(projected[i].x, projected[i].y);
             }
             ctx.closePath();
-            ctx.fillStyle = isSel
-              ? "rgba(34, 197, 94, 0.14)"
-              : isHidden
-                ? "rgba(148, 163, 184, 0.03)"
-                : "rgba(56, 189, 248, 0.05)";
+            if (isHov) {
+              ctx.fillStyle = this.nightMode ? "rgba(255, 120, 120, 0.18)" : "rgba(250, 204, 21, 0.17)";
+            } else if (isSel) {
+              ctx.fillStyle = this.nightMode ? "rgba(255, 85, 85, 0.14)" : "rgba(34, 197, 94, 0.14)";
+            } else if (isCand) {
+              ctx.fillStyle = "rgba(245, 158, 11, 0.05)";
+            } else if (isHidden) {
+              ctx.fillStyle = "rgba(148, 163, 184, 0.03)";
+            } else {
+              ctx.fillStyle = "rgba(56, 189, 248, 0.05)";
+            }
             ctx.fill();
             ctx.stroke();
           } else {
@@ -1138,18 +1192,28 @@
       window.addEventListener("mouseup", (e) => {
         if (!this.dragging) return;
         this.dragging = false;
-        el.style.cursor = "grab";
+        el.style.cursor = this.hoverPointer ? "pointer" : "grab";
         if (!this.dragMoved && this.onClickSky) {
           const rect = el.getBoundingClientRect();
           const sx = e.clientX - rect.left;
           const sy = e.clientY - rect.top;
           if (sx >= 0 && sx <= rect.width && sy >= 0 && sy <= rect.height) {
             const sky = this.screenToRaDec(sx, sy);
-            if (sky) this.onClickSky(sky);
+            if (sky) {
+              this.onClickSky(sky, {
+                shiftKey: Boolean(e.shiftKey),
+                ctrlKey: Boolean(e.ctrlKey || e.metaKey),
+              });
+            }
           }
         } else if (this.onViewChange) {
           this.onViewChange(this.getViewState());
         }
+      });
+
+      el.addEventListener("mouseleave", () => {
+        if (!this.active) return;
+        if (this.onCursorMove) this.onCursorMove(null);
       });
 
       el.addEventListener("dblclick", (e) => {

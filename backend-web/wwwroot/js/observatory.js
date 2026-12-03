@@ -2,6 +2,81 @@
   const MOSAIC_W = 16384;
   const MOSAIC_H = 8192;
   const SUPPORTED_IMG_RE = /\.(tiff?|png|jpe?g|webp)$/i;
+  const VIEW_PREFS_COOKIE = "astro_view_prefs";
+  const COOKIE_MAX_AGE_SEC = 60 * 60 * 24 * 365;
+
+  const DEFAULT_VIEW_PREFS = {
+    viewMode: "2d",
+    sphereSubMode: "globe",
+    nightMode: false,
+    filters2d: { grid: true, constellations: true, dso: true, footprints: false },
+    filtersSphere: { grid: true, constellations: true, dso: true, footprints: false },
+  };
+
+  function readCookie(name) {
+    const prefix = `${name}=`;
+    const parts = document.cookie ? document.cookie.split(";") : [];
+    for (let part of parts) {
+      part = part.trim();
+      if (part.startsWith(prefix)) {
+        try {
+          return decodeURIComponent(part.slice(prefix.length));
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  function writeCookie(name, value, maxAgeSec = COOKIE_MAX_AGE_SEC) {
+    document.cookie = `${name}=${encodeURIComponent(value)}; Max-Age=${maxAgeSec}; Path=/; SameSite=Lax`;
+  }
+
+  function cloneDefaultViewPrefs() {
+    return {
+      viewMode: DEFAULT_VIEW_PREFS.viewMode,
+      sphereSubMode: DEFAULT_VIEW_PREFS.sphereSubMode,
+      nightMode: DEFAULT_VIEW_PREFS.nightMode,
+      filters2d: { ...DEFAULT_VIEW_PREFS.filters2d },
+      filtersSphere: { ...DEFAULT_VIEW_PREFS.filtersSphere },
+    };
+  }
+
+  function sanitizeFilterPrefs(raw, fallback) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    return {
+      grid: typeof src.grid === "boolean" ? src.grid : fallback.grid,
+      constellations: typeof src.constellations === "boolean" ? src.constellations : fallback.constellations,
+      dso: typeof src.dso === "boolean" ? src.dso : fallback.dso,
+      footprints: typeof src.footprints === "boolean" ? src.footprints : fallback.footprints,
+    };
+  }
+
+  function loadViewPrefs() {
+    const defaults = cloneDefaultViewPrefs();
+    const rawStr = readCookie(VIEW_PREFS_COOKIE);
+    if (!rawStr) return defaults;
+    try {
+      const parsed = JSON.parse(rawStr);
+      if (!parsed || typeof parsed !== "object") return defaults;
+      return {
+        viewMode: parsed.viewMode === "sphere" ? "sphere" : "2d",
+        sphereSubMode: parsed.sphereSubMode === "dome" ? "dome" : "globe",
+        nightMode: typeof parsed.nightMode === "boolean" ? parsed.nightMode : defaults.nightMode,
+        filters2d: sanitizeFilterPrefs(parsed.filters2d, defaults.filters2d),
+        filtersSphere: sanitizeFilterPrefs(parsed.filtersSphere, defaults.filtersSphere),
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  function saveViewPrefs() {
+    try {
+      writeCookie(VIEW_PREFS_COOKIE, JSON.stringify(state.viewPrefs));
+    } catch {}
+  }
 
   const PAGE_TO_HASH = {
     sky: "#/mapa",
@@ -23,8 +98,19 @@
     lastStats: null,
     pendingOverlapsCount: 0,
     selectedCaptureId: null,
+    selectedCaptureIds: new Set(),
+    hoveredCaptureId: null,
+    hoveredMapCaptureIds: new Set(),
+    footprintPicker: {
+      open: false,
+      ra: 0,
+      dec: 0,
+      candidateIds: [],
+      multiSelectMode: false,
+    },
     lastCompletedCount: -1,
     lastMosaicVersion: null,
+    viewPrefs: loadViewPrefs(),
     nightMode: false,
     viewMode: "2d", // "2d" | "sphere"
     osdNeedsReload: false,
@@ -314,9 +400,7 @@
     }
   }
 
-  function showInspectPopup(ra, dec, customTargetLabel = null) {
-    const popup = document.getElementById("inspectPopup");
-    if (!popup) return;
+  function findNearestCatalogObject(ra, dec) {
     let nearestObj = null;
     let bestSep = 4.0;
     for (const obj of state.catalog?.objects || []) {
@@ -327,6 +411,14 @@
         nearestObj = obj;
       }
     }
+    return nearestObj;
+  }
+
+  function showInspectPopup(ra, dec, customTargetLabel = null) {
+    const popup = document.getElementById("inspectPopup");
+    if (!popup) return;
+    popup.classList.remove("inspect-popup-footprints");
+    const nearestObj = findNearestCatalogObject(ra, dec);
 
     popup.innerHTML =
       `<div class="inspect-popup-header">` +
@@ -345,6 +437,457 @@
       closeBtn.addEventListener("click", () => popup.classList.add("hidden"));
     }
     popup.classList.remove("hidden");
+  }
+
+  const DEG2RAD = Math.PI / 180.0;
+
+  function raDecToVec(raDeg, decDeg) {
+    const r = raDeg * DEG2RAD;
+    const d = decDeg * DEG2RAD;
+    const cd = Math.cos(d);
+    return [cd * Math.cos(r), cd * Math.sin(r), Math.sin(d)];
+  }
+
+  function prepareFootprints(rawFootprints) {
+    if (!Array.isArray(rawFootprints)) return [];
+    return rawFootprints.map((fp) => {
+      let poly = [];
+      try {
+        poly = JSON.parse(fp.footprintJson || "[]");
+      } catch {
+        poly = [];
+      }
+      if (!Array.isArray(poly) || poly.length < 3) {
+        return { ...fp, _poly: [], _unitVerts: null, _centerVec: null, _minCos: -1 };
+      }
+      const unitVerts = poly.map(([ra, dec]) => raDecToVec(ra, dec));
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      for (const v of unitVerts) {
+        sx += v[0];
+        sy += v[1];
+        sz += v[2];
+      }
+      const norm = Math.hypot(sx, sy, sz) || 1.0;
+      const centerVec = [sx / norm, sy / norm, sz / norm];
+      let minCos = 1.0;
+      for (const v of unitVerts) {
+        const dot = v[0] * centerVec[0] + v[1] * centerVec[1] + v[2] * centerVec[2];
+        if (dot < minCos) minCos = dot;
+      }
+      return {
+        ...fp,
+        _poly: poly,
+        _unitVerts: unitVerts,
+        _centerVec: centerVec,
+        _minCos: minCos - 0.02,
+      };
+    });
+  }
+
+  function pointInPolygon2D(px, py, pts) {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i][0];
+      const yi = pts[i][1];
+      const xj = pts[j][0];
+      const yj = pts[j][1];
+      const intersect = (yi > py) !== (yj > py) && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-18) + xi;
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  }
+
+  function hitTestFootprints(raDeg, decDeg) {
+    const chkFoot = document.getElementById("chkFootprints");
+    if (!chkFoot || !chkFoot.checked || !state.footprints.length) return [];
+    if (!Number.isFinite(raDeg) || !Number.isFinite(decDeg)) return [];
+
+    const ra0 = raDeg * DEG2RAD;
+    const dec0 = decDeg * DEG2RAD;
+    const sinR0 = Math.sin(ra0);
+    const cosR0 = Math.cos(ra0);
+    const sinD0 = Math.sin(dec0);
+    const cosD0 = Math.cos(dec0);
+
+    const pVec = [cosD0 * cosR0, cosD0 * sinR0, sinD0];
+    // Local tangent basis at (ra0, dec0): east = [-sinR0, cosR0, 0], north = [-sinD0*cosR0, -sinD0*sinR0, cosD0]
+    const eastX = -sinR0;
+    const eastY = cosR0;
+    const northX = -sinD0 * cosR0;
+    const northY = -sinD0 * sinR0;
+    const northZ = cosD0;
+
+    const hits = [];
+    for (const fp of state.footprints) {
+      const verts = fp._unitVerts;
+      const cVec = fp._centerVec;
+      if (!verts || verts.length < 3 || !cVec) continue;
+
+      const cDot = pVec[0] * cVec[0] + pVec[1] * cVec[1] + pVec[2] * cVec[2];
+      if (cDot < fp._minCos) continue;
+
+      const proj = [];
+      let valid = true;
+      for (let i = 0; i < verts.length; i++) {
+        const v = verts[i];
+        const dot = v[0] * pVec[0] + v[1] * pVec[1] + v[2] * pVec[2];
+        if (dot <= 0.05) {
+          valid = false;
+          break;
+        }
+        const x = (v[0] * eastX + v[1] * eastY) / dot;
+        const y = (v[0] * northX + v[1] * northY + v[2] * northZ) / dot;
+        proj.push([x, y]);
+      }
+      if (!valid) continue;
+      if (pointInPolygon2D(0, 0, proj)) {
+        hits.push(fp);
+      }
+    }
+
+    hits.sort((a, b) => {
+      const loA = a.layerOrder ?? 0;
+      const loB = b.layerOrder ?? 0;
+      if (loB !== loA) return loB - loA;
+      return String(b.timestampUtc || "").localeCompare(String(a.timestampUtc || ""));
+    });
+    return hits;
+  }
+
+  function setsEqual(a, b) {
+    if (a.size !== b.size) return false;
+    for (const item of a) {
+      if (!b.has(item)) return false;
+    }
+    return true;
+  }
+
+  function updateFootprintHover(sky) {
+    const chkFoot = document.getElementById("chkFootprints");
+    const footprintsOn = Boolean(chkFoot && chkFoot.checked);
+    const hits = footprintsOn && sky && sky.dec >= -90 && sky.dec <= 90
+      ? hitTestFootprints(sky.ra, sky.dec)
+      : [];
+    const nextSet = new Set(hits.map((h) => h.captureId));
+    const hasHits = nextSet.size > 0;
+
+    if (state.viewMode === "2d") {
+      osdEl.style.cursor = hasHits ? "pointer" : "";
+    } else if (sphereViewer) {
+      sphereViewer.setHoverPointer(hasHits);
+    }
+
+    if (!setsEqual(state.hoveredMapCaptureIds, nextSet)) {
+      state.hoveredMapCaptureIds = nextSet;
+      redrawActiveOverlays();
+    }
+  }
+
+  function closeFootprintPicker(clearSelection = false) {
+    const wasOpen = state.footprintPicker.open;
+    state.footprintPicker.open = false;
+    state.footprintPicker.multiSelectMode = false;
+    state.footprintPicker.candidateIds = [];
+    state.hoveredCaptureId = null;
+    if (clearSelection) {
+      state.selectedCaptureIds.clear();
+      state.selectedCaptureId = null;
+      syncCapturesPage();
+    }
+    const popup = document.getElementById("inspectPopup");
+    if (popup && wasOpen) {
+      popup.classList.add("hidden");
+      popup.classList.remove("inspect-popup-footprints");
+    }
+    redrawActiveOverlays();
+  }
+
+  function getCaptureDisplayInfo(captureId) {
+    const cap = state.captures.find((c) => c.captureId === captureId) || null;
+    const fp = state.footprints.find((f) => f.captureId === captureId) || null;
+    const src = cap || fp || { captureId };
+    const name =
+      src.imageFileName && !/^input\./i.test(src.imageFileName)
+        ? src.imageFileName
+        : `Captura ${String(captureId).slice(0, 8)}`;
+    const previewFile = src.previewFileName || "preview_stretched.jpg";
+    const thumbUrl = `/captures/${encodeURIComponent(captureId)}/${encodeURIComponent(previewFile)}`;
+    return { cap, fp, src, name, thumbUrl };
+  }
+
+  function getLayerRankMap() {
+    const completed = (state.captures || [])
+      .filter((c) => c.status === "COMPLETED")
+      .sort((a, b) => {
+        const loA = a.layerOrder ?? 0;
+        const loB = b.layerOrder ?? 0;
+        if (loB !== loA) return loB - loA;
+        return String(b.createdUtc || "").localeCompare(String(a.createdUtc || ""));
+      });
+    const rankMap = new Map();
+    completed.forEach((c, idx) => rankMap.set(c.captureId, idx + 1));
+    return rankMap;
+  }
+
+  function renderFootprintInspectPopup() {
+    const popup = document.getElementById("inspectPopup");
+    if (!popup) return;
+    const picker = state.footprintPicker;
+    if (!picker.open || !picker.candidateIds.length) {
+      popup.classList.add("hidden");
+      popup.classList.remove("inspect-popup-footprints");
+      return;
+    }
+
+    popup.classList.add("inspect-popup-footprints");
+    const rankMap = getLayerRankMap();
+    const { ra, dec, candidateIds, multiSelectMode } = picker;
+    const nearestObj = findNearestCatalogObject(ra, dec);
+    const selCount = candidateIds.filter((id) => state.selectedCaptureIds.has(id)).length;
+
+    const titleText = multiSelectMode
+      ? `Seleção Manual (${selCount}/${candidateIds.length})`
+      : candidateIds.length === 1
+        ? "1 foto nesta região"
+        : `${candidateIds.length} fotos sobrepostas`;
+
+    let html = `
+      <div class="inspect-popup-header">
+        <strong>${escapeHtml(titleText)}</strong>
+        <button type="button" id="btnCloseInspectPopup" class="inspect-popup-close" title="Fechar seleção">✕</button>
+      </div>
+      <div class="fp-pick-coords">
+        <span>RA ${formatRaHms(ra)} • Dec ${formatDecDms(dec)}</span>
+        ${nearestObj ? `<span class="fp-pick-dso"> • ${escapeHtml(nearestObj.id)}</span>` : ""}
+      </div>
+      <div class="fp-pick-toolbar">
+        ${candidateIds.length > 1
+          ? `<button type="button" id="btnFpSelectAll" class="btn-mini">Todas</button>
+             <button type="button" id="btnFpSelectNone" class="btn-mini">Nenhuma</button>`
+          : ""}
+        <button type="button" id="btnFpToggleMulti" class="btn-mini fp-pick-mode-btn${multiSelectMode ? " active" : ""}" title="Permite clicar em outras fotos no mapa para somar à seleção (ou segure Shift/Ctrl ao clicar)">
+          ${multiSelectMode ? "✓ Somando cliques" : "+ Somar cliques"}
+        </button>
+      </div>
+      <div class="fp-pick-list">
+    `;
+
+    for (const cid of candidateIds) {
+      const { cap, src, name, thumbUrl } = getCaptureDisplayInfo(cid);
+      const isSelected = state.selectedCaptureIds.has(cid);
+      const isHidden = src.isVisible === false;
+      const opPct = src.opacity != null ? Math.round(Number(src.opacity) * 100) : 100;
+      const rank = rankMap.get(cid);
+      const metaParts = [];
+      if (state.auth.isAdmin && rank) metaParts.push(`Camada #${rank}`);
+      if (src.solvedFovHorizontalDeg != null && src.solvedFovVerticalDeg != null) {
+        metaParts.push(`${Number(src.solvedFovHorizontalDeg).toFixed(0)}°×${Number(src.solvedFovVerticalDeg).toFixed(0)}°`);
+      }
+      if (src.totalIntegrationSec != null && Number(src.totalIntegrationSec) > 0) {
+        metaParts.push(formatDuration(src.totalIntegrationSec));
+      }
+      if (isHidden) {
+        metaParts.push("Oculta");
+      } else if (opPct < 100) {
+        metaParts.push(`Opac ${opPct}%`);
+      }
+
+      html += `
+        <div class="fp-pick-item${isSelected ? " is-selected" : ""}${isHidden ? " is-hidden-layer" : ""}" data-cid="${escapeHtml(cid)}">
+          <input type="checkbox" class="fp-pick-chk" ${isSelected ? "checked" : ""} aria-label="Selecionar ${escapeHtml(name)}" />
+          <img class="fp-pick-thumb" src="${thumbUrl}" alt="" />
+          <div class="fp-pick-info">
+            <div class="fp-pick-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
+            <div class="fp-pick-meta">${escapeHtml(metaParts.join(" • ") || "Foto integrada")}</div>
+          </div>
+          <div class="fp-pick-row-actions">
+            ${cap ? `<button type="button" class="btn-mini btn-fp-lightbox" title="Ver captura original">🔍</button>` : ""}
+            ${state.auth.isAdmin && cap ? `<button type="button" class="btn-mini btn-fp-edit-one" title="Editar esta foto">⚙</button>` : ""}
+          </div>
+        </div>
+      `;
+    }
+
+    html += `</div><div class="fp-pick-footer">`;
+    if (state.auth.isAdmin) {
+      const btnLabel = selCount <= 1 ? "⚙ Editar Foto" : `⚙ Editar Selecionadas (${selCount})`;
+      html += `<button type="button" id="btnFpEditSelected" class="btn btn-primary fp-pick-edit-btn" ${selCount === 0 ? "disabled" : ""}>${btnLabel}</button>`;
+    } else {
+      html += `<span class="fp-pick-guest-note">Entre como Admin para editar ordem e transparência das fotos.</span>`;
+    }
+    html += `</div>`;
+
+    popup.innerHTML = html;
+    popup.classList.remove("hidden");
+
+    const closeBtn = document.getElementById("btnCloseInspectPopup");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => closeFootprintPicker(false));
+    }
+
+    const btnAll = document.getElementById("btnFpSelectAll");
+    if (btnAll) {
+      btnAll.addEventListener("click", () => {
+        state.selectedCaptureIds = new Set(picker.candidateIds);
+        state.selectedCaptureId = picker.candidateIds[0] || null;
+        renderFootprintInspectPopup();
+        syncCapturesPage();
+        redrawActiveOverlays();
+      });
+    }
+
+    const btnNone = document.getElementById("btnFpSelectNone");
+    if (btnNone) {
+      btnNone.addEventListener("click", () => {
+        state.selectedCaptureIds.clear();
+        state.selectedCaptureId = null;
+        renderFootprintInspectPopup();
+        syncCapturesPage();
+        redrawActiveOverlays();
+      });
+    }
+
+    const btnMulti = document.getElementById("btnFpToggleMulti");
+    if (btnMulti) {
+      btnMulti.addEventListener("click", () => {
+        picker.multiSelectMode = !picker.multiSelectMode;
+        renderFootprintInspectPopup();
+      });
+    }
+
+    const btnEditSelected = document.getElementById("btnFpEditSelected");
+    if (btnEditSelected) {
+      btnEditSelected.addEventListener("click", () => {
+        if (!state.auth.isAdmin || !photoConfig) return;
+        const ids = picker.candidateIds.filter((id) => state.selectedCaptureIds.has(id));
+        if (!ids.length) return;
+        photoConfig.open({ captureIds: ids });
+      });
+    }
+
+    popup.querySelectorAll(".fp-pick-item").forEach((rowEl) => {
+      const cid = rowEl.dataset.cid;
+      const chk = rowEl.querySelector(".fp-pick-chk");
+      const updateRowToggle = () => {
+        if (chk.checked) {
+          state.selectedCaptureIds.add(cid);
+        } else {
+          state.selectedCaptureIds.delete(cid);
+        }
+        state.selectedCaptureId = state.selectedCaptureIds.values().next().value || null;
+        rowEl.classList.toggle("is-selected", chk.checked);
+        const curSel = picker.candidateIds.filter((id) => state.selectedCaptureIds.has(id)).length;
+        if (btnEditSelected) {
+          btnEditSelected.disabled = curSel === 0;
+          btnEditSelected.textContent = curSel <= 1 ? "⚙ Editar Foto" : `⚙ Editar Selecionadas (${curSel})`;
+        }
+        const titleEl = popup.querySelector(".inspect-popup-header strong");
+        if (titleEl && picker.multiSelectMode) {
+          titleEl.textContent = `Seleção Manual (${curSel}/${picker.candidateIds.length})`;
+        }
+        syncCapturesPage();
+        redrawActiveOverlays();
+      };
+
+      chk.addEventListener("change", updateRowToggle);
+      rowEl.addEventListener("click", (e) => {
+        if (e.target.closest("button") || e.target === chk) return;
+        chk.checked = !chk.checked;
+        updateRowToggle();
+      });
+
+      rowEl.addEventListener("mouseenter", () => {
+        state.hoveredCaptureId = cid;
+        redrawActiveOverlays();
+      });
+      rowEl.addEventListener("mouseleave", () => {
+        if (state.hoveredCaptureId === cid) {
+          state.hoveredCaptureId = null;
+          redrawActiveOverlays();
+        }
+      });
+
+      const lbBtn = rowEl.querySelector(".btn-fp-lightbox");
+      if (lbBtn) {
+        lbBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const { cap } = getCaptureDisplayInfo(cid);
+          if (cap) openLightbox(cap);
+        });
+      }
+
+      const editOneBtn = rowEl.querySelector(".btn-fp-edit-one");
+      if (editOneBtn) {
+        editOneBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (state.auth.isAdmin && photoConfig) {
+            photoConfig.open({ captureIds: [cid] });
+          }
+        });
+      }
+    });
+  }
+
+  function handleSkyClick(ra, dec, modifiers = {}) {
+    const chkFoot = document.getElementById("chkFootprints");
+    const footprintsOn = Boolean(chkFoot && chkFoot.checked);
+    if (!footprintsOn) {
+      closeFootprintPicker(false);
+      showInspectPopup(ra, dec);
+      return false;
+    }
+
+    const hits = hitTestFootprints(ra, dec);
+    const additive = Boolean(
+      state.footprintPicker.multiSelectMode || modifiers.shiftKey || modifiers.ctrlKey
+    );
+
+    if (!hits.length) {
+      if (additive && state.footprintPicker.open) {
+        return true;
+      }
+      state.footprintPicker.open = false;
+      state.footprintPicker.multiSelectMode = false;
+      state.footprintPicker.candidateIds = [];
+      state.hoveredCaptureId = null;
+      state.selectedCaptureIds.clear();
+      state.selectedCaptureId = null;
+      syncCapturesPage();
+      redrawActiveOverlays();
+      showInspectPopup(ra, dec);
+      return false;
+    }
+
+    const hitIds = hits.map((h) => h.captureId);
+    if (additive && state.footprintPicker.open) {
+      const existingSet = new Set(state.footprintPicker.candidateIds);
+      for (const id of hitIds) {
+        if (!existingSet.has(id)) {
+          state.footprintPicker.candidateIds.push(id);
+          existingSet.add(id);
+        }
+      }
+      const allAlreadySelected = hitIds.every((id) => state.selectedCaptureIds.has(id));
+      if (allAlreadySelected) {
+        for (const id of hitIds) state.selectedCaptureIds.delete(id);
+      } else {
+        for (const id of hitIds) state.selectedCaptureIds.add(id);
+      }
+    } else {
+      state.footprintPicker.candidateIds = hitIds;
+      state.selectedCaptureIds = new Set(hitIds);
+    }
+
+    state.footprintPicker.open = true;
+    state.footprintPicker.ra = ra;
+    state.footprintPicker.dec = dec;
+    state.selectedCaptureId = state.selectedCaptureIds.values().next().value || null;
+    renderFootprintInspectPopup();
+    syncCapturesPage();
+    redrawActiveOverlays();
+    return true;
   }
 
   function updateModeHudText() {
@@ -371,9 +914,18 @@
           catalog: state.catalog,
           footprints: state.footprints,
           selectedCaptureId: state.selectedCaptureId,
+          selectedCaptureIds: state.selectedCaptureIds,
+          candidateCaptureIds: state.footprintPicker.open ? new Set(state.footprintPicker.candidateIds) : null,
+          hoveredCaptureId: state.hoveredCaptureId,
+          hoveredMapCaptureIds: state.hoveredMapCaptureIds,
         }),
-        onCursorMove: (sky) => updateCursorHud(sky),
-        onClickSky: (sky) => showInspectPopup(sky.ra, sky.dec),
+        onCursorMove: (sky) => {
+          updateCursorHud(sky);
+          updateFootprintHover(sky);
+        },
+        onClickSky: (sky, modifiers) => {
+          if (sky) handleSkyClick(sky.ra, sky.dec, modifiers);
+        },
         onViewChange: () => updateModeHudText(),
       })
     : null;
@@ -394,7 +946,23 @@
     }
   }
 
-  function setViewMode(mode) {
+  function getActiveFilterPrefs() {
+    return state.viewMode === "sphere" ? state.viewPrefs.filtersSphere : state.viewPrefs.filters2d;
+  }
+
+  function syncCheckboxesFromViewPrefs() {
+    const prefs = getActiveFilterPrefs();
+    const chkGrid = document.getElementById("chkGrid");
+    const chkConst = document.getElementById("chkConstellations");
+    const chkDso = document.getElementById("chkDso");
+    const chkFoot = document.getElementById("chkFootprints");
+    if (chkGrid) chkGrid.checked = prefs.grid;
+    if (chkConst) chkConst.checked = prefs.constellations;
+    if (chkDso) chkDso.checked = prefs.dso;
+    if (chkFoot) chkFoot.checked = prefs.footprints;
+  }
+
+  function setViewMode(mode, { persist = true } = {}) {
     const next = mode === "sphere" && sphereViewer ? "sphere" : "2d";
     if (state.viewMode === next) return;
 
@@ -420,6 +988,7 @@
       }
 
       state.viewMode = "sphere";
+      syncCheckboxesFromViewPrefs();
       osdEl.classList.add("hidden");
       canvas.classList.add("hidden");
       sphereContainer.classList.remove("hidden");
@@ -438,6 +1007,7 @@
       if (sphereViewer) sphereViewer.setActive(false);
 
       state.viewMode = "2d";
+      syncCheckboxesFromViewPrefs();
       sphereContainer.classList.add("hidden");
       osdEl.classList.remove("hidden");
       canvas.classList.remove("hidden");
@@ -469,6 +1039,18 @@
       drawOverlays();
       updateModeHudText();
     }
+
+    if (!document.getElementById("chkFootprints")?.checked) {
+      state.hoveredCaptureId = null;
+      state.hoveredMapCaptureIds = new Set();
+      osdEl.style.cursor = "";
+      if (sphereViewer) sphereViewer.setHoverPointer(false);
+    }
+
+    if (persist) {
+      state.viewPrefs.viewMode = next;
+      saveViewPrefs();
+    }
   }
 
   btnMode2D.addEventListener("click", () => setViewMode("2d"));
@@ -479,12 +1061,16 @@
       sphereViewer.setSubMode("globe");
       btnSphereGlobe.classList.add("active");
       btnSphereDome.classList.remove("active");
+      state.viewPrefs.sphereSubMode = "globe";
+      saveViewPrefs();
       updateModeHudText();
     });
     btnSphereDome.addEventListener("click", () => {
       sphereViewer.setSubMode("dome");
       btnSphereDome.classList.add("active");
       btnSphereGlobe.classList.remove("active");
+      state.viewPrefs.sphereSubMode = "dome";
+      saveViewPrefs();
       updateModeHudText();
     });
     document.getElementById("btnSphereZoomIn").addEventListener("click", () => sphereViewer.zoomBy(1.35));
@@ -861,30 +1447,63 @@
 
     // 4. Solved Capture Footprints
     if (showFoot && state.footprints.length > 0) {
+      const selectedSet = new Set(state.selectedCaptureIds);
+      if (state.selectedCaptureId) selectedSet.add(state.selectedCaptureId);
+      const candidateSet = state.footprintPicker.open
+        ? new Set(state.footprintPicker.candidateIds)
+        : null;
+      const hoveredId = state.hoveredCaptureId;
+      const hoveredMapSet = state.hoveredMapCaptureIds;
+
+      const rankOf = (fp) => {
+        const cid = fp.captureId;
+        if (cid === hoveredId || hoveredMapSet.has(cid)) return 3;
+        if (selectedSet.has(cid)) return 2;
+        if (candidateSet && candidateSet.has(cid)) return 1;
+        return 0;
+      };
+
+      const orderedFootprints = [...state.footprints].sort((a, b) => rankOf(a) - rankOf(b));
+
       ctx.save();
-      for (const fp of state.footprints) {
-        let poly = [];
-        try {
-          poly = JSON.parse(fp.footprintJson || "[]");
-        } catch {
-          poly = [];
+      for (const fp of orderedFootprints) {
+        let poly = fp._poly;
+        if (!Array.isArray(poly)) {
+          try {
+            poly = JSON.parse(fp.footprintJson || "[]");
+          } catch {
+            poly = [];
+          }
         }
         if (poly.length < 3) continue;
 
-        const isSel = fp.captureId === state.selectedCaptureId;
+        const cid = fp.captureId;
+        const isHov = cid === hoveredId || hoveredMapSet.has(cid);
+        const isSel = selectedSet.has(cid);
+        const isCand = Boolean(!isSel && candidateSet && candidateSet.has(cid));
         const isHidden = fp.isVisible === false;
-        ctx.strokeStyle = isSel
-          ? "#22c55e"
-          : isHidden
-            ? "rgba(148, 163, 184, 0.38)"
-            : footColor;
-        ctx.lineWidth = isSel ? 2.4 : 1.3;
-        ctx.setLineDash(isHidden ? [5, 4] : []);
-        ctx.fillStyle = isSel
-          ? "rgba(34, 197, 94, 0.12)"
-          : isHidden
-            ? "rgba(148, 163, 184, 0.02)"
-            : "rgba(56, 189, 248, 0.06)";
+
+        if (isHov) {
+          ctx.strokeStyle = state.nightMode ? "#ff8a8a" : "#facc15";
+          ctx.lineWidth = 2.7;
+          ctx.setLineDash(isHidden ? [5, 4] : []);
+          ctx.fillStyle = state.nightMode ? "rgba(255, 120, 120, 0.18)" : "rgba(250, 204, 21, 0.17)";
+        } else if (isSel) {
+          ctx.strokeStyle = state.nightMode ? "#ff5555" : "#22c55e";
+          ctx.lineWidth = 2.4;
+          ctx.setLineDash(isHidden ? [5, 4] : []);
+          ctx.fillStyle = state.nightMode ? "rgba(255, 85, 85, 0.14)" : "rgba(34, 197, 94, 0.14)";
+        } else if (isCand) {
+          ctx.strokeStyle = state.nightMode ? "rgba(255, 130, 80, 0.72)" : "rgba(245, 158, 11, 0.75)";
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([6, 4]);
+          ctx.fillStyle = "rgba(245, 158, 11, 0.05)";
+        } else {
+          ctx.strokeStyle = isHidden ? "rgba(148, 163, 184, 0.38)" : footColor;
+          ctx.lineWidth = 1.3;
+          ctx.setLineDash(isHidden ? [5, 4] : []);
+          ctx.fillStyle = isHidden ? "rgba(148, 163, 184, 0.02)" : "rgba(56, 189, 248, 0.06)";
+        }
 
         ctx.beginPath();
         let prevRa = poly[0][0];
@@ -931,11 +1550,31 @@
   viewer.addHandler("animation", drawOverlays);
   window.addEventListener("resize", redrawActiveOverlays);
 
+  function saveCurrentFilterCheckboxes() {
+    const prefs = getActiveFilterPrefs();
+    prefs.grid = Boolean(document.getElementById("chkGrid")?.checked);
+    prefs.constellations = Boolean(document.getElementById("chkConstellations")?.checked);
+    prefs.dso = Boolean(document.getElementById("chkDso")?.checked);
+    prefs.footprints = Boolean(document.getElementById("chkFootprints")?.checked);
+    saveViewPrefs();
+  }
+
   ["chkGrid", "chkConstellations", "chkDso", "chkFootprints"].forEach((id) => {
-    document.getElementById(id).addEventListener("change", redrawActiveOverlays);
+    document.getElementById(id).addEventListener("change", () => {
+      saveCurrentFilterCheckboxes();
+      if (id === "chkFootprints" && !document.getElementById("chkFootprints").checked) {
+        state.hoveredCaptureId = null;
+        state.hoveredMapCaptureIds = new Set();
+        osdEl.style.cursor = "";
+        if (sphereViewer) sphereViewer.setHoverPointer(false);
+        closeFootprintPicker(false);
+      } else {
+        redrawActiveOverlays();
+      }
+    });
   });
 
-  // Live RA/Dec Cursor HUD + Click Inspect (2D Mode)
+  // Live RA/Dec Cursor HUD + Hover + Click Inspect (2D Mode)
   osdEl.addEventListener("mousemove", (evt) => {
     if (state.viewMode !== "2d" || !viewer.world.getItemCount()) return;
     const rect = osdEl.getBoundingClientRect();
@@ -946,6 +1585,15 @@
 
     if (dec >= -90 && dec <= 90) {
       updateCursorHud({ ra, dec });
+      updateFootprintHover({ ra, dec });
+    } else {
+      updateFootprintHover(null);
+    }
+  });
+
+  osdEl.addEventListener("mouseleave", () => {
+    if (state.viewMode === "2d") {
+      updateFootprintHover(null);
     }
   });
 
@@ -954,7 +1602,13 @@
     const vpPt = viewer.viewport.pointFromPixel(evt.position);
     const imgPt = viewer.viewport.viewportToImageCoordinates(vpPt);
     const { ra, dec } = pixelToRaDec(imgPt.x, imgPt.y);
-    showInspectPopup(ra, dec);
+    const handled = handleSkyClick(ra, dec, {
+      shiftKey: Boolean(evt.originalEvent?.shiftKey),
+      ctrlKey: Boolean(evt.originalEvent?.ctrlKey || evt.originalEvent?.metaKey),
+    });
+    if (handled) {
+      evt.preventDefaultAction = true;
+    }
   });
 
   // --- SPA Page Navigation ---
@@ -1051,7 +1705,11 @@
 
   function centerOnCapture(cap) {
     if (!cap || cap.solvedRaDeg == null || cap.solvedDecDeg == null) return;
+    state.footprintPicker.open = false;
+    state.footprintPicker.multiSelectMode = false;
+    state.footprintPicker.candidateIds = [];
     state.selectedCaptureId = cap.captureId;
+    state.selectedCaptureIds = new Set([cap.captureId]);
     syncCapturesPage();
     redrawActiveOverlays();
 
@@ -1075,8 +1733,12 @@
       formatDecDms,
       onSelectTarget: (target) => {
         if (!target) return;
+        state.footprintPicker.open = false;
+        state.footprintPicker.multiSelectMode = false;
+        state.footprintPicker.candidateIds = [];
         if (target.capture && target.capture.captureId) {
           state.selectedCaptureId = target.capture.captureId;
+          state.selectedCaptureIds = new Set([target.capture.captureId]);
           syncCapturesPage();
         }
         navigateTo("sky");
@@ -1287,6 +1949,10 @@
       if (bModal && !state.batchUploading) bModal.classList.add("hidden");
     }
 
+    if (state.footprintPicker.open) {
+      renderFootprintInspectPopup();
+    }
+
     syncCapturesPage();
   }
 
@@ -1382,8 +2048,19 @@
         return;
       }
 
+      state.selectedCaptureIds.delete(cap.captureId);
       if (state.selectedCaptureId === cap.captureId) {
-        state.selectedCaptureId = null;
+        state.selectedCaptureId = state.selectedCaptureIds.values().next().value || null;
+      }
+      if (state.footprintPicker.open) {
+        state.footprintPicker.candidateIds = state.footprintPicker.candidateIds.filter(
+          (id) => id !== cap.captureId
+        );
+        if (!state.footprintPicker.candidateIds.length) {
+          closeFootprintPicker(false);
+        } else {
+          renderFootprintInspectPopup();
+        }
       }
 
       const remainingCompleted = state.captures.filter(
@@ -1727,7 +2404,24 @@
       // always requests the exact newly published chunks.
       if (ov) {
         if (ov.catalog) state.catalog = ov.catalog;
-        state.footprints = ov.footprints || [];
+        state.footprints = prepareFootprints(ov.footprints || []);
+        const validFpIds = new Set(state.footprints.map((f) => f.captureId));
+        for (const id of Array.from(state.selectedCaptureIds)) {
+          if (!validFpIds.has(id)) state.selectedCaptureIds.delete(id);
+        }
+        if (state.selectedCaptureId && !validFpIds.has(state.selectedCaptureId)) {
+          state.selectedCaptureId = state.selectedCaptureIds.values().next().value || null;
+        }
+        if (state.footprintPicker.open) {
+          state.footprintPicker.candidateIds = state.footprintPicker.candidateIds.filter((id) =>
+            validFpIds.has(id)
+          );
+          if (!state.footprintPicker.candidateIds.length) {
+            closeFootprintPicker(false);
+          } else {
+            renderFootprintInspectPopup();
+          }
+        }
         if (Array.isArray(ov.activeChunks)) {
           state.activeChunks = ov.activeChunks;
           if (sphereViewer) sphereViewer.setActiveChunks(ov.activeChunks);
@@ -1920,6 +2614,8 @@
   // --- Night Mode ---
   document.getElementById("btnNightMode").addEventListener("click", () => {
     state.nightMode = !state.nightMode;
+    state.viewPrefs.nightMode = state.nightMode;
+    saveViewPrefs();
     document.body.classList.toggle("night-mode", state.nightMode);
     if (sphereViewer) sphereViewer.setNightMode(state.nightMode);
     redrawActiveOverlays();
@@ -2213,8 +2909,31 @@
     }
   });
 
-  // --- Boot Sequence ---
+  // --- Apply Persisted View Preferences & Boot Sequence ---
+  function applyInitialViewPrefs() {
+    const prefs = state.viewPrefs;
+    state.nightMode = Boolean(prefs.nightMode);
+    document.body.classList.toggle("night-mode", state.nightMode);
+
+    if (sphereViewer) {
+      sphereViewer.setNightMode(state.nightMode);
+      const sub = prefs.sphereSubMode === "dome" ? "dome" : "globe";
+      sphereViewer.setSubMode(sub);
+      if (btnSphereGlobe) btnSphereGlobe.classList.toggle("active", sub === "globe");
+      if (btnSphereDome) btnSphereDome.classList.toggle("active", sub === "dome");
+    }
+
+    syncCheckboxesFromViewPrefs();
+
+    if (prefs.viewMode === "sphere" && sphereViewer) {
+      setViewMode("sphere", { persist: false });
+    } else {
+      updateModeHudText();
+    }
+  }
+
   async function boot() {
+    applyInitialViewPrefs();
     await fetchAuthStatus();
     navigateTo(pageFromHash(window.location.hash), { updateHash: true });
     await refreshAll();

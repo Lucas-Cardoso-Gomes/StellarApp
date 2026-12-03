@@ -489,7 +489,17 @@
       }
     }
 
-    async open(focusCaptureId = null) {
+    async open(target = null) {
+      let focusCaptureId = null;
+      let requestedIds = null;
+      if (Array.isArray(target)) {
+        requestedIds = target.filter((id) => typeof id === "string" && id.trim());
+      } else if (target && typeof target === "object" && Array.isArray(target.captureIds)) {
+        requestedIds = target.captureIds.filter((id) => typeof id === "string" && id.trim());
+      } else if (typeof target === "string" && target.trim()) {
+        focusCaptureId = target.trim();
+      }
+
       this.isOpen = true;
       this.dirty = false;
       this.saving = false;
@@ -554,6 +564,21 @@
       const pendingPairs = this._getPendingPairs();
       const resolvedCnt = this.resolvedPairKeys.size;
       this._notifyPendingBadge();
+
+      const validRequestedIds = requestedIds
+        ? Array.from(new Set(requestedIds.filter((id) => this.capturesById.has(id))))
+        : [];
+
+      if (validRequestedIds.length > 0) {
+        this.filterCaptureId = "";
+        this._updateDirtyUI();
+        this._selectCustomSet(validRequestedIds);
+        this.statusEl.textContent =
+          validRequestedIds.length === 1
+            ? `Editando camada selecionada no mapa (${shortName(this.capturesById.get(validRequestedIds[0]))}).`
+            : `${validRequestedIds.length} foto(s) selecionada(s) manualmente no mapa.`;
+        return;
+      }
 
       this.activeTab = pendingPairs.length > 0 || resolvedCnt > 0 ? "overlaps" : "layers";
       this._renderTabs();
@@ -760,6 +785,84 @@
         centerRa: cap.solvedRaDeg ?? 180,
         centerDec: cap.solvedDecDeg ?? 0,
         baseFovDeg: fov,
+      };
+      this._renderLeftList();
+      this._renderControls();
+      this._prepareAndRenderPreview();
+    }
+
+    _selectCustomSet(captureIds) {
+      const ids = Array.from(new Set((captureIds || []).filter((id) => this.capturesById.has(id))));
+      if (!ids.length) return;
+
+      if (ids.length === 1) {
+        this.activeTab = "layers";
+        this._renderTabs();
+        this._selectSingle(ids[0]);
+        return;
+      }
+
+      if (ids.length === 2) {
+        const key = canonicalPairKey(ids[0], ids[1]);
+        const matchPair = (this.overlapsData.pairs || []).find(
+          (p) => canonicalPairKey(p.captureIdA, p.captureIdB) === key
+        );
+        if (matchPair) {
+          if (this.resolvedPairKeys.has(key)) {
+            this.showResolved = true;
+          }
+          this.activeTab = "overlaps";
+          this._renderTabs();
+          this._selectPair(matchPair);
+          return;
+        }
+      }
+
+      // Compute spherical centroid and bounding FOV across the selected captures
+      let sumX = 0;
+      let sumY = 0;
+      let sumZ = 0;
+      const unitCenters = [];
+      for (const id of ids) {
+        const cap = this.capturesById.get(id);
+        const ra = Number(cap?.solvedRaDeg);
+        const dec = Number(cap?.solvedDecDeg);
+        if (!Number.isFinite(ra) || !Number.isFinite(dec)) continue;
+        const rRad = ra * DEG2RAD;
+        const dRad = dec * DEG2RAD;
+        const vx = Math.cos(dRad) * Math.cos(rRad);
+        const vy = Math.cos(dRad) * Math.sin(rRad);
+        const vz = Math.sin(dRad);
+        sumX += vx;
+        sumY += vy;
+        sumZ += vz;
+        unitCenters.push({ cap, vec: [vx, vy, vz] });
+      }
+
+      const norm = Math.hypot(sumX, sumY, sumZ) || 1.0;
+      const cVec = [sumX / norm, sumY / norm, sumZ / norm];
+      const centerRa = unitCenters.length ? normRaDeg(Math.atan2(cVec[1], cVec[0]) * RAD2DEG) : 180.0;
+      const centerDec = unitCenters.length ? Math.asin(clamp(cVec[2], -1, 1)) * RAD2DEG : 0.0;
+
+      let maxSpanDeg = 45.0;
+      for (const item of unitCenters) {
+        const dot = clamp(item.vec[0] * cVec[0] + item.vec[1] * cVec[1] + item.vec[2] * cVec[2], -1, 1);
+        const sepDeg = Math.acos(dot) * RAD2DEG;
+        const capFov = Math.max(item.cap.solvedFovHorizontalDeg || 45, item.cap.solvedFovVerticalDeg || 45);
+        const span = sepDeg * 2.0 + capFov;
+        if (span > maxSpanDeg) maxSpanDeg = span;
+      }
+
+      this.previewZoom = 1.0;
+      this.activeTab = "layers";
+      this._renderTabs();
+      this.selection = {
+        kind: "custom",
+        key: `custom:${[...ids].sort().join("|")}`,
+        captureIds: ids,
+        centerRa,
+        centerDec,
+        baseFovDeg: clamp(maxSpanDeg * 1.12, 25.0, 138.0),
       };
       this._renderLeftList();
       this._renderControls();
@@ -1102,6 +1205,10 @@
         this.previewSub.textContent =
           `Sobreposição: ${p.maxOverlapPct.toFixed(0)}%  •  ` +
           `Centro RA ${p.overlapCenterRa.toFixed(1)}°, Dec ${p.overlapCenterDec >= 0 ? "+" : ""}${p.overlapCenterDec.toFixed(1)}°`;
+      } else if (this.selection.kind === "custom" && sortedIds.length > 1) {
+        this.previewTitle.textContent = `Seleção Manual (${sortedIds.length} fotos)`;
+        this.previewSub.textContent =
+          `Centro RA ${this.selection.centerRa.toFixed(1)}°, Dec ${this.selection.centerDec >= 0 ? "+" : ""}${this.selection.centerDec.toFixed(1)}° • Ajuste ordem e transparência abaixo`;
       } else if (sortedIds.length > 1) {
         this.previewTitle.textContent = `Grupo de Sobreposição (${sortedIds.length} fotos)`;
         this.previewSub.textContent =

@@ -28,7 +28,7 @@ data class CaptureSettings(
     val iso: Int = 1600,
     val focusDistance: Float = 0.0f, // 0.0f = infinity
     val frameCount: Int = 20,
-    val countdownSeconds: Int = 3,
+    val countdownSeconds: Int = 5,
     val sigmaKappa: Float = 2.5f,
     val focusAssistZoom: Float = 1.0f
 ) {
