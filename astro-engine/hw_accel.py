@@ -42,6 +42,8 @@ CL_PLATFORM_VERSION = 0x0901
 CL_PLATFORM_NAME = 0x0902
 CL_PLATFORM_VENDOR = 0x0903
 
+CL_CONTEXT_PLATFORM = 0x1084
+
 CL_DEVICE_TYPE_CPU = 1 << 1
 CL_DEVICE_TYPE_GPU = 1 << 2
 CL_DEVICE_TYPE_ACCELERATOR = 1 << 3
@@ -1031,6 +1033,7 @@ class _OpenCLRuntime:
         self.device_info: Dict[str, Any] = {}
         self.profile_cfg: Dict[str, Any] = _classify_hardware_profile({})
         self.available_devices: List[Dict[str, Any]] = []
+        self.probe_errors: List[str] = []
         self._lock = threading.RLock()
         self._load_and_init()
 
@@ -1137,17 +1140,26 @@ class _OpenCLRuntime:
         return buf.value.decode("utf-8", errors="replace").strip()
 
     def _load_and_init(self) -> None:
-        cl = self._load_library()
-        self._bind_functions(cl)
-        self.lib = cl
+        try:
+            cl = self._load_library()
+            self._bind_functions(cl)
+            self.lib = cl
+        except Exception as exc:
+            raise OpenCLRuntimeError(f"[load_opencl_dll] {exc}") from exc
 
         n_plats = ctypes.c_uint(0)
-        err = cl.clGetPlatformIDs(0, None, ctypes.byref(n_plats))
+        try:
+            err = cl.clGetPlatformIDs(0, None, ctypes.byref(n_plats))
+        except Exception as exc:
+            raise OpenCLRuntimeError(f"[clGetPlatformIDs(count)] {exc}") from exc
         if err != CL_SUCCESS or n_plats.value == 0:
             raise OpenCLRuntimeError(f"Nenhuma plataforma OpenCL encontrada (err={err}).")
 
         plats = (ctypes.c_void_p * n_plats.value)()
-        err = cl.clGetPlatformIDs(n_plats.value, plats, None)
+        try:
+            err = cl.clGetPlatformIDs(n_plats.value, plats, None)
+        except Exception as exc:
+            raise OpenCLRuntimeError(f"[clGetPlatformIDs(list)] {exc}") from exc
         if err != CL_SUCCESS:
             raise OpenCLRuntimeError(f"clGetPlatformIDs falhou (err={err}).")
 
@@ -1156,50 +1168,62 @@ class _OpenCLRuntime:
 
         for pi in range(n_plats.value):
             plat = plats[pi]
-            plat_name = self._get_str_info(cl.clGetPlatformInfo, plat, CL_PLATFORM_NAME)
-            plat_ver = self._get_str_info(cl.clGetPlatformInfo, plat, CL_PLATFORM_VERSION)
-            n_devs = ctypes.c_uint(0)
-            if cl.clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, 0, None, ctypes.byref(n_devs)) != CL_SUCCESS or n_devs.value == 0:
-                continue
-            devs = (ctypes.c_void_p * n_devs.value)()
-            if cl.clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, n_devs.value, devs, None) != CL_SUCCESS:
+            plat_name = ""
+            try:
+                plat_name = self._get_str_info(cl.clGetPlatformInfo, plat, CL_PLATFORM_NAME)
+                plat_ver = self._get_str_info(cl.clGetPlatformInfo, plat, CL_PLATFORM_VERSION)
+                n_devs = ctypes.c_uint(0)
+                if cl.clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, 0, None, ctypes.byref(n_devs)) != CL_SUCCESS or n_devs.value == 0:
+                    continue
+                devs = (ctypes.c_void_p * n_devs.value)()
+                if cl.clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, n_devs.value, devs, None) != CL_SUCCESS:
+                    continue
+            except Exception as exc:
+                self.probe_errors.append(f"[clGetDeviceIDs @ {plat_name or f'platform#{pi}'}] {exc}")
                 continue
 
             for di in range(n_devs.value):
                 dev = devs[di]
-                name = self._get_str_info(cl.clGetDeviceInfo, dev, CL_DEVICE_NAME)
-                vendor = self._get_str_info(cl.clGetDeviceInfo, dev, CL_DEVICE_VENDOR)
-                drv = self._get_str_info(cl.clGetDeviceInfo, dev, CL_DRIVER_VERSION)
-                dev_ver = self._get_str_info(cl.clGetDeviceInfo, dev, CL_DEVICE_VERSION)
-                cu = ctypes.c_uint(0)
-                cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_COMPUTE_UNITS, 4, ctypes.byref(cu), None)
-                gmem = ctypes.c_uint64(0)
-                cl.clGetDeviceInfo(dev, CL_DEVICE_GLOBAL_MEM_SIZE, 8, ctypes.byref(gmem), None)
-                malloc = ctypes.c_uint64(0)
-                cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, 8, ctypes.byref(malloc), None)
-                mwg = ctypes.c_size_t(0)
-                cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, ctypes.sizeof(mwg), ctypes.byref(mwg), None)
-                uma = ctypes.c_uint(0)
-                cl.clGetDeviceInfo(dev, CL_DEVICE_HOST_UNIFIED_MEMORY, 4, ctypes.byref(uma), None)
+                dev_name = ""
+                try:
+                    dev_name = self._get_str_info(cl.clGetDeviceInfo, dev, CL_DEVICE_NAME)
+                    vendor = self._get_str_info(cl.clGetDeviceInfo, dev, CL_DEVICE_VENDOR)
+                    drv = self._get_str_info(cl.clGetDeviceInfo, dev, CL_DRIVER_VERSION)
+                    dev_ver = self._get_str_info(cl.clGetDeviceInfo, dev, CL_DEVICE_VERSION)
+                    cu = ctypes.c_uint(0)
+                    cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_COMPUTE_UNITS, 4, ctypes.byref(cu), None)
+                    gmem = ctypes.c_uint64(0)
+                    cl.clGetDeviceInfo(dev, CL_DEVICE_GLOBAL_MEM_SIZE, 8, ctypes.byref(gmem), None)
+                    malloc = ctypes.c_uint64(0)
+                    cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, 8, ctypes.byref(malloc), None)
+                    mwg = ctypes.c_size_t(0)
+                    cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_GROUP_SIZE, ctypes.sizeof(mwg), ctypes.byref(mwg), None)
+                    uma = ctypes.c_uint(0)
+                    cl.clGetDeviceInfo(dev, CL_DEVICE_HOST_UNIFIED_MEMORY, 4, ctypes.byref(uma), None)
 
-                dims = ctypes.c_uint(0)
-                cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS, 4, ctypes.byref(dims), None)
-                item_sizes = (256, 256, 1)
-                if 2 <= dims.value <= 16:
-                    wis_arr = (ctypes.c_size_t * dims.value)()
-                    if cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_ITEM_SIZES, ctypes.sizeof(wis_arr), wis_arr, None) == CL_SUCCESS:
-                        item_sizes = (
-                            max(1, int(wis_arr[0])),
-                            max(1, int(wis_arr[1])),
-                            max(1, int(wis_arr[2])) if dims.value >= 3 else 1,
-                        )
+                    dims = ctypes.c_uint(0)
+                    cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS, 4, ctypes.byref(dims), None)
+                    item_sizes = (256, 256, 1)
+                    if 2 <= dims.value <= 16:
+                        wis_arr = (ctypes.c_size_t * dims.value)()
+                        if cl.clGetDeviceInfo(dev, CL_DEVICE_MAX_WORK_ITEM_SIZES, ctypes.sizeof(wis_arr), wis_arr, None) == CL_SUCCESS:
+                            item_sizes = (
+                                max(1, int(wis_arr[0])),
+                                max(1, int(wis_arr[1])),
+                                max(1, int(wis_arr[2])) if dims.value >= 3 else 1,
+                            )
+                except Exception as exc:
+                    self.probe_errors.append(
+                        f"[clGetDeviceInfo @ {dev_name or f'dev#{di}'} ({plat_name or f'platform#{pi}'})] {exc}"
+                    )
+                    continue
 
-                is_sw = _is_software_renderer(name, vendor, plat_name)
-                vlow = f"{vendor} {name} {plat_name}".lower()
+                is_sw = _is_software_renderer(dev_name, vendor, plat_name)
+                vlow = f"{vendor} {dev_name} {plat_name}".lower()
 
                 info = {
                     "id": len(self.available_devices),
-                    "name": name or "GPU OpenCL",
+                    "name": dev_name or "GPU OpenCL",
                     "vendor": vendor or plat_name or "OpenCL",
                     "platform_name": plat_name,
                     "opencl_version": dev_ver or plat_ver,
@@ -1230,44 +1254,110 @@ class _OpenCLRuntime:
                 candidates.append((score, plat, dev, info, item_sizes))
 
         if not candidates:
-            raise OpenCLRuntimeError("Nenhuma GPU OpenCL de hardware compatível encontrada.")
+            detail = f" Detalhes: {' | '.join(self.probe_errors)}" if self.probe_errors else ""
+            raise OpenCLRuntimeError(f"Nenhuma GPU OpenCL de hardware compatível encontrada.{detail}")
 
         candidates.sort(key=lambda item: item[0], reverse=True)
-        _, self.platform, self.device, self.device_info, self.max_work_item_sizes = candidates[0]
+        for _, plat, dev, info, item_sizes in candidates:
+            try:
+                self._init_candidate_device(cl, plat, dev, info, item_sizes)
+                return
+            except Exception as exc:
+                self.close()
+                self.probe_errors.append(
+                    f"{info.get('name', 'GPU')} ({info.get('platform_name', '?')}): {exc}"
+                )
+
+        raise OpenCLRuntimeError(" | ".join(self.probe_errors) or "Falha ao inicializar GPU OpenCL.")
+
+    def _init_candidate_device(
+        self,
+        cl: Any,
+        plat: Any,
+        dev: Any,
+        info: Dict[str, Any],
+        item_sizes: Tuple[int, int, int],
+    ) -> None:
+        self.platform = plat
+        self.device = dev
+        self.device_info = info
+        self.max_work_item_sizes = item_sizes
         self.refresh_profile()
 
         err = ctypes.c_int(0)
         dev_arr = (ctypes.c_void_p * 1)(self.device)
-        self.context = cl.clCreateContext(None, 1, dev_arr, None, None, ctypes.byref(err))
-        if err.value != CL_SUCCESS or not self.context:
-            raise OpenCLRuntimeError(f"clCreateContext falhou (err={err.value}).")
+        plat_ptr = plat if isinstance(plat, ctypes.c_void_p) else ctypes.c_void_p(plat)
+        props = (ctypes.c_void_p * 3)(
+            ctypes.c_void_p(CL_CONTEXT_PLATFORM),
+            plat_ptr,
+            ctypes.c_void_p(0),
+        )
+        try:
+            self.context = cl.clCreateContext(
+                ctypes.cast(props, ctypes.c_void_p), 1, dev_arr, None, None, ctypes.byref(err)
+            )
+        except Exception as exc_props:
+            err.value = -1
+            self.context = None
+            last_ctx_exc: Optional[Exception] = exc_props
+        else:
+            last_ctx_exc = None
 
-        self.queue = cl.clCreateCommandQueue(self.context, self.device, 0, ctypes.byref(err))
+        if err.value != CL_SUCCESS or not self.context:
+            try:
+                self.context = cl.clCreateContext(None, 1, dev_arr, None, None, ctypes.byref(err))
+            except Exception as exc:
+                raise OpenCLRuntimeError(f"[clCreateContext] {exc}") from exc
+            if err.value != CL_SUCCESS or not self.context:
+                if last_ctx_exc is not None:
+                    raise OpenCLRuntimeError(f"[clCreateContext] {last_ctx_exc} (fallback err={err.value})")
+                raise OpenCLRuntimeError(f"[clCreateContext] falhou (err={err.value}).")
+
+        try:
+            self.queue = cl.clCreateCommandQueue(self.context, self.device, 0, ctypes.byref(err))
+        except Exception as exc:
+            raise OpenCLRuntimeError(f"[clCreateCommandQueue] {exc}") from exc
         if err.value != CL_SUCCESS or not self.queue:
-            raise OpenCLRuntimeError(f"clCreateCommandQueue falhou (err={err.value}).")
+            raise OpenCLRuntimeError(f"[clCreateCommandQueue] falhou (err={err.value}).")
 
         src_bytes = _OPENCL_KERNEL_SOURCE.encode("utf-8")
         src_ptr = ctypes.c_char_p(src_bytes)
         src_len = ctypes.c_size_t(len(src_bytes))
-        self.program = cl.clCreateProgramWithSource(
-            self.context, 1, ctypes.byref(src_ptr), ctypes.byref(src_len), ctypes.byref(err)
-        )
+        try:
+            self.program = cl.clCreateProgramWithSource(
+                self.context, 1, ctypes.byref(src_ptr), ctypes.byref(src_len), ctypes.byref(err)
+            )
+        except Exception as exc:
+            raise OpenCLRuntimeError(f"[clCreateProgramWithSource] {exc}") from exc
         if err.value != CL_SUCCESS or not self.program:
-            raise OpenCLRuntimeError(f"clCreateProgramWithSource falhou (err={err.value}).")
+            raise OpenCLRuntimeError(f"[clCreateProgramWithSource] falhou (err={err.value}).")
 
-        # Safe optimization flags ONLY (never -cl-fast-relaxed-math, which breaks NAN/isfinite)
-        b_err = cl.clBuildProgram(self.program, 1, dev_arr, b"-cl-mad-enable -cl-no-signed-zeros", None, None)
+        # Safe optimization flags ONLY (never -cl-fast-relaxed-math, which breaks NAN/isfinite).
+        # Retry with empty flags and -cl-opt-disable if an ICD raises an OSError (e.g. 0xe06d7363) or build error.
+        b_err = -1
+        build_exc_msg = ""
+        for build_opts in (b"-cl-mad-enable -cl-no-signed-zeros", b"", b"-cl-opt-disable"):
+            try:
+                b_err = cl.clBuildProgram(self.program, 1, dev_arr, build_opts, None, None)
+                if b_err == CL_SUCCESS:
+                    break
+            except Exception as exc:
+                build_exc_msg = str(exc)
+                b_err = -1
+
         if b_err != CL_SUCCESS:
-            b_err = cl.clBuildProgram(self.program, 1, dev_arr, b"", None, None)
-        if b_err != CL_SUCCESS:
-            log_size = ctypes.c_size_t(0)
-            cl.clGetProgramBuildInfo(self.program, self.device, CL_PROGRAM_BUILD_LOG, 0, None, ctypes.byref(log_size))
             build_log = ""
-            if log_size.value > 0:
-                lbuf = ctypes.create_string_buffer(log_size.value)
-                cl.clGetProgramBuildInfo(self.program, self.device, CL_PROGRAM_BUILD_LOG, log_size.value, lbuf, None)
-                build_log = lbuf.value.decode("utf-8", errors="replace").strip()
-            raise OpenCLRuntimeError(f"Falha ao compilar kernels OpenCL (err={b_err}): {build_log[:500]}")
+            try:
+                log_size = ctypes.c_size_t(0)
+                cl.clGetProgramBuildInfo(self.program, self.device, CL_PROGRAM_BUILD_LOG, 0, None, ctypes.byref(log_size))
+                if log_size.value > 0:
+                    lbuf = ctypes.create_string_buffer(log_size.value)
+                    cl.clGetProgramBuildInfo(self.program, self.device, CL_PROGRAM_BUILD_LOG, log_size.value, lbuf, None)
+                    build_log = lbuf.value.decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            detail = build_log[:500] or build_exc_msg or f"err={b_err}"
+            raise OpenCLRuntimeError(f"[clBuildProgram] {detail}")
 
         kernel_names = (
             "srgb_to_linear_buf",
@@ -1287,9 +1377,12 @@ class _OpenCLRuntime:
         )
         dev_mwg = max(1, int(self.device_info.get("max_work_group_size", 256)))
         for kname in kernel_names:
-            k = cl.clCreateKernel(self.program, kname.encode("ascii"), ctypes.byref(err))
+            try:
+                k = cl.clCreateKernel(self.program, kname.encode("ascii"), ctypes.byref(err))
+            except Exception as exc:
+                raise OpenCLRuntimeError(f"[clCreateKernel:{kname}] {exc}") from exc
             if err.value != CL_SUCCESS or not k:
-                raise OpenCLRuntimeError(f"clCreateKernel('{kname}') falhou (err={err.value}).")
+                raise OpenCLRuntimeError(f"[clCreateKernel:{kname}] falhou (err={err.value}).")
             self.kernels[kname] = k
             kwg = ctypes.c_size_t(0)
             if cl.clGetKernelWorkGroupInfo(
@@ -1299,7 +1392,10 @@ class _OpenCLRuntime:
             else:
                 self.kernel_max_wg[kname] = dev_mwg
 
-        self._run_self_test()
+        try:
+            self._run_self_test()
+        except Exception as exc:
+            raise OpenCLRuntimeError(f"[self_test] {exc}") from exc
 
     def refresh_profile(self, override: Optional[str] = None) -> Dict[str, Any]:
         self.profile_cfg = _classify_hardware_profile(self.device_info, override=override)
