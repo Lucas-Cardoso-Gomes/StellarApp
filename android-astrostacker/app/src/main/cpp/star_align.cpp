@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_map>
+#include <vector>
 #include <android/log.h>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
@@ -59,8 +59,6 @@ std::vector<TriangleFeature> buildTriangles(const std::vector<StarCentroid>& sta
                 const float dBC = std::hypot(dxBC, dyBC);
                 const float dCA = std::hypot(dxCA, dyCA);
 
-                // Opposite vertex for each side:
-                // dBC opposite a, dCA opposite b, dAB opposite c
                 struct Edge { float len; int opp; };
                 Edge edges[3] = {{dBC, a}, {dCA, b}, {dAB, c}};
                 std::sort(edges, edges + 3, [](const Edge& u, const Edge& v) {
@@ -72,7 +70,6 @@ std::vector<TriangleFeature> buildTriangles(const std::vector<StarCentroid>& sta
                 const float dMax = edges[2].len;
                 if (dMax < 25.0f || dMin < 8.0f) continue;
 
-                // Canonical vertex order: v0 opposite shortest, v1 opposite middle, v2 opposite longest
                 const int v0 = edges[0].opp;
                 const int v1 = edges[1].opp;
                 const int v2 = edges[2].opp;
@@ -100,13 +97,19 @@ bool isValidHomography(const cv::Mat& H, int width, int height) {
     H.convertTo(H64, CV_64F);
 
     const double h22 = H64.at<double>(2, 2);
-    if (std::abs(h22) < 1e-9) return false;
+    if (!std::isfinite(h22) || std::abs(h22) < 1e-9) return false;
     H64 /= h22;
 
-    // Reject extreme perspective distortion or scale drift between handheld/tripod exposures
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(H64.at<double>(r, c))) return false;
+        }
+    }
+
+    // Strict perspective guard: on a 4000px frame, 5e-5 bounds projective denominator drift to <= 20%
     const double p0 = std::abs(H64.at<double>(2, 0));
     const double p1 = std::abs(H64.at<double>(2, 1));
-    if (p0 > 1e-3 || p1 > 1e-3) return false;
+    if (p0 > 5e-5 || p1 > 5e-5) return false;
 
     const double a = H64.at<double>(0, 0);
     const double b = H64.at<double>(0, 1);
@@ -116,17 +119,60 @@ bool isValidHomography(const cv::Mat& H, int width, int height) {
     if (det <= 0.0) return false;
 
     const double scale = std::sqrt(det);
-    if (scale < 0.90 || scale > 1.10) return false;
+    if (scale < 0.95 || scale > 1.05) return false;
 
-    // Center point should remain reasonably within image bounds
-    std::vector<cv::Point2f> centerIn = {cv::Point2f(width * 0.5f, height * 0.5f)};
-    std::vector<cv::Point2f> centerOut;
-    cv::perspectiveTransform(centerIn, centerOut, H64);
-    if (centerOut[0].x < -width * 0.5f || centerOut[0].x > width * 1.5f ||
-        centerOut[0].y < -height * 0.5f || centerOut[0].y > height * 1.5f) {
-        return false;
+    // Verify all 4 image corners remain well-behaved and non-inverted
+    const std::vector<cv::Point2f> cornersIn = {
+        cv::Point2f(0.0f, 0.0f),
+        cv::Point2f(static_cast<float>(width), 0.0f),
+        cv::Point2f(static_cast<float>(width), static_cast<float>(height)),
+        cv::Point2f(0.0f, static_cast<float>(height))
+    };
+    std::vector<cv::Point2f> cornersOut;
+    cv::perspectiveTransform(cornersIn, cornersOut, H64);
+
+    const float maxShift = 0.35f * static_cast<float>(std::max(width, height));
+    for (int i = 0; i < 4; ++i) {
+        if (!std::isfinite(cornersOut[i].x) || !std::isfinite(cornersOut[i].y)) return false;
+        const float dx = cornersOut[i].x - cornersIn[i].x;
+        const float dy = cornersOut[i].y - cornersIn[i].y;
+        if (std::hypot(dx, dy) > maxShift) return false;
     }
+
+    // Signed area of transformed quad must remain close to original area
+    double area = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const auto& pA = cornersOut[i];
+        const auto& pB = cornersOut[(i + 1) % 4];
+        area += static_cast<double>(pA.x) * pB.y - static_cast<double>(pB.x) * pA.y;
+    }
+    area *= 0.5;
+    const double origArea = static_cast<double>(width) * static_cast<double>(height);
+    if (area < origArea * 0.85 || area > origArea * 1.15) return false;
+
     return true;
+}
+
+double computeInlierRmsError(
+    const std::vector<cv::Point2f>& srcPts,
+    const std::vector<cv::Point2f>& dstPts,
+    const cv::Mat& H,
+    const cv::Mat& mask
+) {
+    if (H.empty() || mask.empty()) return 1e9;
+    std::vector<cv::Point2f> proj;
+    cv::perspectiveTransform(srcPts, proj, H);
+    double sumSq = 0.0;
+    int count = 0;
+    for (size_t i = 0; i < srcPts.size(); ++i) {
+        if (mask.at<uint8_t>(static_cast<int>(i), 0) != 0) {
+            const double dx = proj[i].x - dstPts[i].x;
+            const double dy = proj[i].y - dstPts[i].y;
+            sumSq += dx * dx + dy * dy;
+            ++count;
+        }
+    }
+    return (count > 0) ? std::sqrt(sumSq / count) : 1e9;
 }
 
 } // namespace
@@ -154,17 +200,22 @@ std::vector<StarCentroid> detectStars(const cv::Mat& linearBgr32f, int maxStars)
     gray.release();
     background.release();
 
-    // Robust MAD sky noise estimate
-    const float med = computeQuantileSampled(residual, 0.5f, 4);
-    cv::Mat absDev = cv::abs(residual - med);
+    // Mild Gaussian pre-filter suppresses residual pixel noise while boosting multi-pixel star SNR
+    cv::Mat detectMap;
+    cv::GaussianBlur(residual, detectMap, cv::Size(3, 3), 0.8);
+
+    // Robust MAD sky noise estimate on smoothed map
+    const float med = computeQuantileSampled(detectMap, 0.5f, 4);
+    cv::Mat absDev = cv::abs(detectMap - med);
     const float mad = computeQuantileSampled(absDev, 0.5f, 4);
     absDev.release();
     const float sigma = std::max(1.4826f * mad, 1e-5f);
-    const float thresh = med + std::max(5.0f * sigma, 2.0e-4f);
+    const float thresh = med + std::max(5.5f * sigma, 3.0e-4f);
 
     cv::Mat binary;
-    cv::threshold(residual, binary, thresh, 255.0, cv::THRESH_BINARY);
+    cv::threshold(detectMap, binary, thresh, 255.0, cv::THRESH_BINARY);
     binary.convertTo(binary, CV_8UC1);
+    detectMap.release();
 
     cv::Mat labels, stats, centroids;
     const int numLabels = cv::connectedComponentsWithStats(binary, labels, stats, centroids, 8, CV_32S);
@@ -181,14 +232,14 @@ std::vector<StarCentroid> detectStars(const cv::Mat& linearBgr32f, int maxStars)
         const int bh = stats.at<int>(lbl, cv::CC_STAT_HEIGHT);
         const int area = stats.at<int>(lbl, cv::CC_STAT_AREA);
 
-        // Reject single-pixel hot pixels, giant clouds/buildings, and elongated airplane trails
-        if (area < 4 || area > 650) continue;
-        if (x0 <= 2 || y0 <= 2 || x0 + bw >= w - 2 || y0 + bh >= h - 2) continue;
+        // Reject tiny noise specks, giant clouds/buildings, and elongated airplane trails
+        if (area < 5 || area > 650) continue;
+        if (x0 <= 3 || y0 <= 3 || x0 + bw >= w - 3 || y0 + bh >= h - 3) continue;
         const float aspect = static_cast<float>(std::max(bw, bh)) / std::max(1, std::min(bw, bh));
         if (aspect > 2.2f) continue;
 
         const float bboxFill = static_cast<float>(area) / std::max(1, bw * bh);
-        if (bboxFill < 0.35f) continue; // circular disk fills ~0.785 of bounding box
+        if (bboxFill < 0.38f) continue;
 
         // Flux-weighted subpixel centroid within bounding box
         double sumFlux = 0.0;
@@ -251,14 +302,13 @@ bool computeHomographyTriangleRansac(
     const int nDst = std::min(static_cast<int>(dstStars.size()), useCount);
     std::vector<int> voteMatrix(static_cast<size_t>(nSrc) * nDst, 0);
 
-    // Match scale/rotation-invariant triangles with 1.5% ratio tolerance
     constexpr float tol = 0.015f;
     for (const auto& st : srcTris) {
         for (const auto& dt : dstTris) {
             if (st.sign != dt.sign) continue;
             if (std::abs(st.r1 - dt.r1) > tol || std::abs(st.r2 - dt.r2) > tol) continue;
             const float scaleRatio = st.dMax / dt.dMax;
-            if (scaleRatio < 0.92f || scaleRatio > 1.08f) continue;
+            if (scaleRatio < 0.94f || scaleRatio > 1.06f) continue;
 
             voteMatrix[st.i * nDst + dt.i] += 1;
             voteMatrix[st.j * nDst + dt.j] += 1;
@@ -266,7 +316,6 @@ bool computeHomographyTriangleRansac(
         }
     }
 
-    // Extract top unique correspondence pairs
     std::vector<cv::Point2f> srcPts;
     std::vector<cv::Point2f> dstPts;
     std::vector<bool> dstUsed(nDst, false);
@@ -288,42 +337,145 @@ bool computeHomographyTriangleRansac(
         }
     }
 
-    if (srcPts.size() < 6) {
+    if (srcPts.size() < 5) {
         return false;
     }
 
-    cv::Mat inlierMask;
-    cv::Mat H = cv::findHomography(srcPts, dstPts, cv::RANSAC, 3.0, inlierMask, 2000, 0.995);
-
-    int inliers = 0;
-    if (!inlierMask.empty()) {
-        for (int i = 0; i < inlierMask.rows; ++i) {
-            if (inlierMask.at<uint8_t>(i, 0) != 0) ++inliers;
+    // 1. Prefer 4-DOF similarity transform (rotation + translation + uniform scale):
+    //    physically matches tripod sky drift and never warps image corners.
+    cv::Mat affInliers;
+    cv::Mat A = cv::estimateAffinePartial2D(srcPts, dstPts, affInliers, cv::RANSAC, 2.5, 2000, 0.995);
+    cv::Mat simH;
+    int simInliers = 0;
+    double simRms = 1e9;
+    if (!A.empty()) {
+        simH = cv::Mat::eye(3, 3, CV_64F);
+        A.copyTo(simH(cv::Rect(0, 0, 3, 2)));
+        for (int i = 0; i < affInliers.rows; ++i) {
+            if (affInliers.at<uint8_t>(i, 0) != 0) ++simInliers;
+        }
+        if (simInliers >= 5 && isValidHomography(simH, imageWidth, imageHeight)) {
+            simRms = computeInlierRmsError(srcPts, dstPts, simH, affInliers);
+        } else {
+            simH.release();
+            simInliers = 0;
         }
     }
 
-    // Fallback to similarity/partial affine if perspective homography is unstable
-    if (H.empty() || !isValidHomography(H, imageWidth, imageHeight) || inliers < 6) {
-        cv::Mat affInliers;
-        cv::Mat A = cv::estimateAffinePartial2D(srcPts, dstPts, affInliers, cv::RANSAC, 3.0, 2000, 0.995);
-        if (A.empty()) return false;
-
-        H = cv::Mat::eye(3, 3, CV_64F);
-        A.copyTo(H(cv::Rect(0, 0, 3, 2)));
-        inliers = 0;
-        if (!affInliers.empty()) {
-            for (int i = 0; i < affInliers.rows; ++i) {
-                if (affInliers.at<uint8_t>(i, 0) != 0) ++inliers;
+    // 2. Optionally upgrade to bounded 8-DOF homography only if many inliers improve alignment
+    cv::Mat bestH = simH;
+    int bestInliers = simInliers;
+    if (srcPts.size() >= 12 && (simH.empty() || simRms > 1.35)) {
+        cv::Mat homInliers;
+        cv::Mat H = cv::findHomography(srcPts, dstPts, cv::RANSAC, 2.5, homInliers, 2000, 0.995);
+        int hInliers = 0;
+        if (!homInliers.empty()) {
+            for (int i = 0; i < homInliers.rows; ++i) {
+                if (homInliers.at<uint8_t>(i, 0) != 0) ++hInliers;
             }
         }
-        if (!isValidHomography(H, imageWidth, imageHeight) || inliers < 5) {
-            return false;
+        if (!H.empty() && hInliers >= 12 && isValidHomography(H, imageWidth, imageHeight)) {
+            const double hRms = computeInlierRmsError(srcPts, dstPts, H, homInliers);
+            if (bestH.empty() || (hInliers >= simInliers + 2 && hRms < simRms * 0.85)) {
+                bestH = H;
+                bestInliers = hInliers;
+            }
         }
     }
 
-    outH = H;
-    outInliers = inliers;
-    LOGI("Triangle+RANSAC matched %d inliers from %zu candidates", inliers, srcPts.size());
+    if (bestH.empty() || bestInliers < 5) {
+        return false;
+    }
+
+    outH = bestH;
+    outInliers = bestInliers;
+    LOGI("Triangle+RANSAC aligned %d inliers from %zu candidates", bestInliers, srcPts.size());
+    return true;
+}
+
+cv::Mat buildAlignmentProxy(const cv::Mat& linearBgr32f) {
+    if (linearBgr32f.empty()) return {};
+    cv::Mat gray;
+    cv::cvtColor(linearBgr32f, gray, cv::COLOR_BGR2GRAY);
+    const int longSide = std::max(gray.cols, gray.rows);
+    const double scale = (longSide > 512) ? (512.0 / static_cast<double>(longSide)) : 1.0;
+    cv::Mat proxy;
+    if (scale < 0.99) {
+        cv::resize(gray, proxy, cv::Size(), scale, scale, cv::INTER_AREA);
+    } else {
+        proxy = gray;
+    }
+    return proxy;
+}
+
+bool computeTranslationFallback(
+    const cv::Mat& srcProxy32f,
+    const cv::Mat& dstProxy32f,
+    int fullWidth,
+    int fullHeight,
+    cv::Mat& outH
+) {
+    if (srcProxy32f.empty() || dstProxy32f.empty() || srcProxy32f.size() != dstProxy32f.size()) {
+        return false;
+    }
+
+    cv::Scalar meanSrc, stdSrc, meanDst, stdDst;
+    cv::meanStdDev(srcProxy32f, meanSrc, stdSrc);
+    cv::meanStdDev(dstProxy32f, meanDst, stdDst);
+    if (stdSrc[0] < 1e-4 || stdDst[0] < 1e-4) {
+        return false;
+    }
+
+    cv::Mat srcZero = srcProxy32f - meanSrc[0];
+    cv::Mat dstZero = dstProxy32f - meanDst[0];
+
+    cv::Mat hann;
+    cv::createHanningWindow(hann, srcProxy32f.size(), CV_32F);
+    double response = 0.0;
+    const cv::Point2d shift = cv::phaseCorrelate(srcZero, dstZero, hann, &response);
+
+    if (!std::isfinite(shift.x) || !std::isfinite(shift.y)) return false;
+
+    const double maxShiftX = srcProxy32f.cols * 0.05;
+    const double maxShiftY = srcProxy32f.rows * 0.05;
+    if (std::abs(shift.x) > maxShiftX || std::abs(shift.y) > maxShiftY) {
+        return false;
+    }
+
+    // Verify shift quality via zero-mean normalized cross-correlation (ZNCC) on central overlap
+    cv::Mat M = (cv::Mat_<double>(2, 3) << 1.0, 0.0, shift.x, 0.0, 1.0, shift.y);
+    cv::Mat shifted;
+    cv::warpAffine(srcProxy32f, shifted, M, srcProxy32f.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+
+    const int marginX = std::max(8, static_cast<int>(std::ceil(std::abs(shift.x))) + 4);
+    const int marginY = std::max(8, static_cast<int>(std::ceil(std::abs(shift.y))) + 4);
+    if (marginX * 2 >= srcProxy32f.cols || marginY * 2 >= srcProxy32f.rows) {
+        return false;
+    }
+    const cv::Rect roi(marginX, marginY, srcProxy32f.cols - 2 * marginX, srcProxy32f.rows - 2 * marginY);
+    cv::Mat a = shifted(roi);
+    cv::Mat b = dstProxy32f(roi);
+
+    cv::Scalar mA, sA, mB, sB;
+    cv::meanStdDev(a, mA, sA);
+    cv::meanStdDev(b, mB, sB);
+    if (sA[0] < 1e-5 || sB[0] < 1e-5) return false;
+
+    cv::Mat prod = (a - mA[0]).mul(b - mB[0]);
+    const double zncc = cv::mean(prod)[0] / (sA[0] * sB[0]);
+    if (zncc < 0.72) {
+        LOGI("Phase-correlation fallback rejected (zncc=%.3f, shift=%.2f,%.2f)", zncc, shift.x, shift.y);
+        return false;
+    }
+
+    const double scaleX = static_cast<double>(fullWidth) / static_cast<double>(srcProxy32f.cols);
+    const double scaleY = static_cast<double>(fullHeight) / static_cast<double>(srcProxy32f.rows);
+
+    outH = cv::Mat::eye(3, 3, CV_64F);
+    outH.at<double>(0, 2) = shift.x * scaleX;
+    outH.at<double>(1, 2) = shift.y * scaleY;
+    LOGI("Phase-correlation fallback aligned (zncc=%.3f, fullShift=%.1f,%.1f)",
+         zncc, shift.x * scaleX, shift.y * scaleY);
     return true;
 }
 

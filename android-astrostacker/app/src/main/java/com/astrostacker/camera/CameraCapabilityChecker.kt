@@ -6,21 +6,64 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.params.ColorSpaceTransform
+import android.os.Build
 import android.util.Size
 import com.astrostacker.data.model.CameraCapabilitiesInfo
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 class CameraCapabilityChecker(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
-    fun inspectBackRawCamera(): CameraCapabilitiesInfo? {
-        var fallbackCandidate: CameraCapabilitiesInfo? = null
+    /**
+     * Inspects ALL back-facing cameras (including openable physical camera IDs exposed behind
+     * logical multi-cameras on Android 9+) and returns them ranked with the best astrophotography
+     * RAW camera first (compatible -> longest manual exposure -> brightest aperture -> largest RAW).
+     */
+    fun inspectAllBackRawCameras(): List<CameraCapabilitiesInfo> {
+        val candidateIds = linkedSetOf<String>()
+        for (id in cameraManager.cameraIdList) {
+            candidateIds.add(id)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    val chars = cameraManager.getCameraCharacteristics(id)
+                    if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
+                        for (physId in chars.physicalCameraIds) {
+                            // Only include physical IDs that are directly openable in cameraIdList
+                            if (cameraManager.cameraIdList.contains(physId)) {
+                                candidateIds.add(physId)
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
-        for (cameraId in cameraManager.cameraIdList) {
+        val results = mutableListOf<CameraCapabilitiesInfo>()
+        for (cameraId in candidateIds) {
+            val info = runCatching { inspectSingleBackCamera(cameraId) }.getOrNull()
+            if (info != null) {
+                results.add(info)
+            }
+        }
+
+        return results.sortedWith(
+            compareByDescending<CameraCapabilitiesInfo> { it.isFullyCompatible }
+                .thenByDescending { it.isRawSupported }
+                .thenByDescending { it.exposureRangeNs.last }
+                .thenBy { it.aperture }
+                .thenByDescending { it.rawSize.width.toLong() * it.rawSize.height.toLong() }
+        )
+    }
+
+    fun inspectBackRawCamera(): CameraCapabilitiesInfo? = inspectAllBackRawCameras().firstOrNull()
+
+    private fun inspectSingleBackCamera(cameraId: String): CameraCapabilitiesInfo? {
             val chars = cameraManager.getCameraCharacteristics(cameraId)
             val facing = chars.get(CameraCharacteristics.LENS_FACING)
-            if (facing != CameraCharacteristics.LENS_FACING_BACK) continue
+            if (facing != CameraCharacteristics.LENS_FACING_BACK) return null
 
             val hwLevel = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: -1
             val hwSupported = hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
@@ -37,30 +80,50 @@ class CameraCapabilityChecker(context: Context) {
 
             val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             val rawSupported = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+            val manualSensorSupported = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
 
-            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
             val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
-            val rawSize = rawSizes?.maxByOrNull { it.width * it.height } ?: Size(0, 0)
+            val preCorrectionRect = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+                ?: chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
 
+            // Prefer RAW size matching the sensor's native pre-correction active array so CFA phase
+            // and lens shading correction map align 1:1 with the RAW pixels.
+            val rawSize = rawSizes?.firstOrNull { sz ->
+                preCorrectionRect != null &&
+                    sz.width == preCorrectionRect.width() &&
+                    sz.height == preCorrectionRect.height()
+            } ?: rawSizes?.maxByOrNull { it.width * it.height } ?: Size(0, 0)
+
+            // Match viewfinder preview aspect ratio closely to RAW sensor aspect ratio
             val previewSizes = map.getOutputSizes(SurfaceTexture::class.java)
+            val rawAspect = if (rawSize.height > 0) rawSize.width.toFloat() / rawSize.height.toFloat() else 4f / 3f
             val previewSize = previewSizes
-                ?.filter { it.width <= 1920 && it.height <= 1080 }
-                ?.maxByOrNull { it.width * it.height }
+                ?.filter { it.width <= 1920 && it.height <= 1440 }
+                ?.minWithOrNull(
+                    compareBy<Size> { abs((it.width.toFloat() / max(1, it.height)) - rawAspect) > 0.08f }
+                        .thenByDescending { it.width * it.height }
+                )
                 ?: previewSizes?.firstOrNull()
-                ?: Size(1280, 720)
+                ?: Size(1280, 960)
 
             val expRangeRaw = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             val minExpNs = expRangeRaw?.lower ?: 100_000L
             val maxExpNs = min(expRangeRaw?.upper ?: 30_000_000_000L, 30_000_000_000L)
+            val maxFrameDurationNs = chars.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION)
+                ?: max(maxExpNs, 30_000_000_000L)
 
             val isoRangeRaw = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-            val minIso = max(isoRangeRaw?.lower ?: 100, 50)
+            val minIso = max(isoRangeRaw?.lower ?: 50, 25)
             val maxIso = min(isoRangeRaw?.upper ?: 6400, 12800)
+            val maxAnalogIso = (chars.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)
+                ?: min(maxIso, 1600)).coerceIn(minIso, max(minIso, maxIso))
 
             val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10.0f
             val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
             val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
             val physicalSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
             val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
                 ?: CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
@@ -71,7 +134,28 @@ class CameraCapabilityChecker(context: Context) {
             }
             val whiteLevel = (chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
 
-            val info = CameraCapabilitiesInfo(
+            val postRawRangeRaw = chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+            val postRawRange = postRawRangeRaw?.let { it.lower..it.upper }
+
+            val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+            val supportsOisOff = oisModes.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+
+            val hotPixelModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
+            val supportsHotPixelHq = hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+            val supportsHotPixelFast = hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_FAST)
+
+            val shadingMapModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
+                ?: IntArray(0)
+            val supportsLensShadingMap = shadingMapModes.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+
+            val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            val lowestFps = fpsRanges
+                ?.minWithOrNull(compareBy<android.util.Range<Int>> { it.lower }.thenBy { it.upper })
+                ?.let { it.lower..it.upper }
+
+            val colorCal = computeDaylightColorCalibration(chars)
+
+            return CameraCapabilitiesInfo(
                 cameraId = cameraId,
                 isRawSupported = rawSupported && rawSize.width > 0 && rawSize.height > 0,
                 hardwareLevelSupported = hwSupported,
@@ -87,16 +171,205 @@ class CameraCapabilityChecker(context: Context) {
                 sensorHeightMm = physicalSize?.height ?: 4.8f,
                 cfaPattern = cfa,
                 blackLevel = blackLevel,
-                whiteLevel = whiteLevel
+                whiteLevel = whiteLevel,
+                manualSensorSupported = manualSensorSupported,
+                maxAnalogIso = maxAnalogIso,
+                maxFrameDurationNs = maxFrameDurationNs,
+                sensorOrientation = sensorOrientation,
+                postRawBoostRange = postRawRange,
+                supportsOisOff = supportsOisOff,
+                supportsHotPixelHighQuality = supportsHotPixelHq,
+                supportsHotPixelFast = supportsHotPixelFast,
+                supportsLensShadingMap = supportsLensShadingMap,
+                lowestFpsRange = lowestFps,
+                daylightWbGains = colorCal.wbGains,
+                cameraToLinearSrgbMatrix = colorCal.wbCameraToLinearSrgb,
+                hasColorCalibration = colorCal.valid
             )
+    }
 
-            if (info.isFullyCompatible) {
-                return info
+    private data class ColorCalibration(
+        val wbGains: FloatArray,
+        val wbCameraToLinearSrgb: FloatArray,
+        val valid: Boolean
+    )
+
+    /**
+     * Computes factory-calibrated Daylight (D65) white balance gains (normalized so min gain = 1.0
+     * to prevent magenta clipped star cores) and the 3x3 matrix mapping white-balanced camera RGB
+     * to Linear sRGB, following the Adobe DNG 1.4 / AOSP DngCreator color pipeline.
+     */
+    private fun computeDaylightColorCalibration(chars: CameraCharacteristics): ColorCalibration {
+        val identity = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        val unitWb = floatArrayOf(1f, 1f, 1f)
+
+        val illum1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: -1
+        val illum2 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: -1
+
+        val cm1 = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)
+        val cm2 = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)
+        val cc1 = chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1)
+        val cc2 = chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2)
+        val fm1 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)
+        val fm2 = chars.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)
+
+        val score1 = if (cm1 != null) daylightScore(illum1) else -1
+        val score2 = if (cm2 != null) daylightScore(illum2) else -1
+        val useSecond = score2 > score1
+
+        val cmTransform = if (useSecond) cm2 else cm1
+        val ccTransform = if (useSecond) cc2 else cc1
+        val fmTransform = if (useSecond) fm2 else fm1
+
+        if (cmTransform == null) {
+            return ColorCalibration(unitWb, identity, valid = false)
+        }
+
+        val cm = toMatrix3x3(cmTransform)
+        val cc = if (ccTransform != null) toMatrix3x3(ccTransform) else identity.copyOf()
+        val fm = fmTransform?.let { toMatrix3x3(it) }
+
+        val ccCm = matMul3x3(cc, cm)
+        val xyzD50 = floatArrayOf(0.96422f, 1.00000f, 0.82521f)
+        val camNeutral = matVec3(ccCm, xyzD50)
+
+        if (camNeutral.any { !it.isFinite() || it <= 0.05f }) {
+            return ColorCalibration(unitWb, identity, valid = false)
+        }
+
+        // Normalize WB gains so min gain = 1.0 (e.g. G=1.0, R~1.8, B~1.6).
+        // When clipped in camera space after WB (min(wb*raw, 1.0)), saturated stars stay pure white.
+        val rawWb = floatArrayOf(1f / camNeutral[0], 1f / camNeutral[1], 1f / camNeutral[2])
+        val minWb = min(rawWb[0], min(rawWb[1], rawWb[2]))
+        if (!minWb.isFinite() || minWb <= 1e-6f) {
+            return ColorCalibration(unitWb, identity, valid = false)
+        }
+        val wbGains = floatArrayOf(
+            (rawWb[0] / minWb).coerceIn(1.0f, 4.5f),
+            (rawWb[1] / minWb).coerceIn(1.0f, 4.5f),
+            (rawWb[2] / minWb).coerceIn(1.0f, 4.5f)
+        )
+
+        // Bradford-adapted CIE XYZ (D50) -> Linear sRGB (D65)
+        val xyzD50ToLinearSrgb = floatArrayOf(
+            3.1338561f, -1.6168667f, -0.4906146f,
+            -0.9787684f, 1.9161415f, 0.0334540f,
+            0.0719453f, -0.2289914f, 1.4052427f
+        )
+
+        val diagNeutral = floatArrayOf(
+            camNeutral[0], 0f, 0f,
+            0f, camNeutral[1], 0f,
+            0f, 0f, camNeutral[2]
+        )
+
+        val wbCamToXyzD50: FloatArray = (if (fm != null) {
+            val vRef = matVec3(cm, xyzD50)
+            val invCc = invert3x3(cc)
+            if (invCc != null && vRef.all { it.isFinite() && it > 0.05f }) {
+                val diagInvRef = floatArrayOf(
+                    1f / vRef[0], 0f, 0f,
+                    0f, 1f / vRef[1], 0f,
+                    0f, 0f, 1f / vRef[2]
+                )
+                // FM * D * inv(CC) * diag(camNeutral) maps [1,1,1] -> XYZ_D50
+                matMul3x3(matMul3x3(fm, diagInvRef), matMul3x3(invCc, diagNeutral))
+            } else {
+                null
             }
-            if (fallbackCandidate == null) {
-                fallbackCandidate = info
+        } else {
+            null
+        }) ?: run {
+            val invCcCm = invert3x3(ccCm) ?: return ColorCalibration(wbGains, identity, valid = false)
+            matMul3x3(invCcCm, diagNeutral)
+        }
+
+        val mat = matMul3x3(xyzD50ToLinearSrgb, wbCamToXyzD50)
+        if (mat.any { !it.isFinite() }) {
+            return ColorCalibration(wbGains, identity, valid = false)
+        }
+
+        // Normalize each row so neutral [1,1,1] maps to exact [1,1,1]
+        for (row in 0 until 3) {
+            val rowSum = mat[row * 3] + mat[row * 3 + 1] + mat[row * 3 + 2]
+            if (!rowSum.isFinite() || rowSum <= 0.25f) {
+                return ColorCalibration(wbGains, identity, valid = false)
+            }
+            mat[row * 3] /= rowSum
+            mat[row * 3 + 1] /= rowSum
+            mat[row * 3 + 2] /= rowSum
+        }
+
+        // Sanity check conditioning (diagonal must be positive and determinant well-behaved)
+        val det = det3x3(mat)
+        if (!det.isFinite() || det < 0.1f || det > 10.0f || mat[0] < 0.3f || mat[4] < 0.3f || mat[8] < 0.3f) {
+            return ColorCalibration(wbGains, identity, valid = false)
+        }
+
+        return ColorCalibration(wbGains, mat, valid = true)
+    }
+
+    private fun daylightScore(illuminant: Int): Int = when (illuminant) {
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65 -> 100
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D55 -> 90
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT -> 85
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_FINE_WEATHER -> 80
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D50 -> 75
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_CLOUDY_WEATHER -> 65
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D75 -> 60
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAY_WHITE_FLUORESCENT -> 40
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A -> 10
+        else -> 20
+    }
+
+    private fun toMatrix3x3(t: ColorSpaceTransform): FloatArray {
+        val out = FloatArray(9)
+        for (row in 0 until 3) {
+            for (col in 0 until 3) {
+                out[row * 3 + col] = t.getElement(col, row).toFloat()
             }
         }
-        return fallbackCandidate
+        return out
+    }
+
+    private fun matMul3x3(a: FloatArray, b: FloatArray): FloatArray {
+        val out = FloatArray(9)
+        for (r in 0 until 3) {
+            for (c in 0 until 3) {
+                out[r * 3 + c] =
+                    a[r * 3 + 0] * b[0 * 3 + c] +
+                    a[r * 3 + 1] * b[1 * 3 + c] +
+                    a[r * 3 + 2] * b[2 * 3 + c]
+            }
+        }
+        return out
+    }
+
+    private fun matVec3(m: FloatArray, v: FloatArray): FloatArray = floatArrayOf(
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2]
+    )
+
+    private fun det3x3(m: FloatArray): Float =
+        m[0] * (m[4] * m[8] - m[5] * m[7]) -
+            m[1] * (m[3] * m[8] - m[5] * m[6]) +
+            m[2] * (m[3] * m[7] - m[4] * m[6])
+
+    private fun invert3x3(m: FloatArray): FloatArray? {
+        val det = det3x3(m)
+        if (!det.isFinite() || abs(det) < 1e-7f) return null
+        val invDet = 1f / det
+        return floatArrayOf(
+            (m[4] * m[8] - m[5] * m[7]) * invDet,
+            (m[2] * m[7] - m[1] * m[8]) * invDet,
+            (m[1] * m[5] - m[2] * m[4]) * invDet,
+            (m[5] * m[6] - m[3] * m[8]) * invDet,
+            (m[0] * m[8] - m[2] * m[6]) * invDet,
+            (m[2] * m[3] - m[0] * m[5]) * invDet,
+            (m[3] * m[7] - m[4] * m[6]) * invDet,
+            (m[1] * m[6] - m[0] * m[7]) * invDet,
+            (m[0] * m[4] - m[1] * m[3]) * invDet
+        )
     }
 }

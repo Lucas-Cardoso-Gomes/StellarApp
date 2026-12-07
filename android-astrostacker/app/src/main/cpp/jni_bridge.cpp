@@ -1,9 +1,11 @@
 #include <jni.h>
+#include <array>
 #include <string>
 #include <vector>
 
 #include "raw_demosaic.hpp"
 #include "sigma_stacker.hpp"
+#include "stretch_export.hpp"
 
 namespace {
 
@@ -60,6 +62,14 @@ Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeStackSession(
     jint cfaPattern,
     jfloatArray blackLevelArr,
     jfloat whiteLevel,
+    jfloatArray perFrameBlackLevelsArr,
+    jfloatArray perFrameWhiteLevelsArr,
+    jfloatArray lensShadingMapArr,
+    jint lensShadingCols,
+    jint lensShadingRows,
+    jfloatArray wbGainsRgbArr,
+    jfloatArray colorMatrixRgbArr,
+    jint stretchMode,
     jfloat sigmaKappa,
     jint sigmaIterations,
     jobject progressCallback
@@ -84,12 +94,62 @@ Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeStackSession(
     cfg.whiteLevel = static_cast<float>(whiteLevel);
     cfg.sigmaKappa = static_cast<float>(sigmaKappa);
     cfg.sigmaIterations = static_cast<int>(sigmaIterations);
+    cfg.stretchMode = static_cast<int>(stretchMode);
 
     if (blackLevelArr && env->GetArrayLength(blackLevelArr) >= 4) {
         jfloat* bl = env->GetFloatArrayElements(blackLevelArr, nullptr);
         if (bl) {
             for (int c = 0; c < 4; ++c) cfg.blackLevel[c] = bl[c];
             env->ReleaseFloatArrayElements(blackLevelArr, bl, JNI_ABORT);
+        }
+    }
+
+    if (perFrameBlackLevelsArr && env->GetArrayLength(perFrameBlackLevelsArr) >= count * 4) {
+        jfloat* pbl = env->GetFloatArrayElements(perFrameBlackLevelsArr, nullptr);
+        if (pbl) {
+            cfg.frameBlackLevels.resize(count);
+            for (jsize i = 0; i < count; ++i) {
+                cfg.frameBlackLevels[i] = {pbl[i * 4], pbl[i * 4 + 1], pbl[i * 4 + 2], pbl[i * 4 + 3]};
+            }
+            env->ReleaseFloatArrayElements(perFrameBlackLevelsArr, pbl, JNI_ABORT);
+        }
+    }
+
+    if (perFrameWhiteLevelsArr && env->GetArrayLength(perFrameWhiteLevelsArr) >= count) {
+        jfloat* pwl = env->GetFloatArrayElements(perFrameWhiteLevelsArr, nullptr);
+        if (pwl) {
+            cfg.frameWhiteLevels.assign(pwl, pwl + count);
+            env->ReleaseFloatArrayElements(perFrameWhiteLevelsArr, pwl, JNI_ABORT);
+        }
+    }
+
+    if (lensShadingMapArr && lensShadingCols >= 2 && lensShadingRows >= 2) {
+        const jsize shadingLen = env->GetArrayLength(lensShadingMapArr);
+        const jsize needed = lensShadingCols * lensShadingRows * 4;
+        if (shadingLen >= needed) {
+            jfloat* sm = env->GetFloatArrayElements(lensShadingMapArr, nullptr);
+            if (sm) {
+                cfg.lensShadingMap.assign(sm, sm + needed);
+                cfg.lensShadingCols = static_cast<int>(lensShadingCols);
+                cfg.lensShadingRows = static_cast<int>(lensShadingRows);
+                env->ReleaseFloatArrayElements(lensShadingMapArr, sm, JNI_ABORT);
+            }
+        }
+    }
+
+    if (wbGainsRgbArr && env->GetArrayLength(wbGainsRgbArr) >= 3) {
+        jfloat* wb = env->GetFloatArrayElements(wbGainsRgbArr, nullptr);
+        if (wb) {
+            for (int c = 0; c < 3; ++c) cfg.wbGainsRgb[c] = wb[c];
+            env->ReleaseFloatArrayElements(wbGainsRgbArr, wb, JNI_ABORT);
+        }
+    }
+
+    if (colorMatrixRgbArr && env->GetArrayLength(colorMatrixRgbArr) >= 9) {
+        jfloat* cm = env->GetFloatArrayElements(colorMatrixRgbArr, nullptr);
+        if (cm) {
+            for (int i = 0; i < 9; ++i) cfg.colorMatrixRgb[i] = cm[i];
+            env->ReleaseFloatArrayElements(colorMatrixRgbArr, cm, JNI_ABORT);
         }
     }
 
@@ -123,6 +183,24 @@ Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeStackSession(
     );
 
     return result.success ? static_cast<jint>(result.alignedFrames) : -2;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeRestretchTiff(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring inputTiffPath,
+    jstring outputPreviewJpgPath,
+    jint stretchMode
+) {
+    if (!inputTiffPath || !outputPreviewJpgPath) return JNI_FALSE;
+    const bool ok = astro::restretchLinearTiffToJpeg(
+        jstringToStdString(env, inputTiffPath),
+        jstringToStdString(env, outputPreviewJpgPath),
+        static_cast<int>(stretchMode),
+        93
+    );
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

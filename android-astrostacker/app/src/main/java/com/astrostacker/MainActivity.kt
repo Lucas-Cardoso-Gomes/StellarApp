@@ -62,11 +62,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             val redNightVision by viewModel.redNightVision.collectAsState()
             val capabilities by viewModel.capabilities.collectAsState()
+            val availableCameras by viewModel.availableCameras.collectAsState()
             val settings by viewModel.settings.collectAsState()
             val intervalState by viewModel.intervalometerState.collectAsState()
             val pointing by viewModel.livePointing.collectAsState()
+            val liveFeedback by viewModel.liveCameraFeedback.collectAsState()
             val sessions by viewModel.sessions.collectAsState()
             val selectedSessionId by viewModel.selectedSessionId.collectAsState()
+            val isRestretching by viewModel.isRestretching.collectAsState()
             val syncConfig by viewModel.syncConfig.collectAsState()
             val connectionTest by viewModel.connectionTest.collectAsState()
             val cameraError by viewModel.cameraError.collectAsState()
@@ -177,18 +180,26 @@ class MainActivity : ComponentActivity() {
                             when (selectedTab) {
                                 0 -> CaptureScreen(
                                     capabilities = capabilities,
+                                    availableCameras = availableCameras,
                                     settings = settings,
                                     intervalState = intervalState,
                                     pointing = pointing,
+                                    liveFeedback = liveFeedback,
                                     cameraError = cameraError,
+                                    onSelectCamera = viewModel::selectCamera,
                                     onSurfaceAvailable = viewModel::onSurfaceAvailable,
                                     onSurfaceDestroyed = viewModel::onSurfaceDestroyed,
                                     onExposureChange = viewModel::updateExposureSeconds,
+                                    onToggleExtendedExposure = viewModel::toggleExtendedExposure,
                                     onIsoChange = viewModel::updateIso,
                                     onFocusChange = viewModel::updateFocusDistance,
                                     onInfinityFocus = viewModel::setInfinityFocus,
                                     onFrameCountChange = viewModel::updateFrameCount,
+                                    onCountdownChange = viewModel::updateCountdownSeconds,
                                     onZoomChange = viewModel::updateFocusAssistZoom,
+                                    onTogglePreviewAuto = viewModel::togglePreviewAutoExposure,
+                                    onStretchModeChange = viewModel::updateStretchMode,
+                                    onApplyPreset = viewModel::applyPreset,
                                     onStartCapture = {
                                         viewModel.startCaptureSequence {
                                             selectedTab = 1
@@ -200,6 +211,8 @@ class MainActivity : ComponentActivity() {
                                 1 -> ResultPreviewScreen(
                                     session = sessions.firstOrNull { it.captureId == selectedSessionId }
                                         ?: sessions.firstOrNull(),
+                                    isRestretching = isRestretching,
+                                    onRestretch = viewModel::restretchSession,
                                     onExportLocal = viewModel::exportSessionLocally,
                                     onSaveToGallery = viewModel::saveSessionToGallery,
                                     onUploadSession = viewModel::uploadSession,

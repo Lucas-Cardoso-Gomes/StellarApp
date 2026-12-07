@@ -61,12 +61,18 @@ class LocalPackageExporter(private val context: Context) {
      * (Android 8-9), embedding camera/GPS EXIF metadata and tracking the resulting URI so it
      * is never duplicated and can be cleanly removed if the user deletes the capture.
      */
-    suspend fun publishToGallery(session: CaptureSessionRecord): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun publishToGallery(
+        session: CaptureSessionRecord,
+        forceReplace: Boolean = false
+    ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val sessionDir = File(session.sessionDirPath)
             val existing = session.galleryUri ?: readTrackedGalleryUri(sessionDir)
-            if (existing != null && isGalleryEntryPresent(existing)) {
+            if (!forceReplace && existing != null && isGalleryEntryPresent(existing)) {
                 return@runCatching existing
+            }
+            if (forceReplace && existing != null) {
+                deleteFromGallery(session)
             }
 
             val srcJpg = File(session.previewJpgPath)
@@ -226,10 +232,13 @@ class LocalPackageExporter(private val context: Context) {
             exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, exifDate)
             exif.setAttribute(ExifInterface.TAG_SOFTWARE, "AstroStacker")
             exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, t.stackInfo.iso.toString())
-            exif.setAttribute(
-                ExifInterface.TAG_EXPOSURE_TIME,
-                String.format(Locale.US, "%.2f", t.stackInfo.totalIntegrationSec)
-            )
+            val expSec = t.stackInfo.totalIntegrationSec
+            val expFormatted = if (expSec < 1.0) {
+                String.format(Locale.US, "%.6f", expSec)
+            } else {
+                String.format(Locale.US, "%.2f", expSec)
+            }
+            exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, expFormatted)
             if (t.optics.focalLengthMm > 0.0) {
                 val num = (t.optics.focalLengthMm * 100.0).toInt().coerceAtLeast(1)
                 exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$num/100")

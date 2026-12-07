@@ -1,15 +1,151 @@
 #include "raw_demosaic.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <vector>
 #include <android/log.h>
 #include <opencv2/imgproc.hpp>
 
 #define LOG_TAG "AstroRawDemosaic"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace astro {
+
+namespace {
+
+// Maps (cfaPattern, rowParity, colParity) -> Android LensShadingMap channel index:
+//   0 = R, 1 = G_even (green on R row), 2 = G_odd (green on B row), 3 = B
+inline int shadingChannelIndex(int cfaPattern, int yParity, int xParity) {
+    static constexpr int kMap[4][4] = {
+        // (y=0,x=0), (y=0,x=1), (y=1,x=0), (y=1,x=1)
+        {0, 1, 2, 3}, // 0: RGGB
+        {1, 0, 3, 2}, // 1: GRBG
+        {2, 3, 0, 1}, // 2: GBRG
+        {3, 2, 1, 0}  // 3: BGGR
+    };
+    const int p = (cfaPattern >= 0 && cfaPattern <= 3) ? cfaPattern : 0;
+    return kMap[p][(yParity << 1) | xParity];
+}
+
+inline float sampleShadingGain(
+    const LensShadingGrid& grid,
+    float gx,
+    float gy,
+    int chIdx
+) {
+    const int x0 = std::clamp(static_cast<int>(gx), 0, grid.cols - 1);
+    const int y0 = std::clamp(static_cast<int>(gy), 0, grid.rows - 1);
+    const int x1 = std::min(x0 + 1, grid.cols - 1);
+    const int y1 = std::min(y0 + 1, grid.rows - 1);
+    const float fx = gx - static_cast<float>(x0);
+    const float fy = gy - static_cast<float>(y0);
+
+    const float g00 = grid.gains[(y0 * grid.cols + x0) * 4 + chIdx];
+    const float g10 = grid.gains[(y0 * grid.cols + x1) * 4 + chIdx];
+    const float g01 = grid.gains[(y1 * grid.cols + x0) * 4 + chIdx];
+    const float g11 = grid.gains[(y1 * grid.cols + x1) * 4 + chIdx];
+
+    const float top = g00 + fx * (g10 - g00);
+    const float bot = g01 + fx * (g11 - g01);
+    const float val = top + fy * (bot - top);
+    return std::clamp(val, 1.0f, 3.5f);
+}
+
+/**
+ * Removes isolated single-pixel sensor hot pixels and stuck dead pixels directly
+ * in the Bayer plane BEFORE demosaicing, while preserving all real multi-pixel stars.
+ *
+ * Physics: A real star imaged through a smartphone lens has an optical PSF >= 1.5-2.5px,
+ * so it also elevates its immediate cross-color neighbors (x+-1, y) and (x, y+-1) above
+ * their local same-color surroundings. A silicon hot pixel leaks dark current into a
+ * single photodiode only, leaving immediate neighbors at sky background.
+ */
+void removeBayerHotPixels(cv::Mat& bayer16) {
+    const int h = bayer16.rows;
+    const int w = bayer16.cols;
+    if (h < 6 || w < 6) return;
+
+    struct Patch {
+        int y;
+        int x;
+        uint16_t replacement;
+    };
+    std::vector<Patch> patches;
+    patches.reserve(4096);
+
+    for (int y = 2; y < h - 2; ++y) {
+        const uint16_t* rowM2 = bayer16.ptr<uint16_t>(y - 2);
+        const uint16_t* rowM1 = bayer16.ptr<uint16_t>(y - 1);
+        const uint16_t* row0  = bayer16.ptr<uint16_t>(y);
+        const uint16_t* rowP1 = bayer16.ptr<uint16_t>(y + 1);
+        const uint16_t* rowP2 = bayer16.ptr<uint16_t>(y + 2);
+
+        for (int x = 2; x < w - 2; ++x) {
+            const int v = row0[x];
+            const int s0 = rowM2[x];
+            const int s1 = rowP2[x];
+            const int s2 = row0[x - 2];
+            const int s3 = row0[x + 2];
+
+            const int sMax = std::max(std::max(s0, s1), std::max(s2, s3));
+            const int sMin = std::min(std::min(s0, s1), std::min(s2, s3));
+
+            // Fast path: 99.9% of pixels fall inside or near same-color neighbors
+            if (v <= sMax + 450 && v + 900 >= sMin) {
+                continue;
+            }
+
+            // Middle-two average (robust median of 4 same-color neighbors)
+            const int sMed = (s0 + s1 + s2 + s3 - sMax - sMin) / 2;
+
+            if (v > sMax + 450) {
+                const int spike = v - sMed;
+                const int localSpread = std::max(sMax - sMed, 150);
+                if (spike > 3 * localSpread) {
+                    // Verify immediate cross-color neighbors are NOT also elevated (real star check)
+                    const int cHCenter = (static_cast<int>(row0[x - 1]) + static_cast<int>(row0[x + 1])) / 2;
+                    const int cHRef = (
+                        static_cast<int>(rowM2[x - 1]) + static_cast<int>(rowP2[x - 1]) +
+                        static_cast<int>(rowM2[x + 1]) + static_cast<int>(rowP2[x + 1])
+                    ) / 4;
+                    const int excessH = std::max(0, cHCenter - cHRef);
+
+                    const int cVCenter = (static_cast<int>(rowM1[x]) + static_cast<int>(rowP1[x])) / 2;
+                    const int cVRef = (
+                        static_cast<int>(rowM1[x - 2]) + static_cast<int>(rowM1[x + 2]) +
+                        static_cast<int>(rowP1[x - 2]) + static_cast<int>(rowP1[x + 2])
+                    ) / 4;
+                    const int excessV = std::max(0, cVCenter - cVRef);
+
+                    const int crossExcess = std::max(excessH, excessV);
+                    // Only replace if adjacent photodiodes show negligible optical PSF spill
+                    if (crossExcess * 10 < spike) {
+                        patches.push_back(Patch{y, x, static_cast<uint16_t>(std::clamp(sMed, 0, 65535))});
+                    }
+                }
+            } else if (v + 900 < sMin) {
+                // Isolated stuck/dead dark pixel
+                const int drop = sMed - v;
+                if (drop > 3 * std::max(sMax - sMin, 200)) {
+                    patches.push_back(Patch{y, x, static_cast<uint16_t>(std::clamp(sMed, 0, 65535))});
+                }
+            }
+        }
+    }
+
+    for (const auto& p : patches) {
+        bayer16.at<uint16_t>(p.y, p.x) = p.replacement;
+    }
+
+    if (!patches.empty()) {
+        LOGI("Filtered %zu Bayer hot/dead pixels prior to demosaicing", patches.size());
+    }
+}
+
+} // namespace
 
 bool saveRaw16Buffer(
     const uint8_t* data,
@@ -64,7 +200,8 @@ cv::Mat loadAndDemosaicRaw16(
     int height,
     int cfaPattern,
     const float blackLevel[4],
-    float whiteLevel
+    float whiteLevel,
+    const LensShadingGrid& shading
 ) {
     if (width <= 0 || height <= 0) {
         return {};
@@ -86,45 +223,105 @@ cv::Mat loadAndDemosaicRaw16(
         return {};
     }
 
-    // Black-level subtraction & scaling to full 16-bit range before Bayer demosaicing.
-    const float bl00 = blackLevel[0];
-    const float bl01 = blackLevel[1];
-    const float bl10 = blackLevel[2];
-    const float bl11 = blackLevel[3];
-    const float denomBase = std::max(1.0f, whiteLevel);
-
-    for (int y = 0; y < height; ++y) {
-        uint16_t* row = raw16.ptr<uint16_t>(y);
-        const float blEvenCol = ((y & 1) == 0) ? bl00 : bl10;
-        const float blOddCol = ((y & 1) == 0) ? bl01 : bl11;
-        const float scaleEven = 65535.0f / std::max(1.0f, denomBase - blEvenCol);
-        const float scaleOdd = 65535.0f / std::max(1.0f, denomBase - blOddCol);
-
-        int x = 0;
-        for (; x + 1 < width; x += 2) {
-            const float v0 = (static_cast<float>(row[x]) - blEvenCol) * scaleEven;
-            const float v1 = (static_cast<float>(row[x + 1]) - blOddCol) * scaleOdd;
-            row[x] = static_cast<uint16_t>(std::clamp(v0, 0.0f, 65535.0f));
-            row[x + 1] = static_cast<uint16_t>(std::clamp(v1, 0.0f, 65535.0f));
-        }
-        if (x < width) {
-            const float v0 = (static_cast<float>(row[x]) - blEvenCol) * scaleEven;
-            row[x] = static_cast<uint16_t>(std::clamp(v0, 0.0f, 65535.0f));
+    // Sanity-check actual RAW bit depth vs metadata whiteLevel to protect against HALs
+    // reporting 10-bit whiteLevel (1023) while outputting 12/14/16-bit packed samples.
+    uint16_t sampledMax = 0;
+    uint16_t sampledMin = 65535;
+    for (int y = 0; y < height; y += 4) {
+        const uint16_t* row = raw16.ptr<uint16_t>(y);
+        for (int x = 0; x < width; x += 4) {
+            const uint16_t v = row[x];
+            if (v > sampledMax) sampledMax = v;
+            if (v < sampledMin) sampledMin = v;
         }
     }
 
-    // Android CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT mapping:
-    // 0: RGGB -> OpenCV COLOR_BayerBG2BGR
-    // 1: GRBG -> OpenCV COLOR_BayerGB2BGR
-    // 2: GBRG -> OpenCV COLOR_BayerGR2BGR
-    // 3: BGGR -> OpenCV COLOR_BayerRG2BGR
-    int bayerCode = cv::COLOR_BayerBG2BGR;
+    float effectiveWhite = std::max(255.0f, whiteLevel);
+    float bl[4] = {blackLevel[0], blackLevel[1], blackLevel[2], blackLevel[3]};
+
+    if (static_cast<float>(sampledMax) > effectiveWhite * 1.15f) {
+        const float prevWhite = effectiveWhite;
+        if (sampledMax <= 4095) {
+            effectiveWhite = 4095.0f;
+        } else if (sampledMax <= 16383) {
+            effectiveWhite = 16383.0f;
+        } else {
+            effectiveWhite = 65535.0f;
+        }
+        const float ratio = (effectiveWhite + 1.0f) / (prevWhite + 1.0f);
+        // Scale black level only if the actual dark floor also shifted upward proportionally
+        const float maxBl = std::max(std::max(bl[0], bl[1]), std::max(bl[2], bl[3]));
+        if (maxBl > 0.0f && static_cast<float>(sampledMin) >= maxBl * ratio * 0.65f) {
+            for (int c = 0; c < 4; ++c) bl[c] *= ratio;
+        }
+        LOGW("RAW bit-depth mismatch: sampledMax=%u > whiteLevel=%.0f; auto-upgraded whiteLevel to %.0f",
+             static_cast<unsigned>(sampledMax), prevWhite, effectiveWhite);
+    }
+
+    // Black-level subtraction + Lens Shading flat-fielding + pedestal-preserving scale into 16-bit.
+    // Signal range [0, 1] maps to [kRawPedestalU16, 65535], keeping negative read noise unclipped.
+    const float usableRangeU16 = 65535.0f - kRawPedestalU16;
+    const bool useShading = shading.valid();
+    const float gxScale = useShading ? (static_cast<float>(shading.cols - 1) / std::max(1, width - 1)) : 0.0f;
+    const float gyScale = useShading ? (static_cast<float>(shading.rows - 1) / std::max(1, height - 1)) : 0.0f;
+
+    for (int y = 0; y < height; ++y) {
+        uint16_t* row = raw16.ptr<uint16_t>(y);
+        const int yPar = y & 1;
+        const float blEven = (yPar == 0) ? bl[0] : bl[2];
+        const float blOdd  = (yPar == 0) ? bl[1] : bl[3];
+        const float invSpanEven = usableRangeU16 / std::max(1.0f, effectiveWhite - blEven);
+        const float invSpanOdd  = usableRangeU16 / std::max(1.0f, effectiveWhite - blOdd);
+
+        if (!useShading) {
+            int x = 0;
+            for (; x + 1 < width; x += 2) {
+                const float v0 = (static_cast<float>(row[x]) - blEven) * invSpanEven + kRawPedestalU16;
+                const float v1 = (static_cast<float>(row[x + 1]) - blOdd) * invSpanOdd + kRawPedestalU16;
+                row[x]     = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
+                row[x + 1] = static_cast<uint16_t>(std::clamp(v1 + 0.5f, 0.0f, 65535.0f));
+            }
+            if (x < width) {
+                const float v0 = (static_cast<float>(row[x]) - blEven) * invSpanEven + kRawPedestalU16;
+                row[x] = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
+            }
+        } else {
+            const float gy = static_cast<float>(y) * gyScale;
+            const int chEven = shadingChannelIndex(cfaPattern, yPar, 0);
+            const int chOdd  = shadingChannelIndex(cfaPattern, yPar, 1);
+
+            int x = 0;
+            for (; x + 1 < width; x += 2) {
+                const float g0 = sampleShadingGain(shading, static_cast<float>(x) * gxScale, gy, chEven);
+                const float g1 = sampleShadingGain(shading, static_cast<float>(x + 1) * gxScale, gy, chOdd);
+                const float v0 = (static_cast<float>(row[x]) - blEven) * invSpanEven * g0 + kRawPedestalU16;
+                const float v1 = (static_cast<float>(row[x + 1]) - blOdd) * invSpanOdd * g1 + kRawPedestalU16;
+                row[x]     = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
+                row[x + 1] = static_cast<uint16_t>(std::clamp(v1 + 0.5f, 0.0f, 65535.0f));
+            }
+            if (x < width) {
+                const float g0 = sampleShadingGain(shading, static_cast<float>(x) * gxScale, gy, chEven);
+                const float v0 = (static_cast<float>(row[x]) - blEven) * invSpanEven * g0 + kRawPedestalU16;
+                row[x] = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
+            }
+        }
+    }
+
+    // Remove isolated hot/dead pixels before Bayer demosaicing so they never turn into 3x3 fake stars
+    removeBayerHotPixels(raw16);
+
+    // Edge-Aware Bayer demosaicing (verified for OpenCV 4.10 on CV_16UC1):
+    //   0: RGGB -> COLOR_BayerBG2BGR_EA
+    //   1: GRBG -> COLOR_BayerGB2BGR_EA
+    //   2: GBRG -> COLOR_BayerGR2BGR_EA
+    //   3: BGGR -> COLOR_BayerRG2BGR_EA
+    int bayerCode = cv::COLOR_BayerBG2BGR_EA;
     switch (cfaPattern) {
-        case 0: bayerCode = cv::COLOR_BayerBG2BGR; break;
-        case 1: bayerCode = cv::COLOR_BayerGB2BGR; break;
-        case 2: bayerCode = cv::COLOR_BayerGR2BGR; break;
-        case 3: bayerCode = cv::COLOR_BayerRG2BGR; break;
-        default: bayerCode = cv::COLOR_BayerBG2BGR; break;
+        case 0: bayerCode = cv::COLOR_BayerBG2BGR_EA; break;
+        case 1: bayerCode = cv::COLOR_BayerGB2BGR_EA; break;
+        case 2: bayerCode = cv::COLOR_BayerGR2BGR_EA; break;
+        case 3: bayerCode = cv::COLOR_BayerRG2BGR_EA; break;
+        default: bayerCode = cv::COLOR_BayerBG2BGR_EA; break;
     }
 
     cv::Mat bgr16;
@@ -134,6 +331,57 @@ cv::Mat loadAndDemosaicRaw16(
     cv::Mat linearBgr32f;
     bgr16.convertTo(linearBgr32f, CV_32FC3, 1.0 / 65535.0);
     return linearBgr32f;
+}
+
+void finalizeLinearColorSpace(
+    cv::Mat& bgr32f,
+    const cv::Mat& validMask,
+    const float wbGainsRgb[3],
+    const float colorMatrixRgb[9]
+) {
+    if (bgr32f.empty()) return;
+
+    const float wbR = std::clamp(wbGainsRgb[0], 0.5f, 5.0f);
+    const float wbG = std::clamp(wbGainsRgb[1], 0.5f, 5.0f);
+    const float wbB = std::clamp(wbGainsRgb[2], 0.5f, 5.0f);
+
+    const float m00 = colorMatrixRgb[0], m01 = colorMatrixRgb[1], m02 = colorMatrixRgb[2];
+    const float m10 = colorMatrixRgb[3], m11 = colorMatrixRgb[4], m12 = colorMatrixRgb[5];
+    const float m20 = colorMatrixRgb[6], m21 = colorMatrixRgb[7], m22 = colorMatrixRgb[8];
+
+    const float invRange = 1.0f / (1.0f - kRawPedestal);
+    const bool hasMask = !validMask.empty() && validMask.rows == bgr32f.rows && validMask.cols == bgr32f.cols;
+
+    for (int y = 0; y < bgr32f.rows; ++y) {
+        cv::Vec3f* row = bgr32f.ptr<cv::Vec3f>(y);
+        const uint8_t* mRow = hasMask ? validMask.ptr<uint8_t>(y) : nullptr;
+
+        for (int x = 0; x < bgr32f.cols; ++x) {
+            if (mRow && mRow[x] == 0) {
+                row[x] = cv::Vec3f(0.0f, 0.0f, 0.0f);
+                continue;
+            }
+
+            // 1. Subtract negative-noise pedestal and rescale to [0, 1] camera linear light
+            const float camB = std::max(0.0f, (row[x][0] - kRawPedestal) * invRange);
+            const float camG = std::max(0.0f, (row[x][1] - kRawPedestal) * invRange);
+            const float camR = std::max(0.0f, (row[x][2] - kRawPedestal) * invRange);
+
+            // 2. Highlight-safe White Balance (min gain = 1.0 -> clamping at 1.0 keeps saturated stars pure white)
+            const float rWb = std::min(camR * wbR, 1.0f);
+            const float gWb = std::min(camG * wbG, 1.0f);
+            const float bWb = std::min(camB * wbB, 1.0f);
+
+            // 3. Camera RGB -> Linear sRGB via 3x3 DNG color calibration matrix
+            const float linR = m00 * rWb + m01 * gWb + m02 * bWb;
+            const float linG = m10 * rWb + m11 * gWb + m12 * bWb;
+            const float linB = m20 * rWb + m21 * gWb + m22 * bWb;
+
+            row[x][0] = std::clamp(linB, 0.0f, 1.0f);
+            row[x][1] = std::clamp(linG, 0.0f, 1.0f);
+            row[x][2] = std::clamp(linR, 0.0f, 1.0f);
+        }
+    }
 }
 
 } // namespace astro

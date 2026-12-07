@@ -14,14 +14,14 @@ struct StarCentroid {
 
 /**
  * Detects point-source stars on a linear CV_32FC3 (BGR) image using
- * morphological background subtraction, MAD noise threshold, and
- * circularity filtering. Sorted descending by flux.
+ * morphological background subtraction, mild noise pre-smoothing,
+ * MAD noise threshold, and circularity filtering. Sorted descending by flux.
  */
 std::vector<StarCentroid> detectStars(const cv::Mat& linearBgr32f, int maxStars = 80);
 
 /**
- * Computes a 3x3 homography mapping srcStars -> dstStars using scale/rotation-invariant
- * triangle asterism matching followed by RANSAC (with partial affine fallback).
+ * Computes a 3x3 transform mapping srcStars -> dstStars using scale/rotation-invariant
+ * triangle asterism matching followed by RANSAC similarity (preferred) or bounded homography.
  */
 bool computeHomographyTriangleRansac(
     const std::vector<StarCentroid>& srcStars,
@@ -30,6 +30,24 @@ bool computeHomographyTriangleRansac(
     int imageHeight,
     cv::Mat& outH,
     int& outInliers
+);
+
+/**
+ * Prepares a compact (~512px max side) CV_32FC1 luminance proxy for fallback
+ * phase-correlation alignment on non-starfield targets (e.g. Moon, twilight, test scenes).
+ */
+cv::Mat buildAlignmentProxy(const cv::Mat& linearBgr32f);
+
+/**
+ * Fallback translation alignment via Hann-windowed phase correlation verified with ZNCC.
+ * Returns true only when the shift is small (< 5% of frame) and ZNCC >= 0.72.
+ */
+bool computeTranslationFallback(
+    const cv::Mat& srcProxy32f,
+    const cv::Mat& dstProxy32f,
+    int fullWidth,
+    int fullHeight,
+    cv::Mat& outH
 );
 
 } // namespace astro

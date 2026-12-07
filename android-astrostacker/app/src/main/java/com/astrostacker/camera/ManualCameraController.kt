@@ -12,36 +12,51 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Range
 import android.view.Surface
 import com.astrostacker.data.model.CameraCapabilitiesInfo
 import com.astrostacker.data.model.CaptureSettings
+import com.astrostacker.data.model.LiveCameraFeedback
 import com.astrostacker.nativebridge.NativeStackerBridge
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToLong
 
 data class RawFrameCaptureResult(
     val rawFilePath: String,
+    val width: Int,
+    val height: Int,
     val focalLengthMm: Float,
     val aperture: Float,
     val exposureNs: Long,
     val iso: Int,
-    val sensorTimestampNs: Long
+    val sensorTimestampNs: Long,
+    val blackLevel: FloatArray,
+    val whiteLevel: Float,
+    val lensShadingMap: FloatArray?,
+    val lensShadingCols: Int,
+    val lensShadingRows: Int
 )
 
 class ManualCameraController(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val captureMutex = Mutex()
+
+    private val _liveFeedback = MutableStateFlow(LiveCameraFeedback())
+    val liveFeedback: StateFlow<LiveCameraFeedback> = _liveFeedback.asStateFlow()
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -52,6 +67,8 @@ class ManualCameraController(context: Context) {
     private var activeArraySize: Rect? = null
     private var capabilities: CameraCapabilitiesInfo? = null
     private var currentSettings: CaptureSettings = CaptureSettings()
+    @Volatile
+    private var isSequenceActive: Boolean = false
 
     private class PendingRawFrame(
         val outputPath: String,
@@ -59,12 +76,35 @@ class ManualCameraController(context: Context) {
     ) {
         var result: TotalCaptureResult? = null
         var imageSaved: Boolean = false
+        var imageWidth: Int = 0
+        var imageHeight: Int = 0
         var imageTimestamp: Long? = null
     }
 
-    private val pendingByTimestamp = ConcurrentHashMap<Long, PendingRawFrame>()
     @Volatile
     private var activeCapture: PendingRawFrame? = null
+
+    private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            if (isSequenceActive) return
+            val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
+            val hasDynBl = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL) != null
+            val hasShading = result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP) != null
+            _liveFeedback.value = LiveCameraFeedback(
+                actualExposureNs = exp,
+                actualIso = iso,
+                actualFocusDistance = focus,
+                hasDynamicBlackLevel = hasDynBl,
+                hasLensShadingMap = hasShading
+            )
+        }
+    }
 
     @SuppressLint("MissingPermission")
     suspend fun openCamera(
@@ -99,10 +139,11 @@ class ManualCameraController(context: Context) {
             try {
                 val ts = img.timestamp
                 val plane = img.planes[0]
-                val pending = pendingByTimestamp[ts] ?: activeCapture
-                if (pending != null) {
+                val pending = activeCapture
+                if (pending != null && !pending.imageSaved && !pending.deferred.isCompleted) {
+                    val buf = plane.buffer.slice()
                     val saved = NativeStackerBridge.nativeSaveRawFrame(
-                        plane.buffer,
+                        buf,
                         img.width,
                         img.height,
                         plane.rowStride,
@@ -110,13 +151,14 @@ class ManualCameraController(context: Context) {
                     )
                     if (!saved) {
                         pending.deferred.completeExceptionally(
-                            IllegalStateException("Failed saving RAW buffer to ${pending.outputPath}")
+                            IllegalStateException("Falha ao gravar buffer RAW em ${pending.outputPath}")
                         )
                     } else {
                         pending.imageTimestamp = ts
+                        pending.imageWidth = img.width
+                        pending.imageHeight = img.height
                         pending.imageSaved = true
-                        pendingByTimestamp[ts] = pending
-                        tryCompletePending(ts, pending)
+                        tryCompletePending(pending)
                     }
                 }
             } finally {
@@ -134,14 +176,14 @@ class ManualCameraController(context: Context) {
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
                     if (cont.isActive) {
-                        cont.resumeWithException(IllegalStateException("Camera disconnected"))
+                        cont.resumeWithException(IllegalStateException("Câmera desconectada"))
                     }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
                     if (cont.isActive) {
-                        cont.resumeWithException(IllegalStateException("Camera open error: $error"))
+                        cont.resumeWithException(IllegalStateException("Erro ao abrir câmera: $error"))
                     }
                 }
             }, handler)
@@ -159,7 +201,7 @@ class ManualCameraController(context: Context) {
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
                         if (cont.isActive) {
-                            cont.resumeWithException(IllegalStateException("CaptureSession configure failed"))
+                            cont.resumeWithException(IllegalStateException("Falha ao configurar CaptureSession"))
                         }
                     }
                 },
@@ -172,6 +214,7 @@ class ManualCameraController(context: Context) {
 
     fun updatePreview(settings: CaptureSettings) {
         currentSettings = settings
+        if (isSequenceActive) return
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val surface = previewSurface ?: return
@@ -182,24 +225,50 @@ class ManualCameraController(context: Context) {
                 addTarget(surface)
                 applyManualControls(this, caps, settings, isPreview = true)
             }
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
+            session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
         } catch (_: Exception) {
         }
     }
 
+    /**
+     * Pauses the repeating viewfinder stream before a multi-frame RAW capture sequence so
+     * preview exposure/gain requests cannot contend with or override manual RAW frames.
+     */
+    fun pausePreviewForCapture() {
+        isSequenceActive = true
+        try {
+            captureSession?.stopRepeating()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun resumePreviewAfterCapture(settings: CaptureSettings) {
+        isSequenceActive = false
+        updatePreview(settings)
+    }
+
     suspend fun captureSingleRawFrame(outputFile: File, settings: CaptureSettings): RawFrameCaptureResult =
         captureMutex.withLock {
-            val device = cameraDevice ?: throw IllegalStateException("Camera not opened")
-            val session = captureSession ?: throw IllegalStateException("CaptureSession not active")
-            val reader = imageReader ?: throw IllegalStateException("ImageReader not active")
-            val caps = capabilities ?: throw IllegalStateException("Capabilities missing")
-            val handler = cameraHandler ?: throw IllegalStateException("Camera handler missing")
+            val device = cameraDevice ?: throw IllegalStateException("Câmera não está aberta")
+            val session = captureSession ?: throw IllegalStateException("CaptureSession inativa")
+            val reader = imageReader ?: throw IllegalStateException("ImageReader inativo")
+            val caps = capabilities ?: throw IllegalStateException("Capacidades da câmera ausentes")
+            val handler = cameraHandler ?: throw IllegalStateException("Handler da câmera ausente")
+
+            // Drain any stale RAW image before queuing the next capture
+            runCatching {
+                while (true) {
+                    val stale = reader.acquireNextImage() ?: break
+                    stale.close()
+                }
+            }
 
             val pending = PendingRawFrame(outputFile.absolutePath)
             activeCapture = pending
 
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
+                // Keep preview surface updated with each captured frame only if session stays happy
                 previewSurface?.let { addTarget(it) }
                 applyManualControls(this, caps, settings, isPreview = false)
             }
@@ -212,12 +281,8 @@ class ManualCameraController(context: Context) {
                         request: CaptureRequest,
                         result: TotalCaptureResult
                     ) {
-                        val ts = result.get(CaptureResultKeyCompat.SENSOR_TIMESTAMP)
-                            ?: pending.imageTimestamp
-                            ?: System.nanoTime()
                         pending.result = result
-                        pendingByTimestamp[ts] = pending
-                        tryCompletePending(ts, pending)
+                        tryCompletePending(pending)
                     }
 
                     override fun onCaptureFailed(
@@ -227,7 +292,7 @@ class ManualCameraController(context: Context) {
                     ) {
                         activeCapture = null
                         pending.deferred.completeExceptionally(
-                            IllegalStateException("RAW capture failed: reason=${failure.reason}")
+                            IllegalStateException("Falha na captura RAW: reason=${failure.reason}")
                         )
                     }
                 },
@@ -241,30 +306,80 @@ class ManualCameraController(context: Context) {
             }
         }
 
-    private fun tryCompletePending(ts: Long, pending: PendingRawFrame) {
+    private fun tryCompletePending(pending: PendingRawFrame) {
         val result = pending.result
         if (pending.imageSaved && result != null && !pending.deferred.isCompleted) {
-            pendingByTimestamp.remove(ts)
             val caps = capabilities
-            val focal = result.get(android.hardware.camera2.CaptureResult.LENS_FOCAL_LENGTH)
+            val focal = result.get(CaptureResult.LENS_FOCAL_LENGTH)
                 ?: caps?.focalLengthMm
                 ?: 5.0f
-            val aperture = result.get(android.hardware.camera2.CaptureResult.LENS_APERTURE)
+            val aperture = result.get(CaptureResult.LENS_APERTURE)
                 ?: caps?.aperture
                 ?: 1.8f
-            val expNs = result.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)
+            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                 ?: (currentSettings.exposureSeconds * 1_000_000_000.0).roundToLong()
-            val iso = result.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
                 ?: currentSettings.iso
+            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+                ?: pending.imageTimestamp
+                ?: System.nanoTime()
+
+            // Prefer dynamic per-frame black/white level when the HAL supplies them
+            val dynBl = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+            val blackLevel = if (dynBl != null && dynBl.size >= 4 && dynBl.all { it.isFinite() && it >= 0f }) {
+                floatArrayOf(dynBl[0], dynBl[1], dynBl[2], dynBl[3])
+            } else {
+                caps?.blackLevel?.copyOf() ?: floatArrayOf(0f, 0f, 0f, 0f)
+            }
+
+            val dynWl = result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
+            val whiteLevel = if (dynWl != null && dynWl > 0) {
+                dynWl.toFloat()
+            } else {
+                caps?.whiteLevel ?: 1023f
+            }
+
+            // Hardware Lens Shading Correction Map (flat-field for vignetting + color shading)
+            val shadingMapObj = result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
+            var shadingArr: FloatArray? = null
+            var shadingCols = 0
+            var shadingRows = 0
+            if (shadingMapObj != null && shadingMapObj.columnCount > 1 && shadingMapObj.rowCount > 1) {
+                val arr = FloatArray(shadingMapObj.gainFactorCount)
+                shadingMapObj.copyGainFactors(arr, 0)
+                if (arr.all { it.isFinite() && it > 0.1f && it < 16.0f }) {
+                    shadingArr = arr
+                    shadingCols = shadingMapObj.columnCount
+                    shadingRows = shadingMapObj.rowCount
+                }
+            }
+
+            val finalWidth = if (pending.imageWidth > 0) pending.imageWidth else (caps?.rawSize?.width ?: 0)
+            val finalHeight = if (pending.imageHeight > 0) pending.imageHeight else (caps?.rawSize?.height ?: 0)
+
+            _liveFeedback.value = LiveCameraFeedback(
+                actualExposureNs = expNs,
+                actualIso = iso,
+                actualFocusDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: currentSettings.focusDistance,
+                hasDynamicBlackLevel = dynBl != null,
+                hasLensShadingMap = shadingArr != null
+            )
 
             pending.deferred.complete(
                 RawFrameCaptureResult(
                     rawFilePath = pending.outputPath,
+                    width = finalWidth,
+                    height = finalHeight,
                     focalLengthMm = focal,
                     aperture = aperture,
                     exposureNs = expNs,
                     iso = iso,
-                    sensorTimestampNs = ts
+                    sensorTimestampNs = ts,
+                    blackLevel = blackLevel,
+                    whiteLevel = whiteLevel,
+                    lensShadingMap = shadingArr,
+                    lensShadingCols = shadingCols,
+                    lensShadingRows = shadingRows
                 )
             )
         }
@@ -276,28 +391,111 @@ class ManualCameraController(context: Context) {
         settings: CaptureSettings,
         isPreview: Boolean
     ) {
-        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_OFF)
-        builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+        // Keep CONTROL_MODE_AUTO so ISP metadata (lens shading map, neutral point, viewfinder color)
+        // stays valid while AE_MODE_OFF & AF_MODE_OFF enforce strict manual exposure, ISO, and focus.
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_DISABLED)
         builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
 
-        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
-        builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
-        builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_OFF)
-
-        // Cap live viewfinder preview frame exposure to <= 1.0s so focus assist stays responsive
-        val requestedExpNs = (settings.exposureSeconds * 1_000_000_000.0).roundToLong()
-        val expNs = if (isPreview) {
-            requestedExpNs.coerceIn(caps.exposureRangeNs.first, minOf(1_000_000_000L, caps.exposureRangeNs.last))
-        } else {
-            requestedExpNs.coerceIn(caps.exposureRangeNs.first, caps.exposureRangeNs.last)
+        // Never allow ZSL to substitute cached/auto-gain preview frames for manual RAW captures!
+        if (!isPreview) {
+            runCatching {
+                builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, false)
+            }
         }
-        val iso = settings.iso.coerceIn(caps.isoRange.first, caps.isoRange.last)
-        val focusDist = settings.focusDistance.coerceIn(0.0f, caps.minFocusDistance)
 
-        builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
-        builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+        // Disable digital post-RAW sensitivity boost (100 = 1.0x gain) so preview matches real ISO
+        caps.postRawBoostRange?.let { boostRange ->
+            val neutralBoost = 100.coerceIn(boostRange.first, boostRange.last)
+            runCatching {
+                builder.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, neutralBoost)
+            }
+        }
+
+        // Request hardware lens shading correction map for flat-fielding RAW frames
+        if (caps.supportsLensShadingMap) {
+            builder.set(
+                CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON
+            )
+        }
+
+        // Disable OIS and video stabilization so tripod exposures do not drift/smear stars
+        if (caps.supportsOisOff) {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            )
+        }
+        builder.set(
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+            CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        )
+
+        // Keep AWB automatic for the YUV viewfinder; RAW pixels are calibrated deterministically
+        // in C++ using the sensor's factory Daylight D65 DNG color matrix.
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+
+        // Let hardware mask defective hot pixels when supported; RAW pipeline also applies Bayer cosmetic filter
+        when {
+            caps.supportsHotPixelHighQuality ->
+                builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+            caps.supportsHotPixelFast ->
+                builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_FAST)
+        }
+
+        if (!isPreview) {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
+            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+        } else {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+        }
+
+        val focusDist = settings.focusDistance.coerceIn(0.0f, caps.minFocusDistance)
         builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist)
+
+        // Optional Auto-Framing mode applies ONLY to the live viewfinder (never to RAW capture)
+        if (isPreview && settings.previewAutoExposure) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+
+            // Use lowest-minimum FPS range so HAL never caps manual shutter to 1/30s
+            caps.lowestFpsRange?.let { fps ->
+                runCatching {
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps.first, fps.last))
+                }
+            }
+
+            val requestedExpNs = (settings.exposureSeconds.toDouble() * 1_000_000_000.0).roundToLong()
+            val maxAllowedExpNs = if (settings.allowExtendedExposure) {
+                maxOf(caps.exposureRangeNs.last, 10_000_000_000L)
+            } else {
+                caps.exposureRangeNs.last
+            }
+            val expNs = if (isPreview) {
+                // Cap live preview shutter to 0.5s so viewfinder stays >= 2 FPS for smooth focusing
+                requestedExpNs.coerceIn(
+                    caps.exposureRangeNs.first,
+                    minOf(500_000_000L, maxAllowedExpNs)
+                )
+            } else {
+                requestedExpNs.coerceIn(caps.exposureRangeNs.first, maxAllowedExpNs)
+            }
+
+            val iso = settings.iso.coerceIn(caps.isoRange.first, caps.isoRange.last)
+            val maxFrameDur = if (settings.allowExtendedExposure) {
+                maxOf(caps.maxFrameDurationNs, expNs)
+            } else {
+                caps.maxFrameDurationNs
+            }
+            val frameDurationNs = maxOf(expNs, 33_333_333L).coerceAtMost(maxFrameDur)
+
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs)
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+        }
 
         // Digital zoom crop region ONLY on preview for star focus magnification
         if (isPreview) {
@@ -320,7 +518,7 @@ class ManualCameraController(context: Context) {
     }
 
     fun close() {
-        pendingByTimestamp.clear()
+        isSequenceActive = false
         activeCapture = null
         try {
             captureSession?.close()
@@ -345,9 +543,5 @@ class ManualCameraController(context: Context) {
         cameraThread?.quitSafely()
         cameraThread = null
         cameraHandler = null
-    }
-
-    private object CaptureResultKeyCompat {
-        val SENSOR_TIMESTAMP = android.hardware.camera2.CaptureResult.SENSOR_TIMESTAMP
     }
 }

@@ -35,11 +35,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.astrostacker.data.model.CameraStops
 import com.astrostacker.data.model.CaptureSessionRecord
 import com.astrostacker.data.model.ConnectionTestResult
 import com.astrostacker.data.model.SyncConfig
@@ -154,6 +157,15 @@ fun SyncScreen(
         ) {
             items(sessions, key = { it.captureId }) { session ->
                 val isUploading = session.syncStatus == SyncStatus.UPLOADING
+                val context = LocalContext.current
+                val thumbRequest = remember(session.previewJpgPath, session.previewVersion) {
+                    val key = "${session.previewJpgPath}#${session.previewVersion}"
+                    ImageRequest.Builder(context)
+                        .data(File(session.previewJpgPath))
+                        .memoryCacheKey(key)
+                        .diskCacheKey(key)
+                        .build()
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     modifier = Modifier.fillMaxWidth()
@@ -165,7 +177,7 @@ fun SyncScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             AsyncImage(
-                                model = File(session.previewJpgPath),
+                                model = thumbRequest,
                                 contentDescription = "Miniatura da captura",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -188,9 +200,10 @@ fun SyncScreen(
                                 Text(
                                     text = String.format(
                                         Locale.US,
-                                        "%d frames • %.0fs • Az %.1f° Alt %.1f°",
+                                        "%d frames • %s • ISO %d • Az %.1f° Alt %.1f°",
                                         session.telemetry.stackInfo.frameCount,
-                                        session.telemetry.stackInfo.totalIntegrationSec,
+                                        CameraStops.formatExposure(session.telemetry.stackInfo.totalIntegrationSec.toFloat()),
+                                        session.telemetry.stackInfo.iso,
                                         session.telemetry.pointing.azimuthTrueDeg,
                                         session.telemetry.pointing.altitudeDeg
                                     ),

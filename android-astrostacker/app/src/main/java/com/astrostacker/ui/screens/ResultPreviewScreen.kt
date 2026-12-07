@@ -24,8 +24,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -39,12 +41,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.astrostacker.data.model.CameraStops
 import com.astrostacker.data.model.CaptureSessionRecord
+import com.astrostacker.data.model.StretchMode
 import com.astrostacker.data.model.SyncStatus
 import com.astrostacker.storage.LocalPackageExporter
 import java.io.File
@@ -53,6 +59,8 @@ import java.util.Locale
 @Composable
 fun ResultPreviewScreen(
     session: CaptureSessionRecord?,
+    isRestretching: Boolean,
+    onRestretch: (String, StretchMode) -> Unit,
     onExportLocal: (String) -> Unit,
     onSaveToGallery: (String) -> Unit,
     onUploadSession: (String) -> Unit,
@@ -75,6 +83,7 @@ fun ResultPreviewScreen(
 
     var showDeleteConfirm by remember(session.captureId) { mutableStateOf(false) }
     val isUploading = session.syncStatus == SyncStatus.UPLOADING
+    val context = LocalContext.current
 
     if (showDeleteConfirm) {
         AlertDialog(
@@ -105,6 +114,16 @@ fun ResultPreviewScreen(
     }
 
     val t = session.telemetry
+    val imageRequest = remember(session.previewJpgPath, session.previewVersion) {
+        val cacheKey = "${session.previewJpgPath}#${session.previewVersion}"
+        ImageRequest.Builder(context)
+            .data(File(session.previewJpgPath))
+            .memoryCacheKey(cacheKey)
+            .diskCacheKey(cacheKey)
+            .crossfade(false)
+            .build()
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -119,7 +138,7 @@ fun ResultPreviewScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Preview Auto-Stretch (Asinh)",
+                text = "Preview RAW (${session.stretchMode.label})",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onBackground
             )
@@ -136,15 +155,52 @@ fun ResultPreviewScreen(
         }
 
         AsyncImage(
-            model = File(session.previewJpgPath),
+            model = imageRequest,
             contentDescription = "Stretched Astro Preview",
             contentScale = ContentScale.Fit,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(300.dp)
+                .height(320.dp)
                 .clip(RoundedCornerShape(10.dp))
                 .background(MaterialTheme.colorScheme.surface)
         )
+
+        // Interactive non-destructive re-stretch controls from 16-bit linear TIFF
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Revelação do TIFF 16-bit (sem perda):",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StretchMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = session.stretchMode == mode,
+                            onClick = { onRestretch(session.captureId, mode) },
+                            enabled = !isRestretching && !isUploading,
+                            label = { Text(mode.label, fontSize = 11.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Text(
+                    text = session.stretchMode.description,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (isRestretching) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+        }
 
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -172,12 +228,15 @@ fun ResultPreviewScreen(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp
                 )
+                val singleExpLabel = CameraStops.formatExposure(t.stackInfo.singleExposureSec.toFloat())
+                val totalExpLabel = CameraStops.formatExposure(t.stackInfo.totalIntegrationSec.toFloat())
+                val skippedSuffix = if (session.skippedFrames > 0) " (${session.skippedFrames} descartados)" else ""
                 Text(
                     text = String.format(
                         Locale.US,
-                        "Empilhamento: %d frames × %.1fs = %.1fs @ ISO %d (κ=%.1f)",
-                        t.stackInfo.frameCount, t.stackInfo.singleExposureSec,
-                        t.stackInfo.totalIntegrationSec, t.stackInfo.iso, t.stackInfo.sigmaKappa
+                        "Empilhamento: %d frames × %s = %s @ ISO %d (κ=%.1f)%s",
+                        t.stackInfo.frameCount, singleExpLabel, totalExpLabel,
+                        t.stackInfo.iso, t.stackInfo.sigmaKappa, skippedSuffix
                     ),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp
