@@ -1038,17 +1038,33 @@ class _OpenCLRuntime:
         self._load_and_init()
 
     @staticmethod
-    def _load_library() -> Any:
+    def _library_candidates() -> List[str]:
+        env_dll = os.environ.get("ASTRO_OPENCL_DLL", "").strip()
+        if env_dll:
+            return [env_dll]
         if sys.platform == "win32":
-            return ctypes.WinDLL("OpenCL.dll")
+            is_64 = sys.maxsize > 2**32
+            direct_vendors = ["igdrcl64.dll"] if is_64 else ["igdrcl32.dll"]
+            return ["OpenCL.dll", *direct_vendors]
         if sys.platform == "darwin":
-            return ctypes.CDLL("/System/Library/Frameworks/OpenCL.framework/OpenCL")
-        for lib_name in ("libOpenCL.so.1", "libOpenCL.so"):
+            return ["/System/Library/Frameworks/OpenCL.framework/OpenCL"]
+        return ["libOpenCL.so.1", "libOpenCL.so"]
+
+    @staticmethod
+    def _load_library(lib_name: Optional[str] = None) -> Any:
+        names = [lib_name] if lib_name else _OpenCLRuntime._library_candidates()
+        last_exc: Optional[Exception] = None
+        for name in names:
             try:
-                return ctypes.CDLL(lib_name)
-            except OSError:
+                if sys.platform == "win32":
+                    return ctypes.WinDLL(name)
+                return ctypes.CDLL(name)
+            except OSError as exc:
+                last_exc = exc
                 continue
-        raise OpenCLRuntimeError("Biblioteca OpenCL do sistema não encontrada.")
+        raise OpenCLRuntimeError(
+            f"Biblioteca OpenCL do sistema não encontrada ({last_exc or 'sem candidatos'})."
+        )
 
     def _bind_functions(self, cl: Any) -> None:
         vp = ctypes.c_void_p
@@ -1139,29 +1155,28 @@ class _OpenCLRuntime:
             return ""
         return buf.value.decode("utf-8", errors="replace").strip()
 
-    def _load_and_init(self) -> None:
-        try:
-            cl = self._load_library()
-            self._bind_functions(cl)
-            self.lib = cl
-        except Exception as exc:
-            raise OpenCLRuntimeError(f"[load_opencl_dll] {exc}") from exc
-
+    def _probe_library(
+        self, cl: Any, lib_name: str
+    ) -> List[Tuple[float, Any, Any, Dict[str, Any], Tuple[int, int, int]]]:
         n_plats = ctypes.c_uint(0)
         try:
             err = cl.clGetPlatformIDs(0, None, ctypes.byref(n_plats))
         except Exception as exc:
-            raise OpenCLRuntimeError(f"[clGetPlatformIDs(count)] {exc}") from exc
+            self.probe_errors.append(f"[{lib_name}:clGetPlatformIDs(count)] {exc}")
+            return []
         if err != CL_SUCCESS or n_plats.value == 0:
-            raise OpenCLRuntimeError(f"Nenhuma plataforma OpenCL encontrada (err={err}).")
+            self.probe_errors.append(f"[{lib_name}] Nenhuma plataforma OpenCL encontrada (err={err}).")
+            return []
 
         plats = (ctypes.c_void_p * n_plats.value)()
         try:
             err = cl.clGetPlatformIDs(n_plats.value, plats, None)
         except Exception as exc:
-            raise OpenCLRuntimeError(f"[clGetPlatformIDs(list)] {exc}") from exc
+            self.probe_errors.append(f"[{lib_name}:clGetPlatformIDs(list)] {exc}")
+            return []
         if err != CL_SUCCESS:
-            raise OpenCLRuntimeError(f"clGetPlatformIDs falhou (err={err}).")
+            self.probe_errors.append(f"[{lib_name}] clGetPlatformIDs falhou (err={err}).")
+            return []
 
         device_filter = os.environ.get("ASTRO_OPENCL_DEVICE", "").strip().lower()
         candidates: List[Tuple[float, Any, Any, Dict[str, Any], Tuple[int, int, int]]] = []
@@ -1179,7 +1194,7 @@ class _OpenCLRuntime:
                 if cl.clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, n_devs.value, devs, None) != CL_SUCCESS:
                     continue
             except Exception as exc:
-                self.probe_errors.append(f"[clGetDeviceIDs @ {plat_name or f'platform#{pi}'}] {exc}")
+                self.probe_errors.append(f"[{lib_name}:clGetDeviceIDs @ {plat_name or f'platform#{pi}'}] {exc}")
                 continue
 
             for di in range(n_devs.value):
@@ -1214,7 +1229,7 @@ class _OpenCLRuntime:
                             )
                 except Exception as exc:
                     self.probe_errors.append(
-                        f"[clGetDeviceInfo @ {dev_name or f'dev#{di}'} ({plat_name or f'platform#{pi}'})] {exc}"
+                        f"[{lib_name}:clGetDeviceInfo @ {dev_name or f'dev#{di}'} ({plat_name or f'platform#{pi}'})] {exc}"
                     )
                     continue
 
@@ -1236,6 +1251,7 @@ class _OpenCLRuntime:
                     "host_unified_memory": bool(uma.value),
                     "software_renderer": is_sw,
                     "backend": "opencl",
+                    "icd_library": lib_name,
                 }
                 self.available_devices.append(info)
 
@@ -1253,22 +1269,37 @@ class _OpenCLRuntime:
                     score += 1000000.0
                 candidates.append((score, plat, dev, info, item_sizes))
 
-        if not candidates:
-            detail = f" Detalhes: {' | '.join(self.probe_errors)}" if self.probe_errors else ""
-            raise OpenCLRuntimeError(f"Nenhuma GPU OpenCL de hardware compatível encontrada.{detail}")
+        return candidates
 
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for _, plat, dev, info, item_sizes in candidates:
+    def _load_and_init(self) -> None:
+        lib_names = self._library_candidates()
+        for lib_name in lib_names:
             try:
-                self._init_candidate_device(cl, plat, dev, info, item_sizes)
-                return
+                cl = self._load_library(lib_name)
+                self._bind_functions(cl)
             except Exception as exc:
-                self.close()
-                self.probe_errors.append(
-                    f"{info.get('name', 'GPU')} ({info.get('platform_name', '?')}): {exc}"
-                )
+                self.probe_errors.append(f"[load:{lib_name}] {exc}")
+                continue
 
-        raise OpenCLRuntimeError(" | ".join(self.probe_errors) or "Falha ao inicializar GPU OpenCL.")
+            candidates = self._probe_library(cl, lib_name)
+            if not candidates:
+                continue
+
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            self.lib = cl
+            for _, plat, dev, info, item_sizes in candidates:
+                try:
+                    self._init_candidate_device(cl, plat, dev, info, item_sizes)
+                    return
+                except Exception as exc:
+                    self.close()
+                    self.probe_errors.append(
+                        f"{info.get('name', 'GPU')} ({info.get('platform_name', '?')} @ {lib_name}): {exc}"
+                    )
+            self.lib = None
+
+        detail = f" Detalhes: {' | '.join(self.probe_errors)}" if self.probe_errors else ""
+        raise OpenCLRuntimeError(f"Nenhuma GPU OpenCL de hardware compatível encontrada.{detail}")
 
     def _init_candidate_device(
         self,
