@@ -106,7 +106,9 @@ public class PythonEngineClient
     {
         try
         {
-            using var resp = await _http.GetAsync("/health", ct);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+            using var resp = await _http.GetAsync("/health", timeoutCts.Token);
             if (!resp.IsSuccessStatusCode) return (false, false, null, 0, null, null);
             var raw = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(raw);
@@ -174,11 +176,11 @@ public class PythonEngineClient
         }
     }
 
-    public async Task<Dictionary<string, string>?> GetPerceptualHashesAsync(CancellationToken ct = default)
+    public async Task<Dictionary<string, string>?> GetPixelHashesAsync(CancellationToken ct = default)
     {
         try
         {
-            using var resp = await _http.GetAsync("/captures/perceptual-hashes", ct);
+            using var resp = await _http.GetAsync("/captures/pixel-hashes", ct);
             if (!resp.IsSuccessStatusCode) return null;
             var raw = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(raw);
@@ -197,8 +199,46 @@ public class PythonEngineClient
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to fetch perceptual hashes from Python engine");
+            _logger.LogWarning(ex, "Failed to fetch pixel hashes from Python engine");
             return null;
+        }
+    }
+
+    public async Task<(bool Ok, int StatusCode, string? Error, JsonElement? Data)> UnifyMosaicAsync(
+        bool replaceOriginals,
+        string? unifiedCaptureId,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            using var resp = await _http.PostAsJsonAsync(
+                "/mosaic/unify",
+                new
+                {
+                    replace_originals = replaceOriginals,
+                    unified_capture_id = unifiedCaptureId
+                },
+                ct);
+            var raw = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                string? detail = null;
+                try
+                {
+                    using var errDoc = JsonDocument.Parse(raw);
+                    if (errDoc.RootElement.TryGetProperty("detail", out var dp))
+                        detail = dp.GetString();
+                }
+                catch { }
+                return (false, (int)resp.StatusCode, detail ?? $"Erro HTTP {(int)resp.StatusCode}", null);
+            }
+            var data = JsonSerializer.Deserialize<JsonElement>(raw);
+            return (true, (int)resp.StatusCode, null, data);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to unify mosaic on Python engine");
+            return (false, 503, "Motor científico Python offline ou indisponível.", null);
         }
     }
 

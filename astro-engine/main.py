@@ -7,6 +7,10 @@ Notifies C# ASP.NET Core backend via internal webhook & updates mosaic/tile arti
 
 from __future__ import annotations
 
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -18,6 +22,8 @@ import threading
 import time
 import traceback
 from typing import Any, Dict, List, Optional, Set
+import uuid
+import zlib
 
 from fastapi import FastAPI, HTTPException
 import httpx
@@ -452,6 +458,24 @@ def _reprocess_all_mosaic(job_id: int = 0) -> None:
             )
 
             cap_dir = config.CAPTURES_DIR / capture_id
+            unified_chunks_dir = cap_dir / "unified_chunks"
+            if unified_chunks_dir.is_dir() and any(unified_chunks_dir.glob("chunk_*_*.npz")):
+                try:
+                    dirty = mosaic_builder.add_unified_layer_to_mosaic(
+                        unified_chunks_dir,
+                        opacity=item["opacity"],
+                        is_visible=item["is_visible"],
+                        defer_finalize=True,
+                        chunks_dir=staging_chunks,
+                    )
+                    all_dirty.update(dirty)
+                    processed += 1
+                except Exception as cap_exc:
+                    skipped += 1
+                    print(f"[AstroEngine] Erro ao compor camada unificada {capture_id}: {cap_exc}")
+                    traceback.print_exc()
+                continue
+
             wcs_path = config.SOLVED_DIR / f"{capture_id}_wcs.json"
             if not wcs_path.exists() and item.get("wcs_json_path"):
                 alt_wcs = Path(item["wcs_json_path"])
@@ -554,10 +578,26 @@ def _reprocess_all_mosaic(job_id: int = 0) -> None:
         shutil.rmtree(staging_tiles, ignore_errors=True)
 
 
+def _decode_equirect_mask(wcs_data: Dict[str, Any]) -> Optional[np.ndarray]:
+    b64 = wcs_data.get("coverage_mask_b64")
+    mw = int(wcs_data.get("coverage_mask_w") or 0)
+    mh = int(wcs_data.get("coverage_mask_h") or 0)
+    if not b64 or mw <= 0 or mh <= 0:
+        return None
+    try:
+        raw = zlib.decompress(base64.b64decode(b64))
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        if arr.size != mw * mh:
+            return None
+        return arr.reshape((mh, mw)) > 0
+    except Exception:
+        return None
+
+
 def compute_capture_overlaps() -> Dict[str, Any]:
     """
     Computes exact spherical overlaps between all COMPLETED captures using their solved
-    TAN-SIP WCS transformations (immune to RA=0/360 wraparound and celestial pole distortion).
+    TAN-SIP WCS transformations (plus EQUIRECTANGULAR unified mosaic layers).
     """
     caps = _fetch_completed_captures_ordered()
     # Highest layerOrder first for display consistency
@@ -571,7 +611,62 @@ def compute_capture_overlaps() -> Dict[str, Any]:
         if not wcs_path.exists():
             continue
         try:
-            wcs = TanSipWcs.from_dict(json.loads(wcs_path.read_text(encoding="utf-8")))
+            wcs_data = json.loads(wcs_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+
+        if str(wcs_data.get("projection") or "").upper() == "EQUIRECTANGULAR":
+            mask = _decode_equirect_mask(wcs_data)
+            if mask is None or not np.any(mask):
+                continue
+            mh, mw = mask.shape
+            my_idx, mx_idx = np.nonzero(mask)
+            # Subsample covered cells evenly for fast vector/projection overlap tests
+            if len(mx_idx) > 900:
+                step = max(1, len(mx_idx) // 900)
+                mx_sub = mx_idx[::step]
+                my_sub = my_idx[::step]
+            else:
+                mx_sub, my_sub = mx_idx, my_idx
+            ras = (360.0 * (1.0 - (mx_sub.astype(np.float64) + 0.5) / mw)) % 360.0
+            decs = 90.0 - 180.0 * ((my_sub.astype(np.float64) + 0.5) / mh)
+            ra_rad = np.deg2rad(ras)
+            dec_rad = np.deg2rad(decs)
+            vecs = np.column_stack([
+                np.cos(dec_rad) * np.cos(ra_rad),
+                np.cos(dec_rad) * np.sin(ra_rad),
+                np.sin(dec_rad),
+            ])
+            c_ra = float(wcs_data.get("crval_ra") or 180.0)
+            c_dec = float(wcs_data.get("crval_dec") or 0.0)
+            c_ra_r = math.radians(c_ra)
+            c_dec_r = math.radians(c_dec)
+            cvec = np.array([
+                math.cos(c_dec_r) * math.cos(c_ra_r),
+                math.cos(c_dec_r) * math.sin(c_ra_r),
+                math.sin(c_dec_r),
+            ], dtype=np.float64)
+            dots = np.clip(vecs @ cvec, -1.0, 1.0)
+            radius_rad = float(np.max(np.arccos(dots))) if dots.size else math.pi
+            area_sq_deg = float(wcs_data.get("sky_area_sq_deg") or 0.0)
+            entries.append({
+                "capture_id": cid,
+                "layer_order": item["layer_order"],
+                "kind": "equirect",
+                "mask": mask,
+                "mask_w": mw,
+                "mask_h": mh,
+                "ras": ras,
+                "decs": decs,
+                "vecs": vecs,
+                "cvec": cvec,
+                "radius_rad": radius_rad,
+                "area_sq_deg": area_sq_deg,
+            })
+            continue
+
+        try:
+            wcs = TanSipWcs.from_dict(wcs_data)
         except Exception:
             continue
 
@@ -601,6 +696,7 @@ def compute_capture_overlaps() -> Dict[str, Any]:
         entries.append({
             "capture_id": cid,
             "layer_order": item["layer_order"],
+            "kind": "tan_sip",
             "wcs": wcs,
             "ras": ras,
             "decs": decs,
@@ -610,42 +706,46 @@ def compute_capture_overlaps() -> Dict[str, Any]:
             "area_sq_deg": float(fov_h * fov_v),
         })
 
+    def _points_in_entry(entry: Dict[str, Any], ras_q: np.ndarray, decs_q: np.ndarray) -> np.ndarray:
+        if entry["kind"] == "equirect":
+            mw = entry["mask_w"]
+            mh = entry["mask_h"]
+            ra_norm = np.mod(ras_q, 360.0)
+            mx = np.clip((((360.0 - ra_norm) / 360.0) * mw).astype(np.int32), 0, mw - 1)
+            my = np.clip((((90.0 - decs_q) / 180.0) * mh).astype(np.int32), 0, mh - 1)
+            return entry["mask"][my, mx]
+        w_obj: TanSipWcs = entry["wcs"]
+        xq, yq = w_obj.world_to_pixel(ras_q, decs_q)
+        return (
+            np.isfinite(xq) & np.isfinite(yq)
+            & (xq >= 0.0) & (xq <= w_obj.image_width - 1.0)
+            & (yq >= 0.0) & (yq <= w_obj.image_height - 1.0)
+        )
+
     pairs: List[Dict[str, Any]] = []
     adj: Dict[str, set[str]] = {e["capture_id"]: set() for e in entries}
     entry_by_id: Dict[str, Dict[str, Any]] = {e["capture_id"]: e for e in entries}
 
     for i in range(len(entries)):
         ea = entries[i]
-        wa = ea["wcs"]
         for j in range(i + 1, len(entries)):
             eb = entries[j]
-            wb = eb["wcs"]
 
             center_dot = float(np.clip(np.dot(ea["cvec"], eb["cvec"]), -1.0, 1.0))
             center_sep = math.acos(center_dot)
             if center_sep > ea["radius_rad"] + eb["radius_rad"] + math.radians(3.0):
                 continue
 
-            xb, yb = wb.world_to_pixel(ea["ras"], ea["decs"])
-            in_b = (
-                np.isfinite(xb) & np.isfinite(yb)
-                & (xb >= 0.0) & (xb <= wb.image_width - 1.0)
-                & (yb >= 0.0) & (yb <= wb.image_height - 1.0)
-            )
-            xa, ya = wa.world_to_pixel(eb["ras"], eb["decs"])
-            in_a = (
-                np.isfinite(xa) & np.isfinite(ya)
-                & (xa >= 0.0) & (xa <= wa.image_width - 1.0)
-                & (ya >= 0.0) & (ya <= wa.image_height - 1.0)
-            )
+            in_b = _points_in_entry(eb, ea["ras"], ea["decs"])
+            in_a = _points_in_entry(ea, eb["ras"], eb["decs"])
 
             cnt_a_in_b = int(np.sum(in_b))
             cnt_b_in_a = int(np.sum(in_a))
             if cnt_a_in_b == 0 and cnt_b_in_a == 0:
                 continue
 
-            pct_of_a = round(100.0 * cnt_a_in_b / len(in_b), 1)
-            pct_of_b = round(100.0 * cnt_b_in_a / len(in_a), 1)
+            pct_of_a = round(100.0 * cnt_a_in_b / max(1, len(in_b)), 1)
+            pct_of_b = round(100.0 * cnt_b_in_a / max(1, len(in_a)), 1)
             max_pct = max(pct_of_a, pct_of_b)
             if max_pct < 1.0:
                 continue
@@ -665,9 +765,14 @@ def compute_capture_overlaps() -> Dict[str, Any]:
             ov_ra = (math.degrees(math.atan2(mean_v[1], mean_v[0])) + 360.0) % 360.0
             ov_dec = math.degrees(math.asin(max(-1.0, min(1.0, float(mean_v[2])))))
 
-            # Compute framing FOV that cleanly covers both overlapping captures around overlap center
-            all_v = np.vstack([ea["vecs"], eb["vecs"]])
-            ang_from_ov = np.arccos(np.clip(all_v @ mean_v, -1.0, 1.0))
+            # If one side is a full-sky/wide equirectangular unified layer, frame around the smaller capture + overlap
+            if ea["kind"] == "equirect" and eb["kind"] != "equirect":
+                frame_vecs = eb["vecs"]
+            elif eb["kind"] == "equirect" and ea["kind"] != "equirect":
+                frame_vecs = ea["vecs"]
+            else:
+                frame_vecs = np.vstack([ea["vecs"], eb["vecs"]])
+            ang_from_ov = np.arccos(np.clip(frame_vecs @ mean_v, -1.0, 1.0))
             combined_fov = float(np.clip(math.degrees(float(np.percentile(ang_from_ov, 98))) * 2.15, 18.0, 138.0))
             ov_area = round(0.5 * ((pct_of_a / 100.0) * ea["area_sq_deg"] + (pct_of_b / 100.0) * eb["area_sq_deg"]), 1)
 
@@ -962,85 +1067,242 @@ def retry_failed_captures() -> Dict[str, Any]:
     return {"queued": len(queued_ids), "capture_ids": queued_ids}
 
 
-_perceptual_hash_lock = threading.Lock()
-_perceptual_hash_cache: Dict[str, tuple[str, int, int, str]] = {}
+_pixel_hash_lock = threading.Lock()
+_pixel_hash_cache: Dict[str, tuple[str, int, int, str]] = {}
+_unify_lock = threading.Lock()
 
 
-def _compute_dhash128_hex(img_path: Path) -> Optional[str]:
+def _find_capture_science_image(cap_dir: Path) -> Optional[Path]:
+    stacked = cap_dir / "stacked_linear.tiff"
+    if stacked.exists() and stacked.is_file():
+        return stacked
+    for p in sorted(cap_dir.iterdir()):
+        if p.is_file() and p.name != "preview_stretched.jpg" and p.suffix.lower() in (".tif", ".tiff", ".png", ".jpg", ".jpeg", ".webp"):
+            return p
+    return None
+
+
+def _compute_exact_pixel_sha256(img_path: Path) -> Optional[str]:
+    """Computes an exact SHA-256 of the decoded image dimensions, bit depth, and pixels."""
     try:
-        with Image.open(img_path) as im:
-            gray = im.convert("L").resize((64, 64), Image.Resampling.BILINEAR)
-        arr = np.asarray(gray, dtype=np.float32)
-        lo = float(np.percentile(arr, 5.0))
-        hi = float(np.percentile(arr, 99.5))
-        if hi - lo > 1e-3:
-            arr = np.clip((arr - lo) / (hi - lo), 0.0, 1.0) * 255.0
-        norm_im = Image.fromarray(arr.astype(np.uint8), mode="L")
-
-        h_arr = np.asarray(norm_im.resize((9, 8), Image.Resampling.BOX), dtype=np.int16)
-        v_arr = np.asarray(norm_im.resize((8, 9), Image.Resampling.BOX), dtype=np.int16)
-
-        h_bits = (h_arr[:, 1:] > h_arr[:, :-1]).ravel()
-        v_bits = (v_arr[1:, :] > v_arr[:-1, :]).ravel()
-        bits = np.concatenate([h_bits, v_bits])
-
-        val = 0
-        for b in bits:
-            val = (val << 1) | (1 if b else 0)
-        return f"{val:032x}"
+        img_rgb, _ = plate_solver.load_science_image_with_meta(str(img_path))
+        h = hashlib.sha256()
+        h.update(f"{img_rgb.shape[0]}x{img_rgb.shape[1]}x{img_rgb.shape[2]}:".encode("ascii"))
+        h.update(np.ascontiguousarray(img_rgb, dtype=np.float32).tobytes())
+        return h.hexdigest()
     except Exception:
         return None
 
 
-def compute_all_perceptual_hashes() -> Dict[str, str]:
+def compute_all_pixel_hashes() -> Dict[str, str]:
     if not config.CAPTURES_DIR.exists():
         return {}
 
+    candidates: List[tuple[str, Path, os.stat_result]] = []
     result: Dict[str, str] = {}
+
     for cap_dir in config.CAPTURES_DIR.iterdir():
         if not cap_dir.is_dir():
             continue
         cid = cap_dir.name
         if ".." in cid or "/" in cid or "\\" in cid:
             continue
-
-        target: Optional[Path] = None
-        prev = cap_dir / "preview_stretched.jpg"
-        if prev.exists() and prev.stat().st_size > 0:
-            target = prev
-        else:
-            for p in sorted(cap_dir.iterdir()):
-                if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"):
-                    target = p
-                    break
+        # Skip unified mosaic captures from duplicate pixel scanning
+        if (cap_dir / "unified_chunks").is_dir():
+            continue
+        target = _find_capture_science_image(cap_dir)
         if target is None:
             continue
-
         try:
             st = target.stat()
         except OSError:
             continue
-
         key_path = str(target)
-        with _perceptual_hash_lock:
-            cached = _perceptual_hash_cache.get(cid)
+        with _pixel_hash_lock:
+            cached = _pixel_hash_cache.get(cid)
         if cached and cached[0] == key_path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
             result[cid] = cached[3]
-            continue
+        else:
+            candidates.append((cid, target, st))
 
-        digest = _compute_dhash128_hex(target)
-        if digest:
-            with _perceptual_hash_lock:
-                _perceptual_hash_cache[cid] = (key_path, st.st_mtime_ns, st.st_size, digest)
-            result[cid] = digest
+    if candidates:
+        def _hash_one(entry: tuple[str, Path, os.stat_result]) -> Optional[tuple[str, str, int, int, str]]:
+            cid, target, st = entry
+            digest = _compute_exact_pixel_sha256(target)
+            if not digest:
+                return None
+            return (cid, str(target), st.st_mtime_ns, st.st_size, digest)
+
+        workers = min(len(candidates), hw_accel.get_accelerator().get_recommended_cpu_workers())
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            for item in pool.map(_hash_one, candidates):
+                if item is None:
+                    continue
+                cid, key_path, mtime_ns, size, digest = item
+                with _pixel_hash_lock:
+                    _pixel_hash_cache[cid] = (key_path, mtime_ns, size, digest)
+                result[cid] = digest
 
     return result
 
 
+@app.get("/captures/pixel-hashes")
+def get_pixel_hashes() -> Dict[str, Any]:
+    hashes = compute_all_pixel_hashes()
+    return {"hashes": hashes, "count": len(hashes)}
+
+
 @app.get("/captures/perceptual-hashes")
 def get_perceptual_hashes() -> Dict[str, Any]:
-    hashes = compute_all_perceptual_hashes()
+    hashes = compute_all_pixel_hashes()
     return {"hashes": hashes, "count": len(hashes)}
+
+
+class UnifyMosaicRequest(BaseModel):
+    replace_originals: bool = True
+    unified_capture_id: Optional[str] = None
+
+
+@app.post("/mosaic/unify")
+def unify_mosaic(req: UnifyMosaicRequest) -> Dict[str, Any]:
+    if not _unify_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Uma unificação já está em andamento.")
+    try:
+        with _queue_lock:
+            if _active_job is not None or not _job_queue.empty():
+                raise HTTPException(
+                    status_code=409,
+                    detail="Aguarde o processamento atual da fila terminar antes de unificar o mosaico.",
+                )
+
+        caps = _fetch_completed_captures_ordered()
+        visible_caps = [c for c in caps if c["is_visible"]]
+        if not visible_caps:
+            raise HTTPException(status_code=400, detail="Nenhuma foto visível e integrada encontrada para unificar.")
+
+        if req.replace_originals:
+            non_unified = [
+                c for c in visible_caps
+                if not (config.CAPTURES_DIR / c["capture_id"] / "unified_chunks").is_dir()
+            ]
+            if len(visible_caps) < 2 and len(non_unified) == 0:
+                raise HTTPException(status_code=400, detail="O mosaico já está unificado em uma única camada.")
+
+        has_npz = any(config.MOSAIC_CHUNKS_DIR.glob("chunk_*_*.npz"))
+        if not has_npz:
+            _reprocess_all_mosaic(job_id=0)
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        img_name = f"mosaico_unificado_{stamp}.png"
+
+        if req.replace_originals:
+            unified_id = (req.unified_capture_id or "").strip() or str(uuid.uuid4())
+            if ".." in unified_id or "/" in unified_id or "\\" in unified_id:
+                raise HTTPException(status_code=400, detail="Identificador de captura unificada inválido.")
+            cap_dir = config.CAPTURES_DIR / unified_id
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            giant_png_path = cap_dir / img_name
+            preview_jpg_path = cap_dir / "preview_stretched.jpg"
+            unified_chunks_dst = cap_dir / "unified_chunks"
+        else:
+            unified_id = None
+            exports_dir = config.DATA_DIR / "exports"
+            exports_dir.mkdir(parents=True, exist_ok=True)
+            giant_png_path = exports_dir / img_name
+            preview_jpg_path = None
+            unified_chunks_dst = None
+
+        artifacts = mosaic_builder.build_unified_mosaic_artifacts(
+            giant_png_path=giant_png_path,
+            preview_jpg_path=preview_jpg_path,
+            unified_chunks_dst=unified_chunks_dst,
+        )
+        meta = mosaic_builder.update_mosaic_metadata()
+        sky_cov_pct = float(meta.get("sky_coverage_pct", 0.0))
+        sky_cov_sq_deg = float(meta.get("sky_coverage_sq_deg", 0.0))
+
+        # Aggregate scientific stats from visible completed source captures
+        total_int = 0.0
+        total_stars = 0
+        total_frames = 0
+        if config.OBSERVATORY_DB.exists():
+            conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
+            ids_list = [c["capture_id"] for c in visible_caps]
+            for i in range(0, len(ids_list), 400):
+                chunk_ids = ids_list[i:i + 400]
+                ph = ",".join("?" for _ in chunk_ids)
+                rows = conn.execute(
+                    f"SELECT TotalIntegrationSec, MatchedStars, FrameCount FROM Captures WHERE CaptureId IN ({ph})",
+                    chunk_ids,
+                ).fetchall()
+                for r in rows:
+                    if r[0] is not None and math.isfinite(float(r[0])) and float(r[0]) > 0:
+                        total_int += float(r[0])
+                    if r[1] is not None and int(r[1]) > 0:
+                        total_stars += int(r[1])
+                    total_frames += int(r[2]) if (r[2] is not None and int(r[2]) > 0) else 1
+            conn.close()
+
+        wcs_path_str: Optional[str] = None
+        if req.replace_originals and unified_id is not None:
+            wcs_path = config.SOLVED_DIR / f"{unified_id}_wcs.json"
+            pixel_scale = round((360.0 / float(config.MOSAIC_WIDTH)) * 3600.0, 4)
+            wcs_payload = {
+                "capture_id": unified_id,
+                "ctype": ["RA---CAR", "DEC--CAR"],
+                "projection": "EQUIRECTANGULAR",
+                "solve_mode": "UNIFIED",
+                "mosaic_width": config.MOSAIC_WIDTH,
+                "mosaic_height": config.MOSAIC_HEIGHT,
+                "chunk_size": config.CHUNK_SIZE,
+                "crop_x": artifacts["crop_x"],
+                "crop_y": artifacts["crop_y"],
+                "crop_w": artifacts["out_w"],
+                "crop_h": artifacts["out_h"],
+                "image_width": artifacts["out_w"],
+                "image_height": artifacts["out_h"],
+                "crval_ra": artifacts["center_ra"],
+                "crval_dec": artifacts["center_dec"],
+                "pixel_scale_arcsec": pixel_scale,
+                "fov_horizontal_deg": artifacts["fov_h_deg"],
+                "fov_vertical_deg": artifacts["fov_v_deg"],
+                "rotation_deg": 0.0,
+                "sky_area_sq_deg": sky_cov_sq_deg,
+                "matched_stars": total_stars,
+                "source_capture_count": len(visible_caps),
+                "active_chunks": artifacts["active_chunks"],
+                "coverage_mask_w": artifacts["coverage_mask_w"],
+                "coverage_mask_h": artifacts["coverage_mask_h"],
+                "coverage_mask_b64": artifacts["coverage_mask_b64"],
+            }
+            wcs_path.write_text(json.dumps(wcs_payload, indent=2), encoding="utf-8")
+            wcs_path_str = str(wcs_path)
+
+        return {
+            "unified_capture_id": unified_id,
+            "replace_originals": req.replace_originals,
+            "image_file_name": img_name,
+            "preview_file_name": "preview_stretched.jpg" if req.replace_originals else None,
+            "export_file_name": None if req.replace_originals else img_name,
+            "wcs_json_path": wcs_path_str,
+            "width": artifacts["out_w"],
+            "height": artifacts["out_h"],
+            "file_size_bytes": artifacts["file_size_bytes"],
+            "source_capture_ids": [c["capture_id"] for c in visible_caps],
+            "unified_count": len(visible_caps),
+            "total_integration_sec": round(total_int, 2) if total_int > 0 else None,
+            "matched_stars": total_stars,
+            "frame_count": total_frames,
+            "center_ra": artifacts["center_ra"],
+            "center_dec": artifacts["center_dec"],
+            "fov_h_deg": artifacts["fov_h_deg"],
+            "fov_v_deg": artifacts["fov_v_deg"],
+            "sky_coverage_pct": sky_cov_pct,
+            "sky_coverage_sq_deg": sky_cov_sq_deg,
+            "mosaic_version": int(meta.get("mosaic_version", 0)),
+        }
+    finally:
+        _unify_lock.release()
 
 
 @app.get("/captures/overlaps")

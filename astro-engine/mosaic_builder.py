@@ -6,6 +6,7 @@ in /data/mosaic_state/chunks/ to bound RAM usage while accumulating depth across
 
 from __future__ import annotations
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -13,7 +14,8 @@ import os
 from pathlib import Path
 import shutil
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+import zlib
 
 import cv2
 import numpy as np
@@ -493,3 +495,217 @@ def reset_mosaic_state() -> None:
             _unlink_with_retry(p)
     if config.MOSAIC_META_PATH.exists():
         _unlink_with_retry(config.MOSAIC_META_PATH)
+
+
+def add_unified_layer_to_mosaic(
+    unified_chunks_dir: Path,
+    opacity: float = 1.0,
+    is_visible: bool = True,
+    defer_finalize: bool = False,
+    chunks_dir: Optional[Path] = None,
+) -> List[Tuple[int, int]]:
+    """
+    Composites a pre-unified equirectangular layer (stored as chunk_cx_cy.npz files)
+    onto the target mosaic chunks in linear light, preserving exact pixel alignment,
+    coverage alpha, and layer opacity without tangent-plane resampling.
+    """
+    if not is_visible or not unified_chunks_dir.exists():
+        return []
+
+    op = float(np.clip(opacity, 0.0, 1.0))
+    accel = hw_accel.get_accelerator()
+    cs = config.CHUNK_SIZE
+    dirty_chunks: List[Tuple[int, int]] = []
+
+    src_files = sorted(unified_chunks_dir.glob("chunk_*_*.npz"))
+    for src_npz in src_files:
+        parts = src_npz.stem.split("_")
+        if len(parts) != 3:
+            continue
+        try:
+            cx, cy = int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if not (0 <= cx < NUM_CHUNKS_X and 0 <= cy < NUM_CHUNKS_Y):
+            continue
+
+        src_rgb, src_cov = _load_chunk_state(src_npz, cs)
+        if not np.any(src_cov > 1e-5):
+            continue
+
+        dst_npz = _chunk_npz_path(cx, cy, chunks_dir=chunks_dir)
+        comp_rgb, comp_cov = _load_chunk_state(dst_npz, cs)
+
+        comp_rgb, comp_cov, chunk_u8 = accel.composite_and_tonemap_chunk(
+            comp_rgb,
+            comp_cov,
+            src_rgb,
+            src_cov,
+            opacity=op,
+            shifts=(0.0, 0.0, 0.0),
+            compute_u8=not defer_finalize,
+        )
+
+        _save_chunk_npz_atomic(dst_npz, comp_rgb, comp_cov)
+        if not defer_finalize and chunk_u8 is not None:
+            _save_chunk_png_fast(chunk_u8, _chunk_stretched_path(cx, cy, chunks_dir=chunks_dir))
+
+        dirty_chunks.append((cx, cy))
+
+    if not defer_finalize and chunks_dir is None:
+        update_mosaic_metadata()
+    return dirty_chunks
+
+
+def build_unified_mosaic_artifacts(
+    giant_png_path: Path,
+    preview_jpg_path: Optional[Path] = None,
+    unified_chunks_dst: Optional[Path] = None,
+    src_chunks_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Stitches all active mosaic chunks into one giant equirectangular PNG, generates a
+    fast JPEG preview, computes a compact 512x256 coverage mask for overlap checks,
+    and optionally snapshots lossless chunk .npz files for future layer compositing.
+    """
+    chunks_src = src_chunks_dir or config.MOSAIC_CHUNKS_DIR
+    cs = config.CHUNK_SIZE
+
+    active_coords: List[Tuple[int, int]] = []
+    missing_png: List[Tuple[int, int]] = []
+    for npz_path in sorted(chunks_src.glob("chunk_*_*.npz")):
+        parts = npz_path.stem.split("_")
+        if len(parts) != 3:
+            continue
+        try:
+            cx, cy = int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if not (0 <= cx < NUM_CHUNKS_X and 0 <= cy < NUM_CHUNKS_Y):
+            continue
+        with np.load(npz_path) as data:
+            cov = data["comp_cov"] if "comp_cov" in data else data["sum_w"]
+            if not np.any(cov > 1e-5):
+                continue
+        active_coords.append((cx, cy))
+        if not _chunk_stretched_path(cx, cy, chunks_dir=chunks_src).exists():
+            missing_png.append((cx, cy))
+
+    if not active_coords:
+        raise ValueError("Nenhum chunk ativo encontrado no mosaico atual.")
+
+    if missing_png:
+        finalize_chunks(missing_png, chunks_dir=chunks_src)
+
+    xs = sorted({cx for cx, _ in active_coords})
+    ys = sorted({cy for _, cy in active_coords})
+    # Keep full horizontal span if mosaic wraps across RA=0/360 boundary
+    if 0 in xs and (NUM_CHUNKS_X - 1) in xs and len(xs) < NUM_CHUNKS_X:
+        cx_min, cx_max = 0, NUM_CHUNKS_X - 1
+    else:
+        cx_min, cx_max = xs[0], xs[-1]
+    cy_min, cy_max = ys[0], ys[-1]
+
+    crop_x = cx_min * cs
+    crop_y = cy_min * cs
+    out_w = (cx_max - cx_min + 1) * cs
+    out_h = (cy_max - cy_min + 1) * cs
+
+    canvas = np.empty((out_h, out_w, 3), dtype=np.uint8)
+    canvas[:, :] = SKY_BG_UINT8
+
+    # 512 x 256 global sky coverage mask (32x32 pooled blocks per 1024x1024 chunk)
+    mask_w, mask_h = 512, 256
+    block = 32  # cs / 32 = 32
+    cov_mask = np.zeros((mask_h, mask_w), dtype=np.uint8)
+
+    if unified_chunks_dst is not None:
+        unified_chunks_dst.mkdir(parents=True, exist_ok=True)
+
+    for cx, cy in active_coords:
+        png_src = _chunk_stretched_path(cx, cy, chunks_dir=chunks_src)
+        with Image.open(png_src) as im:
+            rgb_arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        ox = (cx - cx_min) * cs
+        oy = (cy - cy_min) * cs
+        canvas[oy:oy + cs, ox:ox + cs] = rgb_arr
+
+        npz_src = _chunk_npz_path(cx, cy, chunks_dir=chunks_src)
+        with np.load(npz_src) as data:
+            cov = data["comp_cov"] if "comp_cov" in data else data["sum_w"]
+            cov_blk = (cov.reshape(block, cs // block, block, cs // block).max(axis=(1, 3)) > 0.05).astype(np.uint8)
+        cov_mask[cy * block:(cy + 1) * block, cx * block:(cx + 1) * block] = cov_blk
+
+        if unified_chunks_dst is not None:
+            shutil.copy2(npz_src, unified_chunks_dst / npz_src.name)
+            shutil.copy2(png_src, unified_chunks_dst / png_src.name)
+
+    giant_png_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_png = giant_png_path.with_name(f".{giant_png_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        Image.fromarray(canvas, mode="RGB").save(tmp_png, format="PNG", compress_level=2)
+        _replace_with_retry(tmp_png, giant_png_path)
+    finally:
+        if tmp_png.exists():
+            try:
+                tmp_png.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if preview_jpg_path is not None:
+        preview_jpg_path.parent.mkdir(parents=True, exist_ok=True)
+        prev_im = Image.fromarray(canvas, mode="RGB")
+        max_side = max(prev_im.size)
+        if max_side > 2400:
+            sc = 2400.0 / float(max_side)
+            prev_im = prev_im.resize(
+                (max(1, int(round(prev_im.size[0] * sc))), max(1, int(round(prev_im.size[1] * sc)))),
+                Image.Resampling.LANCZOS,
+            )
+        tmp_prev = preview_jpg_path.with_name(f".{preview_jpg_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        try:
+            prev_im.save(tmp_prev, format="JPEG", quality=92, subsampling=0)
+            _replace_with_retry(tmp_prev, preview_jpg_path)
+        finally:
+            if tmp_prev.exists():
+                try:
+                    tmp_prev.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    # Spherical centroid of covered mask cells
+    my_idx, mx_idx = np.nonzero(cov_mask)
+    if len(mx_idx) > 0:
+        ras_m = np.deg2rad(360.0 * (1.0 - (mx_idx.astype(np.float64) + 0.5) / mask_w))
+        decs_m = np.deg2rad(90.0 - 180.0 * ((my_idx.astype(np.float64) + 0.5) / mask_h))
+        vx = float(np.mean(np.cos(decs_m) * np.cos(ras_m)))
+        vy = float(np.mean(np.cos(decs_m) * np.sin(ras_m)))
+        vz = float(np.mean(np.sin(decs_m)))
+        norm = math.sqrt(vx * vx + vy * vy + vz * vz)
+        if norm > 1e-6:
+            center_ra = (math.degrees(math.atan2(vy / norm, vx / norm)) + 360.0) % 360.0
+            center_dec = math.degrees(math.asin(max(-1.0, min(1.0, vz / norm))))
+        else:
+            center_ra, center_dec = 180.0, 0.0
+    else:
+        center_ra, center_dec = 180.0, 0.0
+
+    fov_h_deg = round(360.0 * float(out_w) / float(config.MOSAIC_WIDTH), 4)
+    fov_v_deg = round(180.0 * float(out_h) / float(config.MOSAIC_HEIGHT), 4)
+    mask_b64 = base64.b64encode(zlib.compress(cov_mask.tobytes(), level=6)).decode("ascii")
+
+    return {
+        "out_w": int(out_w),
+        "out_h": int(out_h),
+        "crop_x": int(crop_x),
+        "crop_y": int(crop_y),
+        "active_chunks": [list(c) for c in active_coords],
+        "center_ra": round(center_ra, 6),
+        "center_dec": round(center_dec, 6),
+        "fov_h_deg": fov_h_deg,
+        "fov_v_deg": fov_v_deg,
+        "coverage_mask_w": mask_w,
+        "coverage_mask_h": mask_h,
+        "coverage_mask_b64": mask_b64,
+        "file_size_bytes": int(giant_png_path.stat().st_size),
+    }

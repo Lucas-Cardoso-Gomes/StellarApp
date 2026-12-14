@@ -192,6 +192,7 @@
 
             <div class="sys-card-actions">
               <button type="button" id="btnReprocess" class="btn btn-primary">Reprocessar Mosaico</button>
+              <button type="button" id="btnUnifyFromSystem" class="btn btn-outline" title="Somar todas as fotos visíveis em uma imagem gigante e consolidar camadas">⊞ Unificar Fotos</button>
               <button type="button" id="btnProcessPending" class="btn btn-outline">Processar Pendentes</button>
               <button type="button" id="btnRetryFailed" class="btn btn-outline btn-warn hidden">Re-resolver Falhas</button>
             </div>
@@ -466,6 +467,7 @@
       <div class="photo-config-footer">
         <div id="photoConfigStatus" class="upload-status"></div>
         <div class="modal-actions">
+          <button type="button" id="btnUnifyFromConfig" class="btn btn-outline" title="Unificar todas as fotos visíveis em uma única imagem gigante">⊞ Unificar Fotos</button>
           <button type="button" id="btnResetPhotoConfig" class="btn btn-outline">Restaurar Padrões</button>
           <button type="button" id="btnCancelPhotoConfig" class="btn btn-outline">Fechar</button>
           <button type="button" id="btnApplyPhotoConfig" class="btn btn-primary">Aplicar no Mosaico</button>
@@ -480,13 +482,12 @@
       <div class="modal-header dup-modal-header">
         <div>
           <h3 id="dupModalTitle">Comparador &amp; Limpeza de Fotos Duplicadas</h3>
-          <p id="dupModalSubtitle" class="subtitle">Analise cópias idênticas (SHA-256), duplicatas visuais e enquadramentos repetidos</p>
+          <p id="dupModalSubtitle" class="subtitle">Detecta apenas cópias 100% idênticas (SHA-256 ou pixels exatos) — sem misturar fotos da mesma região do céu</p>
         </div>
         <div class="dup-header-controls">
-          <div class="dup-mode-switch" role="group" aria-label="Sensibilidade da detecção">
-            <button type="button" class="config-tab-btn" data-dup-mode="strict" title="Apenas arquivos idênticos ou >95% iguais">Estrito</button>
-            <button type="button" class="config-tab-btn active" data-dup-mode="standard" title="Arquivos iguais, mesmo instante EXIF/telemetria, visual >88% ou mesmo quadro WCS">Padrão</button>
-            <button type="button" class="config-tab-btn" data-dup-mode="broad" title="Inclui capturas repetidas do mesmo alvo celeste (>74% sobreposição WCS)">Amplo</button>
+          <div class="dup-mode-switch" role="group" aria-label="Critério de comparação">
+            <button type="button" class="config-tab-btn active" data-dup-mode="exact" title="Apenas arquivos exatamente idênticos byte a byte (SHA-256)">Arquivo 100% Idêntico</button>
+            <button type="button" class="config-tab-btn" data-dup-mode="pixel" title="Arquivos idênticos + cópias com exatamente os mesmos pixels RGB (ex.: EXIF removido ou outro formato sem perda)">Pixels 100% Idênticos</button>
           </div>
           <button type="button" id="btnDupRescan" class="btn btn-outline btn-sm" title="Re-analisar capturas">↻ Analisar</button>
           <button type="button" id="btnCloseDuplicateModal" class="btn-mini" title="Fechar">✕</button>
@@ -497,8 +498,8 @@
         <!-- Left Sidebar: Duplicate Groups -->
         <aside class="dup-sidebar">
           <div class="dup-quick-select">
-            <button type="button" id="btnDupSelectSuggested" class="btn-mini" title="Marcar todas as cópias redundantes sugeridas">Sugeridas</button>
-            <button type="button" id="btnDupSelectExact" class="btn-mini" title="Marcar apenas cópias 100% idênticas">Só Exatas</button>
+            <button type="button" id="btnDupSelectSuggested" class="btn-mini" title="Marcar todas as cópias duplicadas de todos os grupos">Marcar Todas</button>
+            <button type="button" id="btnDupSelectExact" class="btn-mini hidden" title="Marcar apenas arquivos byte a byte idênticos (SHA-256)">Só SHA-256</button>
             <button type="button" id="btnDupSelectNone" class="btn-mini" title="Desmarcar todas">Limpar Seleção</button>
           </div>
           <div id="dupGroupList" class="dup-group-list"></div>
@@ -552,6 +553,63 @@
           <button type="button" id="btnDupCancelConfirm" class="btn btn-outline hidden">Cancelar Confirmação</button>
           <button type="button" id="btnDupCleanSelected" class="btn btn-danger-solid" disabled>🗑 Limpar Selecionadas</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unify Mosaic Modal -->
+  <div id="unifyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="unifyModalTitle">
+    <div class="modal-card modal-card-wide unify-modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="unifyModalTitle">⊞ Unificar Fotos em Imagem Gigante</h3>
+          <p class="subtitle">Soma todas as camadas visíveis do mosaico atual em uma única imagem inteira de alta resolução</p>
+        </div>
+        <button type="button" id="btnCloseUnifyModal" class="btn-mini" title="Fechar">✕</button>
+      </div>
+
+      <div class="unify-summary-grid">
+        <div class="unify-stat">
+          <span class="unify-stat-lbl">Camadas Visíveis</span>
+          <strong id="unifyStatCount" class="unify-stat-val">0</strong>
+        </div>
+        <div class="unify-stat">
+          <span class="unify-stat-lbl">Exposição Somada</span>
+          <strong id="unifyStatExposure" class="unify-stat-val">0s</strong>
+        </div>
+        <div class="unify-stat">
+          <span class="unify-stat-lbl">Cobertura do Céu</span>
+          <strong id="unifyStatCoverage" class="unify-stat-val">0.00%</strong>
+        </div>
+        <div class="unify-stat">
+          <span class="unify-stat-lbl">Chunks Ativos</span>
+          <strong id="unifyStatChunks" class="unify-stat-val">0</strong>
+        </div>
+      </div>
+
+      <label class="unify-option-card">
+        <input type="checkbox" id="chkUnifyReplaceOriginals" checked />
+        <div>
+          <strong>Consolidar camadas: substituir as fotos atuais por 1 única camada gigante no mosaico</strong>
+          <p class="subtitle">
+            Recomendado quando há muitas camadas. Preserva 100% da imagem e precisão linear do mosaico em uma única camada base; as próximas fotos que você enviar ficarão acima dela para controle fácil e rápido. Desmarque se quiser apenas gerar e baixar a imagem gigante sem alterar as camadas atuais.
+          </p>
+        </div>
+      </label>
+
+      <div id="unifyResultBox" class="unify-result-box hidden">
+        <div class="unify-result-info">
+          <strong id="unifyResultTitle">Imagem gigante gerada!</strong>
+          <span id="unifyResultMeta" class="subtitle"></span>
+        </div>
+        <a id="btnDownloadUnifiedResult" class="btn btn-primary btn-sm" href="#" download>⬇ Baixar Imagem Gigante</a>
+      </div>
+
+      <div id="unifyStatus" class="upload-status"></div>
+
+      <div class="modal-actions">
+        <button type="button" id="btnCancelUnify" class="btn btn-outline">Fechar</button>
+        <button type="button" id="btnConfirmUnify" class="btn btn-primary">⊞ Gerar Imagem Gigante &amp; Unificar</button>
       </div>
     </div>
   </div>

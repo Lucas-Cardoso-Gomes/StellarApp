@@ -224,7 +224,6 @@ try {
     Write-Host ""
     Write-Host "Pressione Ctrl+C ou feche esta janela para encerrar o Observatorio." -ForegroundColor DarkGray
 
-    Start-Process "${WebScheme}://localhost:$WebPort"
     Wait-Process -Id $DotnetProc.Id
 }
 finally {

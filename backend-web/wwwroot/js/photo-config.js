@@ -57,8 +57,19 @@
     return a <= b ? `${a}|${b}` : `${b}|${a}`;
   }
 
-  // --- Lightweight JS TanSipWcs evaluator (mirrors astro-engine/wcs_utils.py) ---
+  // --- Lightweight JS TanSipWcs + Equirectangular evaluator (mirrors astro-engine) ---
   function prepareWcs(raw) {
+    if (String(raw.projection || "").toUpperCase() === "EQUIRECTANGULAR") {
+      return {
+        projection: "EQUIRECTANGULAR",
+        mosaicWidth: Number(raw.mosaic_width) || 16384,
+        mosaicHeight: Number(raw.mosaic_height) || 8192,
+        cropX: Number(raw.crop_x) || 0,
+        cropY: Number(raw.crop_y) || 0,
+        width: Number(raw.image_width || raw.crop_w) || 16384,
+        height: Number(raw.image_height || raw.crop_h) || 8192,
+      };
+    }
     const cd = raw.cd;
     const det = cd[0][0] * cd[1][1] - cd[0][1] * cd[1][0];
     if (!Number.isFinite(det) || Math.abs(det) < 1e-18) return null;
@@ -110,6 +121,18 @@
   }
 
   function wcsWorldToPixel(wcs, raRad, decRad, sinD, cosD) {
+    if (wcs.projection === "EQUIRECTANGULAR") {
+      let raDeg = (raRad * RAD2DEG) % 360.0;
+      if (raDeg < 0) raDeg += 360.0;
+      const decDeg = decRad * RAD2DEG;
+      const mx = ((360.0 - raDeg) / 360.0) * wcs.mosaicWidth - 0.5;
+      const my = ((90.0 - decDeg) / 180.0) * wcs.mosaicHeight - 0.5;
+      const x = mx - wcs.cropX;
+      const y = my - wcs.cropY;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+      if (x < 0 || x > wcs.width - 1 || y < 0 || y > wcs.height - 1) return null;
+      return [x, y];
+    }
     const dra = raRad - wcs.ra0;
     const cosDra = Math.cos(dra);
     const sinDra = Math.sin(dra);
@@ -1361,7 +1384,7 @@
         const img = new Image();
         img.crossOrigin = "anonymous";
         img.onload = () => {
-          const maxDim = 900;
+          const maxDim = cap.solveMode === "UNIFIED" ? 2400 : 900;
           let tw = img.naturalWidth || img.width;
           let th = img.naturalHeight || img.height;
           if (Math.max(tw, th) > maxDim) {
@@ -1486,6 +1509,7 @@
         const sxRatio = (imgW - 1) / Math.max(1, wcs.width - 1);
         const syRatio = (imgH - 1) / Math.max(1, wcs.height - 1);
         const minSide = Math.max(1, Math.min(wcs.width, wcs.height));
+        const isEquirect = wcs.projection === "EQUIRECTANGULAR";
 
         for (let i = 0; i < nPix; i++) {
           const pt = wcsWorldToPixel(wcs, gridRa[i], gridDec[i], gridSinD[i], gridCosD[i]);
@@ -1498,13 +1522,18 @@
           const g8 = imgData[off + 1];
           const b8 = imgData[off + 2];
           if (r8 === 0 && g8 === 0 && b8 === 0) continue;
+          if (isEquirect && r8 <= 8 && g8 <= 10 && b8 <= 16) continue;
 
           linR[i] = SRGB_TO_LIN[r8];
           linG[i] = SRGB_TO_LIN[g8];
           linB[i] = SRGB_TO_LIN[b8];
 
-          const dEdge = Math.min(srcX, wcs.width - 1 - srcX, srcY, wcs.height - 1 - srcY);
-          edgeFrac[i] = Math.max(1e-4, dEdge / minSide);
+          if (isEquirect) {
+            edgeFrac[i] = 1.0;
+          } else {
+            const dEdge = Math.min(srcX, wcs.width - 1 - srcX, srcY, wcs.height - 1 - srcY);
+            edgeFrac[i] = Math.max(1e-4, dEdge / minSide);
+          }
         }
 
         warpedMap.set(a.id, { linR, linG, linB, edgeFrac });

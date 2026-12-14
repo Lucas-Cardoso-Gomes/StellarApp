@@ -83,7 +83,7 @@
       this.isDeleting = false;
       this.confirmingBatchDelete = false;
 
-      this.mode = "standard"; // strict | standard | broad
+      this.mode = "exact"; // exact | pixel
       this.scanResult = null;
       this.groups = [];
 
@@ -91,6 +91,7 @@
       this.keepByGroup = new Map();       // groupId -> captureId kept
       this.selectedForDelete = new Set(); // captureIds checked for deletion
       this.ignoredGroups = new Set();     // groupIds user chose to ignore
+      this.multiSelectMode = false;       // false = only current active comparison is selected by default
 
       this.activeGroupId = null;
       this.compareCandidateId = null;     // Photo B in current group
@@ -159,7 +160,7 @@
 
       this._refs.modeBtns.forEach((btn) => {
         btn.addEventListener("click", () => {
-          const nextMode = btn.dataset.dupMode || "standard";
+          const nextMode = btn.dataset.dupMode === "pixel" ? "pixel" : "exact";
           if (this.mode === nextMode || this.isLoading || this.isDeleting) return;
           this.mode = nextMode;
           this._syncModeButtons();
@@ -173,18 +174,21 @@
 
       this._refs.btnSelectSuggested?.addEventListener("click", () => {
         this._resetConfirm();
+        this.multiSelectMode = true;
         this._applySuggestedSelection(false);
         this._renderAll();
       });
 
       this._refs.btnSelectExact?.addEventListener("click", () => {
         this._resetConfirm();
+        this.multiSelectMode = true;
         this._applySuggestedSelection(true);
         this._renderAll();
       });
 
       this._refs.btnSelectNone?.addEventListener("click", () => {
         this._resetConfirm();
+        this.multiSelectMode = false;
         this.selectedForDelete.clear();
         this._renderAll();
       });
@@ -370,10 +374,13 @@
       this.isLoading = true;
       this._resetConfirm();
       if (this._refs.subtitle) {
-        this._refs.subtitle.textContent = "Analisando hashes SHA-256, impressão visual perceptual e astrometria WCS...";
+        this._refs.subtitle.textContent =
+          this.mode === "pixel"
+            ? "Analisando arquivos SHA-256 idênticos e conteúdo pixel a pixel exato..."
+            : "Analisando arquivos 100% idênticos bit a bit (SHA-256)...";
       }
       if (this._refs.groupList) {
-        this._refs.groupList.innerHTML = `<div class="dup-empty-side">Analisando capturas em busca de fotos repetidas...</div>`;
+        this._refs.groupList.innerHTML = `<div class="dup-empty-side">Analisando capturas em busca de fotos 100% idênticas...</div>`;
       }
 
       try {
@@ -389,15 +396,11 @@
         this.keepByGroup.clear();
         this.selectedForDelete.clear();
         this.ignoredGroups.clear();
+        this.multiSelectMode = false;
 
         for (const g of this.groups) {
           const keepId = g.recommendedKeepId || g.members?.[0]?.capture?.captureId;
           if (keepId) this.keepByGroup.set(g.groupId, keepId);
-          for (const m of g.members || []) {
-            if (m.capture?.captureId && m.capture.captureId !== keepId) {
-              this.selectedForDelete.add(m.capture.captureId);
-            }
-          }
         }
 
         if (this.groups.length > 0) {
@@ -427,8 +430,7 @@
           const cid = m.capture?.captureId;
           if (!cid || cid === keepId) continue;
           if (onlyExact) {
-            const isExact = m.exactSha256Match === true || Number(m.similarityPct || 0) >= 98.5;
-            if (isExact) this.selectedForDelete.add(cid);
+            if (m.exactSha256Match === true) this.selectedForDelete.add(cid);
           } else {
             this.selectedForDelete.add(cid);
           }
@@ -436,15 +438,34 @@
       }
     }
 
-    _selectGroup(groupId, rerender = true) {
+    _selectGroup(groupId, rerender = true, preferredCandidateId = null) {
+      this._resetConfirm();
       this.activeGroupId = groupId;
       const g = this._getActiveGroup();
       if (g) {
         const keepId = this.keepByGroup.get(g.groupId) || g.recommendedKeepId;
-        const firstOther = (g.members || []).find((m) => m.capture?.captureId !== keepId);
+        const preferred =
+          preferredCandidateId && preferredCandidateId !== keepId
+            ? (g.members || []).find((m) => m.capture?.captureId === preferredCandidateId)
+            : null;
+        const firstOther = preferred || (g.members || []).find((m) => m.capture?.captureId !== keepId);
         this.compareCandidateId = firstOther?.capture?.captureId || g.members?.[0]?.capture?.captureId || null;
+
+        if (!this.multiSelectMode) {
+          this.selectedForDelete.clear();
+          if (
+            !this.ignoredGroups.has(g.groupId) &&
+            this.compareCandidateId &&
+            this.compareCandidateId !== keepId
+          ) {
+            this.selectedForDelete.add(this.compareCandidateId);
+          }
+        }
       } else {
         this.compareCandidateId = null;
+        if (!this.multiSelectMode) {
+          this.selectedForDelete.clear();
+        }
       }
       this.zoom = 1.0;
       this.panX = 0.0;
@@ -461,15 +482,25 @@
       this._resetConfirm();
       this.keepByGroup.set(group.groupId, newKeepCaptureId);
       this.selectedForDelete.delete(newKeepCaptureId);
-      if (prevKeepId && !this.ignoredGroups.has(group.groupId)) {
-        this.selectedForDelete.add(prevKeepId);
-      }
 
       if (this.compareCandidateId === newKeepCaptureId) {
         this.compareCandidateId =
           prevKeepId ||
           group.members.find((m) => m.capture.captureId !== newKeepCaptureId)?.capture?.captureId ||
           null;
+      }
+
+      if (!this.multiSelectMode) {
+        this.selectedForDelete.clear();
+        if (
+          !this.ignoredGroups.has(group.groupId) &&
+          this.compareCandidateId &&
+          this.compareCandidateId !== newKeepCaptureId
+        ) {
+          this.selectedForDelete.add(this.compareCandidateId);
+        }
+      } else if (prevKeepId && !this.ignoredGroups.has(group.groupId)) {
+        this.selectedForDelete.add(prevKeepId);
       }
       this._renderAll();
     }
@@ -536,6 +567,9 @@
       this._refs.modeBtns.forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.dupMode === this.mode);
       });
+      if (this._refs.btnSelectExact) {
+        this._refs.btnSelectExact.classList.toggle("hidden", this.mode !== "pixel");
+      }
     }
 
     _syncViewModeButtons() {
@@ -569,10 +603,11 @@
       }
       const remCount = Number(this.scanResult.removableCapturesCount || 0);
       const reclaim = formatBytes(this.scanResult.reclaimableBytes || 0);
-      const engineNote = this.scanResult.perceptualEngineActive
-        ? "SHA-256 + Hash Visual 128-bit + WCS"
-        : "SHA-256 + Astrometria WCS";
-      this._refs.subtitle.textContent = `${gCount} grupo(s) com repetição • ${remCount} cópia(s) redundante(s) (${reclaim}) • Motor: ${engineNote}`;
+      const engineNote =
+        this.mode === "pixel"
+          ? (this.scanResult.perceptualEngineActive ? "SHA-256 + Pixels Exatos" : "SHA-256 Exato")
+          : "SHA-256 Exato (100% Idênticas)";
+      this._refs.subtitle.textContent = `${gCount} grupo(s) idêntico(s) • ${remCount} cópia(s) duplicada(s) (${reclaim}) • Motor: ${engineNote}`;
     }
 
     _renderGroupList() {
@@ -583,8 +618,8 @@
         listEl.innerHTML = `
           <div class="dup-empty-side">
             <div class="dup-empty-icon">✓</div>
-            <strong>Acervo limpo!</strong>
-            <span>Não encontramos fotos duplicadas neste nível de sensibilidade. Experimente o modo <em>Amplo</em> para revisar fotos do mesmo alvo celeste.</span>
+            <strong>Acervo sem duplicatas!</strong>
+            <span>Nenhuma foto 100% idêntica encontrada (${this.mode === "pixel" ? "Arquivo SHA-256 ou Pixels Exatos" : "Arquivo SHA-256"}). Fotos diferentes da mesma região do céu não são misturadas aqui — use <em>⚙ Camadas</em> para gerenciá-las.</span>
           </div>
         `;
         return;
@@ -648,10 +683,16 @@
           row.addEventListener("click", (evt) => {
             if (evt.target.closest("button, input, label")) return;
             if (this.activeGroupId !== g.groupId) {
-              this.activeGroupId = g.groupId;
+              this._selectGroup(g.groupId, true, !isKeep ? cid : null);
+              return;
             }
             if (!isKeep) {
               this.compareCandidateId = cid;
+              if (!this.multiSelectMode && !this.ignoredGroups.has(g.groupId)) {
+                this._resetConfirm();
+                this.selectedForDelete.clear();
+                this.selectedForDelete.add(cid);
+              }
             }
             this._renderAll();
           });
@@ -686,8 +727,14 @@
               if (chk.checked) {
                 this.ignoredGroups.delete(g.groupId);
                 this.selectedForDelete.add(cid);
+                if (g.groupId !== this.activeGroupId || this.selectedForDelete.size > 1) {
+                  this.multiSelectMode = true;
+                }
               } else {
                 this.selectedForDelete.delete(cid);
+                if (this.selectedForDelete.size === 0) {
+                  this.multiSelectMode = false;
+                }
               }
               this._renderAll();
             });
@@ -711,9 +758,14 @@
           this._resetConfirm();
           if (isIgnored) {
             this.ignoredGroups.delete(g.groupId);
-            for (const m of g.members || []) {
-              const cid = m.capture?.captureId;
-              if (cid && cid !== keepId) this.selectedForDelete.add(cid);
+            if (this.multiSelectMode) {
+              for (const m of g.members || []) {
+                const cid = m.capture?.captureId;
+                if (cid && cid !== keepId) this.selectedForDelete.add(cid);
+              }
+            } else if (g.groupId === this.activeGroupId && this.compareCandidateId && this.compareCandidateId !== keepId) {
+              this.selectedForDelete.clear();
+              this.selectedForDelete.add(this.compareCandidateId);
             }
           } else {
             this.ignoredGroups.add(g.groupId);
@@ -744,7 +796,7 @@
         }
         if (this._refs.candidateTabs) this._refs.candidateTabs.innerHTML = "";
         if (this._refs.diffTableWrap) {
-          this._refs.diffTableWrap.innerHTML = `<div class="dup-no-selection">Quando houver fotos repetidas ou com o mesmo enquadramento celeste, compare os detalhes técnicos e estrelas lado a lado aqui antes de limpar.</div>`;
+          this._refs.diffTableWrap.innerHTML = `<div class="dup-no-selection">Quando houver cópias 100% idênticas no acervo, compare os metadados e previews lado a lado aqui antes de limpar.</div>`;
         }
         if (this._refs.btnLocate) this._refs.btnLocate.classList.add("hidden");
         if (this._refs.btnSwapKeep) this._refs.btnSwapKeep.disabled = true;
@@ -777,7 +829,12 @@
             btn.textContent = `Cópia ${idx + 1}: ${getDisplayName(m.capture).slice(0, 18)}`;
             btn.addEventListener("click", () => {
               this.compareCandidateId = m.capture.captureId;
-              this._renderWorkspace();
+              if (!this.multiSelectMode && !this.ignoredGroups.has(group.groupId)) {
+                this._resetConfirm();
+                this.selectedForDelete.clear();
+                this.selectedForDelete.add(m.capture.captureId);
+              }
+              this._renderAll();
             });
             this._refs.candidateTabs.appendChild(btn);
           });
@@ -1068,10 +1125,19 @@
         }
       }
 
+      const activeGroup = this._getActiveGroup();
+      const isSingleActive =
+        count === 1 &&
+        activeGroup &&
+        this.compareCandidateId &&
+        this.selectedForDelete.has(this.compareCandidateId);
+
       if (this._refs.footerSummary) {
         this._refs.footerSummary.textContent =
           count > 0
-            ? `${count} foto(s) marcada(s) para limpeza • ${formatBytes(totalBytes)} serão liberados`
+            ? isSingleActive
+              ? `Comparação atual (Grupo #${activeGroup.groupId}): 1 cópia marcada • ${formatBytes(totalBytes)} será liberado`
+              : `${count} foto(s) marcada(s) para limpeza • ${formatBytes(totalBytes)} serão liberados`
             : "Nenhuma foto marcada para exclusão.";
       }
 
@@ -1084,10 +1150,16 @@
         if (this.isDeleting) {
           this._refs.btnCleanSelected.textContent = "Limpando duplicadas...";
         } else if (this.confirmingBatchDelete) {
-          this._refs.btnCleanSelected.textContent = `⚠ Confirmar Exclusão de ${count} Foto(s)`;
+          this._refs.btnCleanSelected.textContent = isSingleActive
+            ? `⚠ Confirmar Exclusão desta Cópia`
+            : `⚠ Confirmar Exclusão de ${count} Foto(s)`;
         } else {
           this._refs.btnCleanSelected.textContent =
-            count > 0 ? `🗑 Limpar ${count} Repetida(s) (${formatBytes(totalBytes)})` : "🗑 Limpar Selecionadas";
+            count > 0
+              ? isSingleActive
+                ? `🗑 Limpar Cópia Atual (${formatBytes(totalBytes)})`
+                : `🗑 Limpar ${count} Repetida(s) (${formatBytes(totalBytes)})`
+              : "🗑 Limpar Selecionadas";
         }
       }
     }

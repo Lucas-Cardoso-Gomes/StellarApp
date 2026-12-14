@@ -1370,6 +1370,194 @@
     });
   }
 
+  // --- Unify Mosaic Modal (Admin-only) ---
+  const unifyModal = document.getElementById("unifyModal");
+  const unifyStatCount = document.getElementById("unifyStatCount");
+  const unifyStatExposure = document.getElementById("unifyStatExposure");
+  const unifyStatCoverage = document.getElementById("unifyStatCoverage");
+  const unifyStatChunks = document.getElementById("unifyStatChunks");
+  const chkUnifyReplaceOriginals = document.getElementById("chkUnifyReplaceOriginals");
+  const unifyResultBox = document.getElementById("unifyResultBox");
+  const unifyResultTitle = document.getElementById("unifyResultTitle");
+  const unifyResultMeta = document.getElementById("unifyResultMeta");
+  const btnDownloadUnifiedResult = document.getElementById("btnDownloadUnifiedResult");
+  const unifyStatus = document.getElementById("unifyStatus");
+  const btnConfirmUnify = document.getElementById("btnConfirmUnify");
+  const btnCancelUnify = document.getElementById("btnCancelUnify");
+  const btnCloseUnifyModal = document.getElementById("btnCloseUnifyModal");
+  let unifyRunning = false;
+
+  function syncUnifyButtonLabel() {
+    if (!btnConfirmUnify || unifyRunning) return;
+    const replace = Boolean(chkUnifyReplaceOriginals?.checked);
+    btnConfirmUnify.textContent = replace
+      ? "⊞ Gerar Imagem Gigante & Unificar"
+      : "⊞ Apenas Gerar Imagem Gigante";
+  }
+
+  function openUnifyModal() {
+    if (!state.auth.isAdmin || !unifyModal) return;
+    if (photoConfig && photoConfig.isOpen) photoConfig.close();
+
+    const visibleCompleted = (state.captures || []).filter(
+      (c) => c && c.status === "COMPLETED" && c.isVisible !== false
+    );
+    const totalExp = visibleCompleted.reduce(
+      (acc, c) => acc + (Number.isFinite(Number(c.totalIntegrationSec)) && Number(c.totalIntegrationSec) > 0 ? Number(c.totalIntegrationSec) : 0),
+      0
+    );
+    const covPct = Number(state.lastStats?.skyCoveragePct || 0);
+    const activeChunks = Number(state.lastStats?.activeChunks || 0);
+
+    if (unifyStatCount) unifyStatCount.textContent = String(visibleCompleted.length);
+    if (unifyStatExposure) unifyStatExposure.textContent = formatDuration(totalExp);
+    if (unifyStatCoverage) unifyStatCoverage.textContent = `${covPct.toFixed(2)}%`;
+    if (unifyStatChunks) unifyStatChunks.textContent = String(activeChunks);
+
+    if (unifyResultBox) unifyResultBox.classList.add("hidden");
+    if (chkUnifyReplaceOriginals) chkUnifyReplaceOriginals.disabled = false;
+
+    const alreadySingleUnified =
+      visibleCompleted.length === 1 &&
+      String(visibleCompleted[0]?.solveMode || "").toUpperCase() === "UNIFIED";
+
+    if (chkUnifyReplaceOriginals) {
+      chkUnifyReplaceOriginals.checked = !alreadySingleUnified;
+    }
+
+    if (visibleCompleted.length === 0) {
+      if (unifyStatus) unifyStatus.textContent = "Nenhuma foto visível e integrada disponível para unificar.";
+      if (btnConfirmUnify) btnConfirmUnify.disabled = true;
+    } else if (state.lastStats?.engineBusy) {
+      if (unifyStatus) unifyStatus.textContent = "Aguarde o processamento atual da fila terminar antes de unificar.";
+      if (btnConfirmUnify) btnConfirmUnify.disabled = true;
+    } else {
+      if (unifyStatus) {
+        unifyStatus.textContent = alreadySingleUnified
+          ? "O mosaico já está consolidado em 1 camada unificada. Você pode gerar/baixar a imagem gigante ou adicionar novas fotos."
+          : `Pronto para somar ${visibleCompleted.length} camada(s) visível(is) em uma imagem gigante.`;
+      }
+      if (btnConfirmUnify) btnConfirmUnify.disabled = false;
+    }
+
+    syncUnifyButtonLabel();
+    unifyModal.classList.remove("hidden");
+  }
+
+  function closeUnifyModal() {
+    if (!unifyModal || unifyRunning) return;
+    unifyModal.classList.add("hidden");
+  }
+
+  if (chkUnifyReplaceOriginals) {
+    chkUnifyReplaceOriginals.addEventListener("change", () => syncUnifyButtonLabel());
+  }
+  if (btnCloseUnifyModal) btnCloseUnifyModal.addEventListener("click", () => closeUnifyModal());
+  if (btnCancelUnify) btnCancelUnify.addEventListener("click", () => closeUnifyModal());
+  if (unifyModal) {
+    unifyModal.addEventListener("click", (e) => {
+      if (e.target === unifyModal && !unifyRunning) closeUnifyModal();
+    });
+  }
+
+  const btnUnifyFromSystem = document.getElementById("btnUnifyFromSystem");
+  if (btnUnifyFromSystem) {
+    btnUnifyFromSystem.addEventListener("click", () => openUnifyModal());
+  }
+  const btnUnifyFromConfig = document.getElementById("btnUnifyFromConfig");
+  if (btnUnifyFromConfig) {
+    btnUnifyFromConfig.addEventListener("click", () => openUnifyModal());
+  }
+
+  if (btnConfirmUnify) {
+    btnConfirmUnify.addEventListener("click", async () => {
+      if (!state.auth.isAdmin || unifyRunning) return;
+      const replaceOriginals = Boolean(chkUnifyReplaceOriginals?.checked);
+
+      unifyRunning = true;
+      btnConfirmUnify.disabled = true;
+      if (btnCancelUnify) btnCancelUnify.disabled = true;
+      if (chkUnifyReplaceOriginals) chkUnifyReplaceOriginals.disabled = true;
+      if (unifyResultBox) unifyResultBox.classList.add("hidden");
+      btnConfirmUnify.innerHTML = `<span class="btn-spinner"></span> Gerando imagem gigante...`;
+      if (unifyStatus) {
+        unifyStatus.textContent = replaceOriginals
+          ? "Somando todas as camadas em uma imagem gigante e consolidando o acervo..."
+          : "Gerando imagem gigante do mosaico atual...";
+      }
+
+      try {
+        const res = await fetch("/api/mosaic/unify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ replaceOriginals }),
+        });
+
+        if (res.status === 401) {
+          await fetchAuthStatus();
+          closeUnifyModal();
+          return;
+        }
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Erro HTTP ${res.status}`);
+        }
+
+        const dimTxt = `${data.width || 0}×${data.height || 0} px`;
+        const mpVal = data.width && data.height ? ((data.width * data.height) / 1_000_000.0).toFixed(1) : "0";
+        const sizeTxt = formatBytes(Number(data.fileSizeBytes || 0));
+
+        if (unifyResultTitle) {
+          unifyResultTitle.textContent = data.replaceOriginals
+            ? `✓ ${data.unifiedCount} foto(s) unificadas em 1 camada gigante!`
+            : `✓ Imagem gigante gerada com ${data.unifiedCount} foto(s)!`;
+        }
+        if (unifyResultMeta) {
+          unifyResultMeta.textContent = `${data.imageFileName} • ${dimTxt} (${mpVal} MP) • ${sizeTxt} • ${Number(data.skyCoveragePct || 0).toFixed(2)}% do céu`;
+        }
+        if (btnDownloadUnifiedResult && data.downloadUrl) {
+          btnDownloadUnifiedResult.href = data.downloadUrl;
+          btnDownloadUnifiedResult.setAttribute("download", data.imageFileName || "mosaico_unificado.png");
+        }
+        if (unifyResultBox) unifyResultBox.classList.remove("hidden");
+
+        if (unifyStatus) {
+          unifyStatus.textContent = data.replaceOriginals
+            ? "Mosaico consolidado! Novas fotos incluídas a partir de agora aparecerão acima desta imagem gigante."
+            : "Imagem gigante pronta para download (suas camadas originais foram mantidas intactas).";
+        }
+
+        upsertToast("unify_ok", {
+          kind: "ok",
+          title: data.replaceOriginals ? "Fotos unificadas com sucesso!" : "Imagem gigante gerada!",
+          detail: `${data.unifiedCount} foto(s) → ${dimTxt} (${sizeTxt})`,
+          autoHideMs: 6000,
+        });
+
+        await refreshAll();
+        if (data.replaceOriginals) {
+          reloadMosaicPreservingView(data.mosaicVersion || Date.now(), true);
+          if (photoConfig) photoConfig.refreshOverlapBadge();
+          if (duplicateComparator) duplicateComparator.refreshDuplicateBadge();
+          if (unifyStatCount) unifyStatCount.textContent = "1";
+        }
+      } catch (err) {
+        if (unifyStatus) {
+          unifyStatus.textContent = `Erro ao unificar: ${err?.message || "Tente novamente."}`;
+        }
+      } finally {
+        unifyRunning = false;
+        if (btnCancelUnify) btnCancelUnify.disabled = false;
+        if (chkUnifyReplaceOriginals) chkUnifyReplaceOriginals.disabled = false;
+        if (btnConfirmUnify) {
+          btnConfirmUnify.disabled = false;
+          syncUnifyButtonLabel();
+        }
+      }
+    });
+  }
+
   // --- 2D Canvas Overlays (Sacred Coordinate & Projection Logic) ---
   function imgPtToScreen(px, py) {
     const vp = viewer.viewport.imageToViewportCoordinates(px, py);
@@ -1741,6 +1929,7 @@
               duplicateComparator.open();
             }
           },
+          onUnifyPhotos: () => openUnifyModal(),
           onOpenUploadModal: () => openUploadModal(),
           onOpenBatchModal: () => openBatchModal(),
           onDeleteCapture: (cap, btnEl) => deleteCapture(cap, btnEl),
@@ -1822,7 +2011,8 @@
   function openLightbox(cap) {
     if (!cap) return;
     const isTiff = /\.tiff?$/i.test(cap.imageFileName || "");
-    const fileToShow = isTiff
+    const isUnified = String(cap.solveMode || "").toUpperCase() === "UNIFIED";
+    const fileToShow = isTiff || isUnified
       ? (cap.previewFileName || "preview_stretched.jpg")
       : (cap.imageFileName || cap.previewFileName || "preview_stretched.jpg");
     const label = cap.imageFileName && !/^input\./i.test(cap.imageFileName)
@@ -2008,6 +2198,7 @@
       // Close any admin-only modals if session expired or logged out
       if (photoConfig && photoConfig.isOpen) photoConfig.close();
       if (duplicateComparator && duplicateComparator.isOpen) duplicateComparator.close();
+      if (unifyModal && !unifyRunning) unifyModal.classList.add("hidden");
       const upModal = document.getElementById("uploadModal");
       if (upModal) upModal.classList.add("hidden");
       const bModal = document.getElementById("batchModal");

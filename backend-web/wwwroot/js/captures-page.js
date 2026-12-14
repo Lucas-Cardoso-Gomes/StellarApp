@@ -146,6 +146,7 @@
 
   function getSolveKind(cap) {
     const mode = String(cap?.solveMode || "").toUpperCase();
+    if (mode === "UNIFIED") return "UNIFIED";
     if (cap?.isBlindSolve === true || mode === "BLIND") return "BLIND";
     if (mode === "GUIDED") return "GUIDED";
     return "";
@@ -291,6 +292,7 @@
       this.onOpenLightbox = typeof options.onOpenLightbox === "function" ? options.onOpenLightbox : () => {};
       this.onOpenLayerConfig = typeof options.onOpenLayerConfig === "function" ? options.onOpenLayerConfig : () => {};
       this.onOpenDuplicates = typeof options.onOpenDuplicates === "function" ? options.onOpenDuplicates : () => {};
+      this.onUnifyPhotos = typeof options.onUnifyPhotos === "function" ? options.onUnifyPhotos : () => {};
       this.onOpenUploadModal = typeof options.onOpenUploadModal === "function" ? options.onOpenUploadModal : () => {};
       this.onOpenBatchModal = typeof options.onOpenBatchModal === "function" ? options.onOpenBatchModal : () => {};
       this.onDeleteCapture = typeof options.onDeleteCapture === "function" ? options.onDeleteCapture : async () => {};
@@ -713,6 +715,14 @@
             : "");
         dupBtn.addEventListener("click", () => this.onOpenDuplicates());
         headerActions.appendChild(dupBtn);
+
+        const unifyBtn = document.createElement("button");
+        unifyBtn.type = "button";
+        unifyBtn.className = "cp-btn";
+        unifyBtn.title = "Somar todas as fotos visíveis em uma única imagem gigante e consolidar camadas";
+        unifyBtn.textContent = "⊞ Unificar Fotos";
+        unifyBtn.addEventListener("click", () => this.onUnifyPhotos());
+        headerActions.appendChild(unifyBtn);
 
         const failedCount = Number(this.stats?.failedCaptures ?? 0);
         if (failedCount > 0) {
@@ -1745,11 +1755,13 @@
 
     _buildMediaEl(cap, vm) {
       const solveChipHtml =
-        vm.solveKind === "BLIND"
-          ? `<span class="cp-chip cp-chip-blind">BLIND</span>`
-          : vm.solveKind === "GUIDED"
-            ? `<span class="cp-chip cp-chip-guided">GUIDED</span>`
-            : "";
+        vm.solveKind === "UNIFIED"
+          ? `<span class="cp-chip cp-chip-unified">UNIFICADA</span>`
+          : vm.solveKind === "BLIND"
+            ? `<span class="cp-chip cp-chip-blind">BLIND</span>`
+            : vm.solveKind === "GUIDED"
+              ? `<span class="cp-chip cp-chip-guided">GUIDED</span>`
+              : "";
 
       const statusChipHtml = this.isAdmin
         ? `<span class="cp-status-badge cp-status-${escapeHtml(cap.status)}">${escapeHtml(cap.status)}</span>`
@@ -1956,11 +1968,13 @@
         if (this.isAdmin && cap.isVisible === false) tr.classList.add("is-hidden-layer");
 
         const solveBadge =
-          vm.solveKind === "BLIND"
-            ? `<span class="cp-chip cp-chip-blind">BLIND</span>`
-            : vm.solveKind === "GUIDED"
-              ? `<span class="cp-chip cp-chip-guided">GUIDED</span>`
-              : "";
+          vm.solveKind === "UNIFIED"
+            ? `<span class="cp-chip cp-chip-unified">UNIFICADA</span>`
+            : vm.solveKind === "BLIND"
+              ? `<span class="cp-chip cp-chip-blind">BLIND</span>`
+              : vm.solveKind === "GUIDED"
+                ? `<span class="cp-chip cp-chip-guided">GUIDED</span>`
+                : "";
 
         const captureCellHtml = `
           <div class="cp-tbl-name-col">
@@ -2163,6 +2177,16 @@
       viewPhotoBtn.textContent = "🔍 Ver Foto";
       viewPhotoBtn.addEventListener("click", () => this.onOpenLightbox(cap));
       actionsEl.appendChild(viewPhotoBtn);
+
+      if (String(cap.solveMode || "").toUpperCase() === "UNIFIED") {
+        const dlLink = document.createElement("a");
+        dlLink.className = "cp-btn cp-btn-sm";
+        dlLink.href = `/api/captures/${encodeURIComponent(cap.captureId)}/download`;
+        dlLink.setAttribute("download", cap.imageFileName || "mosaico_unificado.png");
+        dlLink.title = "Baixar imagem gigante unificada em resolução completa";
+        dlLink.textContent = "⬇ Baixar Gigante";
+        actionsEl.appendChild(dlLink);
+      }
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";

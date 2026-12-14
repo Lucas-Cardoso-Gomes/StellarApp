@@ -268,11 +268,35 @@ public class DuplicateGroupDto
 
 public class DuplicateScanResultDto
 {
-    public string Mode { get; set; } = "standard";
+    public string Mode { get; set; } = "exact";
     public bool PerceptualEngineActive { get; set; }
     public int TotalCapturesScanned { get; set; }
     public int DuplicateGroupCount { get; set; }
     public int RemovableCapturesCount { get; set; }
     public long ReclaimableBytes { get; set; }
     public List<DuplicateGroupDto> Groups { get; set; } = new();
+}
+
+public class UnifyMosaicRequestDto
+{
+    public bool ReplaceOriginals { get; set; } = true;
+}
+
+public class UnifyMosaicResponseDto
+{
+    public string? UnifiedCaptureId { get; set; }
+    public bool ReplaceOriginals { get; set; }
+    public string ImageFileName { get; set; } = string.Empty;
+    public string DownloadUrl { get; set; } = string.Empty;
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public long FileSizeBytes { get; set; }
+    public int UnifiedCount { get; set; }
+    public int RemovedOriginalsCount { get; set; }
+    public double? TotalIntegrationSec { get; set; }
+    public int MatchedStars { get; set; }
+    public int FrameCount { get; set; }
+    public double SkyCoveragePct { get; set; }
+    public double SkyCoverageSqDeg { get; set; }
+    public long MosaicVersion { get; set; }
 }
