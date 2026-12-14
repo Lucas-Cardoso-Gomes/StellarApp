@@ -75,14 +75,51 @@ function Find-FreeTcpPort {
 
 $PreferredPyPort = if ($env:ASTRO_PYTHON_PORT) { [int]$env:ASTRO_PYTHON_PORT } else { 8011 }
 $WebPort = if ($env:ASTRO_WEB_PORT) { [int]$env:ASTRO_WEB_PORT } else { 5000 }
+$UseHttps = ($env:ASTRO_DISABLE_HTTPS -ne "1")
+$WebScheme = if ($UseHttps) { "https" } else { "http" }
 $PythonPort = Find-FreeTcpPort -StartPort $PreferredPyPort
 if ($PythonPort -ne $PreferredPyPort) {
     Write-Host "      Porta $PreferredPyPort ja estava ocupada; usando porta livre $PythonPort para o motor Python." -ForegroundColor Yellow
 }
 
+$env:ASTRO_WEB_PORT = "$WebPort"
 $env:ASTRO_PYTHON_PORT = "$PythonPort"
 $env:ASTRO_PYTHON_URL = "http://127.0.0.1:$PythonPort"
-$env:ASTRO_BACKEND_URL = "http://127.0.0.1:$WebPort"
+$env:ASTRO_BACKEND_URL = "${WebScheme}://127.0.0.1:$WebPort"
+
+if (-not ("AstroTlsHealthProbe" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Net;
+public static class AstroTlsHealthProbe {
+    static AstroTlsHealthProbe() {
+        try {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        } catch {}
+    }
+    public static bool Check(string url, bool allowSelfSigned) {
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = "GET";
+        req.Timeout = 2000;
+        req.ReadWriteTimeout = 2000;
+        if (allowSelfSigned) {
+            req.ServerCertificateValidationCallback = delegate { return true; };
+        }
+        using (var resp = (HttpWebResponse)req.GetResponse()) {
+            return (int)resp.StatusCode == 200;
+        }
+    }
+}
+"@
+}
+
+function Test-BackendHealth {
+    param(
+        [string]$Uri,
+        [bool]$AllowSelfSigned = $true
+    )
+    return [AstroTlsHealthProbe]::Check($Uri, $AllowSelfSigned)
+}
 
 try {
     # 4. Start Python scientific engine (127.0.0.1:$PythonPort)
@@ -128,42 +165,47 @@ try {
         }
     }
 
-    # 5. Start C# ASP.NET Core web server bound to *:$WebPort (dual-stack IPv4 + IPv6, LAN Wi-Fi accessible)
-    Write-Host "[5/5] Iniciando servidor web C# em http://*:$WebPort (IPv4 + IPv6)..." -ForegroundColor Yellow
+    # 5. Start C# ASP.NET Core web server bound to *:$WebPort (dual-stack IPv4 + IPv6, HTTPS self-signed by default)
+    $TlsLabel = if ($UseHttps) { "HTTPS TLS auto-assinado" } else { "HTTP" }
+    Write-Host "[5/5] Iniciando servidor web C# ($TlsLabel) em ${WebScheme}://*:$WebPort (IPv4 + IPv6)..." -ForegroundColor Yellow
     $DllPath = Join-Path $BackendDir "bin\Release\net8.0\AstroObservatory.dll"
     $DotnetProc = Start-Process -FilePath "dotnet" `
-        -ArgumentList "`"$DllPath`" --urls http://*:$WebPort" `
+        -ArgumentList "`"$DllPath`" --urls ${WebScheme}://*:$WebPort" `
         -WorkingDirectory $BackendDir `
         -PassThru `
         -NoNewWindow
 
     $webReady = $false
+    $HealthUri = "${WebScheme}://127.0.0.1:$WebPort/api/health"
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Milliseconds 500
         if ($DotnetProc.HasExited) {
             throw "Servidor ASP.NET Core encerrou inesperadamente (codigo $($DotnetProc.ExitCode)). Verifique se a porta $WebPort ja esta em uso."
         }
         try {
-            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$WebPort/api/health" -UseBasicParsing -TimeoutSec 2
-            if ($resp.StatusCode -eq 200) {
+            if (Test-BackendHealth -Uri $HealthUri -AllowSelfSigned $UseHttps) {
                 $webReady = $true
                 break
             }
         } catch {}
     }
     if (-not $webReady) {
-        throw "Servidor ASP.NET Core nao respondeu em http://127.0.0.1:$WebPort/api/health"
+        throw "Servidor ASP.NET Core nao respondeu em $HealthUri"
     }
 
     Write-Host ""
     Write-Host "Observatorio pronto!" -ForegroundColor Green
-    Write-Host "  Interface Web Local: http://localhost:$WebPort" -ForegroundColor White
+    Write-Host "  Interface Web Local: ${WebScheme}://localhost:$WebPort" -ForegroundColor White
+    if ($UseHttps) {
+        $CerFile = Join-Path $DataDir "tls\observatory-https.cer"
+        Write-Host "  TLS Auto-Assinado:   $CerFile (no 1o acesso do navegador: Avancado -> Prosseguir)" -ForegroundColor DarkCyan
+    }
 
     $LanIpsV4 = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -ne "127.0.0.1" -and $_.PrefixOrigin -ne "WellKnown" } |
         Select-Object -ExpandProperty IPAddress -Unique
     foreach ($ip in $LanIpsV4) {
-        Write-Host "  IPv4 na Rede Wi-Fi (configurar no AstroStacker): http://${ip}:$WebPort" -ForegroundColor Cyan
+        Write-Host "  IPv4 na Rede Wi-Fi (configurar no AstroStacker): ${WebScheme}://${ip}:$WebPort" -ForegroundColor Cyan
     }
 
     $LanIpsV6 = Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
@@ -176,13 +218,13 @@ try {
         ForEach-Object { ($_.IPAddress -split '%')[0] } |
         Select-Object -Unique
     foreach ($ip6 in $LanIpsV6) {
-        Write-Host "  IPv6 na Rede Wi-Fi (configurar no AstroStacker): http://[${ip6}]:$WebPort" -ForegroundColor Cyan
+        Write-Host "  IPv6 na Rede Wi-Fi (configurar no AstroStacker): ${WebScheme}://[${ip6}]:$WebPort" -ForegroundColor Cyan
     }
 
     Write-Host ""
     Write-Host "Pressione Ctrl+C ou feche esta janela para encerrar o Observatorio." -ForegroundColor DarkGray
 
-    Start-Process "http://localhost:$WebPort"
+    Start-Process "${WebScheme}://localhost:$WebPort"
     Wait-Process -Id $DotnetProc.Id
 }
 finally {

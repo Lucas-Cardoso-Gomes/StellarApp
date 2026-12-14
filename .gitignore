@@ -37,3 +37,4 @@ data/observatory.db-shm
 data/observatory.db-wal
 data/star_catalog.db
 data/deep_sky_catalog.json
+data/tls/*

@@ -142,19 +142,39 @@ data class SyncConfig(
     val serverHost: String = "192.168.1.100",
     val serverPort: Int = 5000
 ) {
+    private val rawTrimmed: String
+        get() = serverHost.trim()
+
+    val explicitScheme: String?
+        get() = when {
+            rawTrimmed.startsWith("https://", ignoreCase = true) -> "https"
+            rawTrimmed.startsWith("http://", ignoreCase = true) -> "http"
+            else -> null
+        }
+
+    private val formattedHostPort: String
+        get() {
+            val withoutScheme = when {
+                rawTrimmed.startsWith("https://", ignoreCase = true) -> rawTrimmed.substring(8)
+                rawTrimmed.startsWith("http://", ignoreCase = true) -> rawTrimmed.substring(7)
+                else -> rawTrimmed
+            }.trimEnd('/')
+            val formattedHost = if (withoutScheme.contains(':') && !withoutScheme.startsWith('[')) {
+                "[$withoutScheme]"
+            } else {
+                withoutScheme
+            }
+            return "$formattedHost:$serverPort"
+        }
+
     val baseUrl: String
         get() {
-            val cleaned = serverHost.trim()
-                .removePrefix("http://")
-                .removePrefix("https://")
-                .trimEnd('/')
-            val formattedHost = if (cleaned.contains(':') && !cleaned.startsWith('[')) {
-                "[$cleaned]"
-            } else {
-                cleaned
-            }
-            return "http://$formattedHost:$serverPort/"
+            val scheme = explicitScheme ?: "https"
+            return "$scheme://$formattedHostPort/"
         }
+
+    val fallbackHttpBaseUrl: String?
+        get() = if (explicitScheme == null) "http://$formattedHostPort/" else null
 }
 
 data class ConnectionTestResult(

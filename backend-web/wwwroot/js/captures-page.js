@@ -290,6 +290,7 @@
       this.onViewOnMap = typeof options.onViewOnMap === "function" ? options.onViewOnMap : () => {};
       this.onOpenLightbox = typeof options.onOpenLightbox === "function" ? options.onOpenLightbox : () => {};
       this.onOpenLayerConfig = typeof options.onOpenLayerConfig === "function" ? options.onOpenLayerConfig : () => {};
+      this.onOpenDuplicates = typeof options.onOpenDuplicates === "function" ? options.onOpenDuplicates : () => {};
       this.onOpenUploadModal = typeof options.onOpenUploadModal === "function" ? options.onOpenUploadModal : () => {};
       this.onOpenBatchModal = typeof options.onOpenBatchModal === "function" ? options.onOpenBatchModal : () => {};
       this.onDeleteCapture = typeof options.onDeleteCapture === "function" ? options.onDeleteCapture : async () => {};
@@ -303,6 +304,7 @@
       this.selectedCaptureId = null;
       this.deletingCaptureIds = new Set();
       this.pendingOverlapsCount = 0;
+      this.duplicateRemovableCount = 0;
       this.isActive = false;
 
       this.searchQuery = "";
@@ -361,6 +363,9 @@
       }
       if ("pendingOverlapsCount" in payload) {
         this.pendingOverlapsCount = Number(payload.pendingOverlapsCount || 0);
+      }
+      if ("duplicateRemovableCount" in payload) {
+        this.duplicateRemovableCount = Number(payload.duplicateRemovableCount || 0);
       }
 
       if (!this.isAdmin) {
@@ -697,6 +702,17 @@
             : "");
         layersBtn.addEventListener("click", () => this.onOpenLayerConfig(null));
         headerActions.appendChild(layersBtn);
+
+        const dupBtn = document.createElement("button");
+        dupBtn.type = "button";
+        dupBtn.className = "cp-btn";
+        dupBtn.innerHTML =
+          `⧉ Comparar Duplicadas` +
+          (this.duplicateRemovableCount > 0
+            ? ` <span class="cp-pill-badge">${escapeHtml(this.duplicateRemovableCount)}</span>`
+            : "");
+        dupBtn.addEventListener("click", () => this.onOpenDuplicates());
+        headerActions.appendChild(dupBtn);
 
         const failedCount = Number(this.stats?.failedCaptures ?? 0);
         if (failedCount > 0) {

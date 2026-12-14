@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using AstroObservatory.Data;
 using AstroObservatory.Models;
@@ -28,9 +29,48 @@ Directory.CreateDirectory(capturesDir);
 Directory.CreateDirectory(solvedDir);
 Directory.CreateDirectory(mosaicTilesDir);
 
+var capturesDirFull = Path.GetFullPath(capturesDir)
+    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+var solvedDirFull = Path.GetFullPath(solvedDir)
+    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+int webPort = int.TryParse(Environment.GetEnvironmentVariable("ASTRO_WEB_PORT"), out var parsedWebPort) &&
+              parsedWebPort is > 0 and <= 65535
+    ? parsedWebPort
+    : 5000;
+
+bool httpsEnabled = !string.Equals(
+    Environment.GetEnvironmentVariable("ASTRO_DISABLE_HTTPS"),
+    "1",
+    StringComparison.OrdinalIgnoreCase);
+
+string webScheme = httpsEnabled ? "https" : "http";
+X509Certificate2? httpsCertificate = null;
+if (httpsEnabled)
+{
+    var (cert, _, _) = SelfSignedCertificateService.EnsureServerCertificate(dataDir);
+    httpsCertificate = cert;
+}
+
+bool hasExplicitUrls =
+    !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ASPNETCORE_URLS")) ||
+    args.Any(a => a.StartsWith("--urls", StringComparison.OrdinalIgnoreCase));
+
+if (!hasExplicitUrls)
+{
+    builder.WebHost.UseUrls($"{webScheme}://*:{webPort}");
+}
+
 builder.WebHost.ConfigureKestrel(options =>
 {
     options.Limits.MaxRequestBodySize = 512L * 1024 * 1024;
+    if (httpsCertificate is not null)
+    {
+        options.ConfigureHttpsDefaults(httpsOptions =>
+        {
+            httpsOptions.ServerCertificate = httpsCertificate;
+        });
+    }
 });
 
 builder.Services.Configure<FormOptions>(options =>
@@ -50,10 +90,18 @@ builder.Services.AddHttpClient<PythonEngineClient>(client =>
 builder.Services.AddHostedService<PendingCaptureRecoveryService>();
 
 builder.Services.AddSingleton<AdminAuthService>();
+builder.Services.AddSingleton<DuplicateCaptureService>();
 builder.Services.AddSingleton(new BlankTileProvider(mosaicTilesDir));
 builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
 
 var app = builder.Build();
+app.Use(async (ctx, next) =>
+{
+    ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    ctx.Response.Headers["X-Frame-Options"] = "SAMEORIGIN";
+    ctx.Response.Headers["Referrer-Policy"] = "same-origin";
+    await next();
+});
 app.UseCors();
 
 // Initialize SQLite with WAL mode & safe idempotent schema migration for existing DBs
@@ -258,7 +306,43 @@ app.Use(async (ctx, next) =>
     await next();
 });
 
-static List<string> GetLocalLanUrls(int port)
+static bool IsSafeCaptureId(string? id)
+{
+    if (string.IsNullOrWhiteSpace(id)) return false;
+    if (id.Length > 80) return false;
+    if (id is "." or "..") return false;
+    foreach (var ch in id)
+    {
+        if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('-' or '_'))
+            return false;
+    }
+    return true;
+}
+
+static bool TryResolveChildPath(string normalizedBaseDirWithSlash, string relativeSegment, out string fullPath)
+{
+    fullPath = string.Empty;
+    if (string.IsNullOrWhiteSpace(relativeSegment)) return false;
+    try
+    {
+        var combined = Path.GetFullPath(Path.Combine(normalizedBaseDirWithSlash, relativeSegment));
+        if (!combined.StartsWith(normalizedBaseDirWithSlash, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(combined.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar,
+                          normalizedBaseDirWithSlash,
+                          StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        fullPath = combined;
+        return true;
+    }
+    catch
+    {
+        return false;
+    }
+}
+
+static List<string> GetLocalLanUrls(int port, string scheme)
 {
     var urls = new List<string>();
     try
@@ -276,7 +360,7 @@ static List<string> GetLocalLanUrls(int port)
 
                 if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
                 {
-                    urls.Add($"http://{ua.Address}:{port}");
+                    urls.Add($"{scheme}://{ua.Address}:{port}");
                 }
                 else if (ua.Address.AddressFamily == AddressFamily.InterNetworkV6 &&
                          !ua.Address.IsIPv6LinkLocal &&
@@ -286,7 +370,7 @@ static List<string> GetLocalLanUrls(int port)
                     var ipText = ua.Address.ToString();
                     var scopeIdx = ipText.IndexOf('%');
                     if (scopeIdx >= 0) ipText = ipText[..scopeIdx];
-                    urls.Add($"http://[{ipText}]:{port}");
+                    urls.Add($"{scheme}://[{ipText}]:{port}");
                 }
             }
         }
@@ -306,7 +390,11 @@ static void PopulateTelemetryFields(CaptureRecord record, string telemetryRawJso
     if (root.TryGetProperty("capture_id", out var cidProp) &&
         !string.IsNullOrWhiteSpace(cidProp.GetString()))
     {
-        record.CaptureId = cidProp.GetString()!.Trim();
+        var candidateId = cidProp.GetString()!.Trim();
+        if (IsSafeCaptureId(candidateId))
+        {
+            record.CaptureId = candidateId;
+        }
     }
     if (root.TryGetProperty("timestamp_utc", out var tsProp))
     {
@@ -428,6 +516,13 @@ app.MapPost("/api/auth/setup", async (
     ObservatoryDbContext db,
     AdminAuthService auth) =>
 {
+    if (!AdminAuthService.IsPrivateLanOrLoopback(ctx))
+    {
+        return Results.Json(
+            new { error = "Configuração inicial de senha permitida apenas na máquina local ou na mesma rede local." },
+            statusCode: StatusCodes.Status403Forbidden);
+    }
+
     if (auth.IsRateLimited(ctx))
     {
         return Results.Json(
@@ -544,10 +639,11 @@ app.MapGet("/api/health", async (HttpContext ctx, AdminAuthService auth, PythonE
     return Results.Ok(new
     {
         status = "ok",
+        https = httpsEnabled,
         pythonEngineOnline = pyHealthy,
         hardware = hw,
         reprocessStatus,
-        localLanUrls = GetLocalLanUrls(5000),
+        localLanUrls = GetLocalLanUrls(webPort, webScheme),
         timestampUtc = DateTime.UtcNow.ToString("O")
     });
 });
@@ -639,13 +735,16 @@ async Task<(CaptureRecord Record, bool Queued)> SaveSingleCaptureAsync(
         PopulateTelemetryFields(record, telemetryRaw);
     }
 
-    // Ensure unique folder even if client resends same capture_id
-    if (await db.Captures.AnyAsync(c => c.CaptureId == record.CaptureId))
+    // Ensure safe, unique folder even if client resends same or malformed capture_id
+    if (!IsSafeCaptureId(record.CaptureId) || await db.Captures.AnyAsync(c => c.CaptureId == record.CaptureId))
     {
         record.CaptureId = Guid.NewGuid().ToString();
     }
 
-    var capDir = Path.Combine(capturesDir, record.CaptureId);
+    if (!TryResolveChildPath(capturesDirFull, record.CaptureId, out var capDir))
+    {
+        throw new InvalidOperationException("Invalid capture directory identifier.");
+    }
     Directory.CreateDirectory(capDir);
 
     var savedImageName = SanitizeImageFileName(imageFile);
@@ -1533,6 +1632,7 @@ app.MapPut("/api/captures/layers", async (
 
 app.MapGet("/api/captures/{id}", async (string id, HttpContext ctx, ObservatoryDbContext db, AdminAuthService auth) =>
 {
+    if (!IsSafeCaptureId(id)) return Results.BadRequest(new { error = "Identificador de captura inválido." });
     var cap = await db.Captures.FindAsync(id);
     if (cap is null) return Results.NotFound();
 
@@ -1676,8 +1776,118 @@ static async Task SafeDeleteDirectoryAsync(string path)
     }
 }
 
-app.MapDelete("/api/captures/{id}", async (string id, ObservatoryDbContext db) =>
+app.MapGet("/api/captures/duplicates", async (
+    string? mode,
+    ObservatoryDbContext db,
+    PythonEngineClient pyClient,
+    DuplicateCaptureService dupService) =>
 {
+    var records = await db.Captures
+        .OrderByDescending(c => c.LayerOrder)
+        .ThenByDescending(c => c.CreatedUtc)
+        .ToListAsync();
+
+    var dtos = new List<CaptureListItemDto>(records.Count);
+    foreach (var cap in records)
+    {
+        var meta = await GetTechnicalMetaAsync(cap);
+        dtos.Add(BuildCaptureListItemDto(cap, meta, isAdmin: true));
+    }
+
+    var pHashes = records.Count > 1
+        ? await pyClient.GetPerceptualHashesAsync()
+        : null;
+
+    var scanResult = dupService.ScanDuplicates(dtos, capturesDir, pHashes, mode);
+    return Results.Ok(scanResult);
+}).WithMetadata(new RequireAdminMetadata());
+
+app.MapPost("/api/captures/delete-batch", async (
+    BatchDeleteCapturesRequestDto req,
+    ObservatoryDbContext db,
+    PythonEngineClient pyClient,
+    DuplicateCaptureService dupService) =>
+{
+    if (req.CaptureIds is null || req.CaptureIds.Count == 0)
+        return Results.BadRequest(new { error = "Nenhuma captura informada para exclusão." });
+
+    var validIds = req.CaptureIds
+        .Where(IsSafeCaptureId)
+        .Distinct(StringComparer.Ordinal)
+        .ToList();
+
+    if (validIds.Count == 0)
+        return Results.BadRequest(new { error = "Nenhum identificador válido informado." });
+
+    var toDelete = await db.Captures
+        .Where(c => validIds.Contains(c.CaptureId))
+        .ToListAsync();
+
+    if (toDelete.Count == 0)
+        return Results.Ok(new { deletedCount = 0, deletedIds = Array.Empty<string>(), reprocessing = false });
+
+    bool hadVisibleCompleted = toDelete.Any(c => c.Status == "COMPLETED" && c.IsVisible);
+    var deletedIds = toDelete.Select(c => c.CaptureId).ToList();
+
+    db.Captures.RemoveRange(toDelete);
+
+    var relatedResolved = await db.ResolvedOverlaps
+        .Where(r => deletedIds.Contains(r.CaptureIdA) || deletedIds.Contains(r.CaptureIdB))
+        .ToListAsync();
+    if (relatedResolved.Count > 0)
+    {
+        db.ResolvedOverlaps.RemoveRange(relatedResolved);
+    }
+
+    await db.SaveChangesAsync();
+
+    foreach (var id in deletedIds)
+    {
+        if (TryResolveChildPath(capturesDirFull, id, out var dir))
+        {
+            await SafeDeleteDirectoryAsync(dir);
+        }
+
+        if (TryResolveChildPath(solvedDirFull, $"{id}_wcs.json", out var wcsFile))
+        {
+            try
+            {
+                if (File.Exists(wcsFile)) File.Delete(wcsFile);
+            }
+            catch { }
+        }
+
+        technicalMetaCache.TryRemove(id, out _);
+        dupService.RemoveFromCache(id);
+    }
+
+    bool reprocessing = false;
+    int reprocessJobId = 0;
+    ReprocessStatusDto? reprocessStatus = null;
+    if (req.Reprocess && hadVisibleCompleted)
+    {
+        var (ok, jobId, _, _, status) = await pyClient.TriggerMosaicReprocessDetailedAsync();
+        reprocessing = ok;
+        reprocessJobId = jobId;
+        reprocessStatus = status;
+    }
+
+    return Results.Ok(new
+    {
+        deletedCount = deletedIds.Count,
+        deletedIds,
+        hadVisibleCompleted,
+        reprocessing,
+        reprocessJobId,
+        reprocessStatus
+    });
+}).WithMetadata(new RequireAdminMetadata());
+
+app.MapDelete("/api/captures/{id}", async (string id, ObservatoryDbContext db, DuplicateCaptureService dupService) =>
+{
+    if (!IsSafeCaptureId(id))
+        return Results.BadRequest(new { error = "Identificador de captura inválido." });
+
     var cap = await db.Captures.FindAsync(id);
     if (cap is null) return Results.NotFound();
 
@@ -1691,17 +1901,22 @@ app.MapDelete("/api/captures/{id}", async (string id, ObservatoryDbContext db) =
     }
     await db.SaveChangesAsync();
 
-    var dir = Path.Combine(capturesDir, id);
-    await SafeDeleteDirectoryAsync(dir);
-
-    var wcsFile = Path.Combine(solvedDir, $"{id}_wcs.json");
-    try
+    if (TryResolveChildPath(capturesDirFull, id, out var dir))
     {
-        if (File.Exists(wcsFile)) File.Delete(wcsFile);
+        await SafeDeleteDirectoryAsync(dir);
     }
-    catch { }
+
+    if (TryResolveChildPath(solvedDirFull, $"{id}_wcs.json", out var wcsFile))
+    {
+        try
+        {
+            if (File.Exists(wcsFile)) File.Delete(wcsFile);
+        }
+        catch { }
+    }
 
     technicalMetaCache.TryRemove(id, out _);
+    dupService.RemoveFromCache(id);
 
     return Results.Ok(new { deleted = id });
 }).WithMetadata(new RequireAdminMetadata());
@@ -1711,6 +1926,7 @@ app.MapPost("/api/internal/captures/{id}/status", async (
     StatusUpdateWebhookDto dto,
     ObservatoryDbContext db) =>
 {
+    if (!IsSafeCaptureId(id)) return Results.BadRequest();
     var cap = await db.Captures.FindAsync(id);
     if (cap is null) return Results.NotFound();
 
@@ -1853,7 +2069,7 @@ app.MapGet("/api/observatory/stats", async (
         ActiveJob = activeJob,
         Hardware = hwStatus,
         ReprocessStatus = reprocessStatus,
-        LocalLanUrls = GetLocalLanUrls(5000)
+        LocalLanUrls = GetLocalLanUrls(webPort, webScheme)
     });
 });
 

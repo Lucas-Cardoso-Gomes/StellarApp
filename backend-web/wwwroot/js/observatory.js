@@ -97,6 +97,7 @@
     catalog: { constellations: [], objects: [] },
     lastStats: null,
     pendingOverlapsCount: 0,
+    duplicateRemovableCount: 0,
     selectedCaptureId: null,
     selectedCaptureIds: new Set(),
     hoveredCaptureId: null,
@@ -1314,6 +1315,61 @@
     if (photoConfig) photoConfig.open();
   });
 
+  const duplicateCountBadge = document.getElementById("duplicateCountBadge");
+  const duplicateComparator = window.DuplicateComparatorModal
+    ? new window.DuplicateComparatorModal({
+        onLocateOnMap: (ra, dec, fov) => {
+          navigateTo("sky");
+          requestAnimationFrame(() => locateOnSky(ra, dec, fov));
+        },
+        onCleaned: (result) => {
+          const deletedCount = Number(result?.deletedCount || 0);
+          if (result && result.reprocessing) {
+            state.trackedReprocessJobId = result.reprocessJobId || -1;
+            state.reprocessActionLabel = "Limpeza";
+            setReprocessButtonBusy(true, "Reprocessando...");
+            upsertToast("reprocess", {
+              kind: "info",
+              title: `${deletedCount} foto(s) duplicada(s) removida(s) — atualizando mosaico...`,
+              detail: result.reprocessStatus?.phase || "Reconstruindo mosaico em segundo plano...",
+              progress: "indeterminate",
+              busy: true,
+            });
+            startFastReprocessPolling();
+          } else if (deletedCount > 0) {
+            upsertToast("dup_clean_ok", {
+              kind: "ok",
+              title: `${deletedCount} foto(s) duplicada(s) removida(s)`,
+              detail: "Espaço liberado sem necessidade de reconstruir o mosaico.",
+              autoHideMs: 4500,
+            });
+          }
+          refreshAll();
+        },
+        onDuplicateCountUpdate: (count) => {
+          const n = Math.max(0, Number(count) || 0);
+          state.duplicateRemovableCount = n;
+          if (duplicateCountBadge) {
+            if (state.auth.isAdmin && n > 0) {
+              duplicateCountBadge.textContent = String(n);
+              duplicateCountBadge.classList.remove("hidden");
+            } else {
+              duplicateCountBadge.classList.add("hidden");
+            }
+          }
+          syncCapturesPage();
+        },
+      })
+    : null;
+
+  const btnDuplicateModal = document.getElementById("btnDuplicateModal");
+  if (btnDuplicateModal) {
+    btnDuplicateModal.addEventListener("click", () => {
+      if (!state.auth.isAdmin) return;
+      if (duplicateComparator) duplicateComparator.open();
+    });
+  }
+
   // --- 2D Canvas Overlays (Sacred Coordinate & Projection Logic) ---
   function imgPtToScreen(px, py) {
     const vp = viewer.viewport.imageToViewportCoordinates(px, py);
@@ -1680,6 +1736,11 @@
               photoConfig.open(captureId || null);
             }
           },
+          onOpenDuplicates: () => {
+            if (state.auth.isAdmin && duplicateComparator) {
+              duplicateComparator.open();
+            }
+          },
           onOpenUploadModal: () => openUploadModal(),
           onOpenBatchModal: () => openBatchModal(),
           onDeleteCapture: (cap, btnEl) => deleteCapture(cap, btnEl),
@@ -1700,6 +1761,7 @@
       selectedCaptureId: state.selectedCaptureId,
       deletingCaptureIds: state.deletingCaptureIds,
       pendingOverlapsCount: state.pendingOverlapsCount,
+      duplicateRemovableCount: state.duplicateRemovableCount,
     });
   }
 
@@ -1937,12 +1999,15 @@
 
     if (!isAdmin) {
       state.pendingOverlapsCount = 0;
+      state.duplicateRemovableCount = 0;
       if (overlapCountBadge) overlapCountBadge.classList.add("hidden");
+      if (duplicateCountBadge) duplicateCountBadge.classList.add("hidden");
       if (state.currentPage === "system") {
         navigateTo("sky");
       }
       // Close any admin-only modals if session expired or logged out
       if (photoConfig && photoConfig.isOpen) photoConfig.close();
+      if (duplicateComparator && duplicateComparator.isOpen) duplicateComparator.close();
       const upModal = document.getElementById("uploadModal");
       if (upModal) upModal.classList.add("hidden");
       const bModal = document.getElementById("batchModal");
@@ -2602,9 +2667,10 @@
 
       syncCapturesPage();
 
-      // Strictly gate /api/captures/overlaps on admin session
-      if (state.auth.isAdmin && shouldRefreshOverlaps && photoConfig) {
-        photoConfig.refreshOverlapBadge();
+      // Strictly gate /api/captures/overlaps and /api/captures/duplicates on admin session
+      if (state.auth.isAdmin && shouldRefreshOverlaps) {
+        if (photoConfig) photoConfig.refreshOverlapBadge();
+        if (duplicateComparator) duplicateComparator.refreshDuplicateBadge();
       }
     } catch (err) {
       console.error("Refresh error:", err);

@@ -50,6 +50,9 @@
       <button type="button" id="btnPhotoConfig" class="btn btn-outline btn-config-photos admin-only hidden" title="Configurar sobreposições, ordem e transparência das fotos">
         ⚙ Camadas <span id="overlapCountBadge" class="badge-pill hidden">0</span>
       </button>
+      <button type="button" id="btnDuplicateModal" class="btn btn-outline btn-dup-photos admin-only hidden" title="Detectar, comparar e limpar fotos duplicadas ou repetidas">
+        ⧉ Duplicadas <span id="duplicateCountBadge" class="badge-pill hidden">0</span>
+      </button>
       <button type="button" id="btnUploadModal" class="btn btn-outline admin-only hidden">+ Upload</button>
       <button type="button" id="btnBatchModal" class="btn btn-primary admin-only hidden">+ Lote</button>
       <button type="button" id="btnAuthAction" class="btn btn-outline btn-auth-action" title="Acesso administrativo">
@@ -471,8 +474,91 @@
     </div>
   </div>
 
+  <!-- Duplicate Photo Comparator & Batch Cleaner Modal -->
+  <div id="duplicateModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="dupModalTitle">
+    <div class="modal-card duplicate-modal">
+      <div class="modal-header dup-modal-header">
+        <div>
+          <h3 id="dupModalTitle">Comparador &amp; Limpeza de Fotos Duplicadas</h3>
+          <p id="dupModalSubtitle" class="subtitle">Analise cópias idênticas (SHA-256), duplicatas visuais e enquadramentos repetidos</p>
+        </div>
+        <div class="dup-header-controls">
+          <div class="dup-mode-switch" role="group" aria-label="Sensibilidade da detecção">
+            <button type="button" class="config-tab-btn" data-dup-mode="strict" title="Apenas arquivos idênticos ou >95% iguais">Estrito</button>
+            <button type="button" class="config-tab-btn active" data-dup-mode="standard" title="Arquivos iguais, mesmo instante EXIF/telemetria, visual >88% ou mesmo quadro WCS">Padrão</button>
+            <button type="button" class="config-tab-btn" data-dup-mode="broad" title="Inclui capturas repetidas do mesmo alvo celeste (>74% sobreposição WCS)">Amplo</button>
+          </div>
+          <button type="button" id="btnDupRescan" class="btn btn-outline btn-sm" title="Re-analisar capturas">↻ Analisar</button>
+          <button type="button" id="btnCloseDuplicateModal" class="btn-mini" title="Fechar">✕</button>
+        </div>
+      </div>
+
+      <div class="dup-modal-body">
+        <!-- Left Sidebar: Duplicate Groups -->
+        <aside class="dup-sidebar">
+          <div class="dup-quick-select">
+            <button type="button" id="btnDupSelectSuggested" class="btn-mini" title="Marcar todas as cópias redundantes sugeridas">Sugeridas</button>
+            <button type="button" id="btnDupSelectExact" class="btn-mini" title="Marcar apenas cópias 100% idênticas">Só Exatas</button>
+            <button type="button" id="btnDupSelectNone" class="btn-mini" title="Desmarcar todas">Limpar Seleção</button>
+          </div>
+          <div id="dupGroupList" class="dup-group-list"></div>
+        </aside>
+
+        <!-- Right Workspace: Interactive Visual Comparator + Technical Diff -->
+        <div class="dup-workspace">
+          <div class="dup-compare-toolbar">
+            <div class="dup-compare-title-wrap">
+              <strong id="dupCompareTitle">Comparação Visual</strong>
+              <span id="dupCompareBadge" class="dup-kind-pill hidden"></span>
+              <div id="dupCandidateTabs" class="dup-candidate-tabs"></div>
+            </div>
+            <div class="dup-compare-controls">
+              <div class="dup-view-switch" role="group" aria-label="Modo de comparação visual">
+                <button type="button" class="config-tab-btn active" data-dup-view="side" title="Comparar lado a lado com zoom sincronizado">Lado a Lado</button>
+                <button type="button" class="config-tab-btn" data-dup-view="split" title="Arrastar cortina divisória A | B">Cortina A | B</button>
+                <button type="button" class="config-tab-btn" data-dup-view="blink" title="Piscar entre Foto A e Foto B no mesmo ponto (Espaço)">Blink A ↔ B</button>
+              </div>
+              <button type="button" id="btnDupBlinkStep" class="btn-mini hidden" title="Alternar A/B (barra de espaço)">Alternar (Espaço)</button>
+              <button type="button" id="btnDupAutoBlink" class="btn-mini hidden" title="Alternar automaticamente a cada 0.75s">▶ Auto-Blink</button>
+              <div class="dup-zoom-bar">
+                <button type="button" id="btnDupZoomIn" class="btn-mini" title="Aproximar (roda do mouse)">+</button>
+                <button type="button" id="btnDupZoomOut" class="btn-mini" title="Afastar">−</button>
+                <button type="button" id="btnDupZoomReset" class="btn-mini" title="Resetar zoom">1×</button>
+              </div>
+              <button type="button" id="btnDupLocateMap" class="btn-mini hidden" title="Ver região no Mapa Celeste">Mapa</button>
+            </div>
+          </div>
+
+          <div id="dupStageWrap" class="dup-stage-wrap">
+            <canvas id="dupCompareCanvas"></canvas>
+          </div>
+
+          <div class="dup-pair-actions">
+            <span class="subtitle">Roda do mouse: zoom sincronizado nas estrelas • Arraste: mover enquadramento</span>
+            <div class="dup-pair-btns">
+              <button type="button" id="btnDupPromoteB" class="btn btn-outline btn-sm">★ Manter Foto B em vez da A</button>
+              <button type="button" id="btnDupToggleDeleteB" class="btn btn-outline btn-sm">🗑 Marcar B p/ Excluir</button>
+            </div>
+          </div>
+
+          <div id="dupDiffTableWrap" class="dup-diff-wrap"></div>
+        </div>
+      </div>
+
+      <div class="photo-config-footer dup-modal-footer">
+        <div id="dupFooterSummary" class="upload-status">Nenhuma foto selecionada.</div>
+        <div class="modal-actions">
+          <button type="button" id="btnDupCloseFooter" class="btn btn-outline">Fechar</button>
+          <button type="button" id="btnDupCancelConfirm" class="btn btn-outline hidden">Cancelar Confirmação</button>
+          <button type="button" id="btnDupCleanSelected" class="btn btn-danger-solid" disabled>🗑 Limpar Selecionadas</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script src="/js/sphere-viewer.js"></script>
   <script src="/js/photo-config.js"></script>
+  <script src="/js/duplicate-comparator.js"></script>
   <script src="/js/sky-search.js"></script>
   <script src="/js/captures-page.js"></script>
   <script src="/js/observatory.js"></script>

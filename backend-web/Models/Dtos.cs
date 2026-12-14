@@ -231,3 +231,48 @@ public class CaptureAdminDetailDto : CaptureListItemDto
     public double? FovVerticalDeg { get; set; }
     public string? WcsJsonPath { get; set; }
 }
+
+public class BatchDeleteCapturesRequestDto
+{
+    public List<string> CaptureIds { get; set; } = new();
+    public bool Reprocess { get; set; } = true;
+}
+
+public class DuplicateMemberDto
+{
+    public CaptureListItemDto Capture { get; set; } = new();
+    public string RecommendedAction { get; set; } = "DELETE"; // KEEP | DELETE
+    public double QualityScore { get; set; }
+    public string RecommendationReason { get; set; } = string.Empty;
+    public string MatchKind { get; set; } = string.Empty;
+    public string MatchBadge { get; set; } = string.Empty;
+    public double SimilarityPct { get; set; }
+    public double? VisualSimilarityPct { get; set; }
+    public double? SkyOverlapPct { get; set; }
+    public double? CenterSepDeg { get; set; }
+    public bool ExactSha256Match { get; set; }
+    public long DiskSizeBytes { get; set; }
+    public string? Sha256Short { get; set; }
+}
+
+public class DuplicateGroupDto
+{
+    public int GroupId { get; set; }
+    public string PrimaryKind { get; set; } = string.Empty;
+    public string PrimaryBadge { get; set; } = string.Empty;
+    public double MaxSimilarityPct { get; set; }
+    public string RecommendedKeepId { get; set; } = string.Empty;
+    public long ReclaimableBytes { get; set; }
+    public List<DuplicateMemberDto> Members { get; set; } = new();
+}
+
+public class DuplicateScanResultDto
+{
+    public string Mode { get; set; } = "standard";
+    public bool PerceptualEngineActive { get; set; }
+    public int TotalCapturesScanned { get; set; }
+    public int DuplicateGroupCount { get; set; }
+    public int RemovableCapturesCount { get; set; }
+    public long ReclaimableBytes { get; set; }
+    public List<DuplicateGroupDto> Groups { get; set; } = new();
+}

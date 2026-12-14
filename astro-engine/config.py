@@ -18,7 +18,9 @@ BUNDLED_BSC5_GZ = ENGINE_DIR / "catalogs" / "bsc5.csv.gz"
 DEEP_SKY_JSON = DATA_DIR / "deep_sky_catalog.json"
 OBSERVATORY_DB = DATA_DIR / "observatory.db"
 
-BACKEND_WEBHOOK_BASE = os.environ.get("ASTRO_BACKEND_URL", "http://127.0.0.1:5000")
+_DEFAULT_SCHEME = "http" if os.environ.get("ASTRO_DISABLE_HTTPS") == "1" else "https"
+_DEFAULT_WEB_PORT = os.environ.get("ASTRO_WEB_PORT", "5000")
+BACKEND_WEBHOOK_BASE = os.environ.get("ASTRO_BACKEND_URL", f"{_DEFAULT_SCHEME}://127.0.0.1:{_DEFAULT_WEB_PORT}")
 
 # Master equirectangular sky canvas: 16384 x 8192 (360° x 180°, ~79.1 arcsec/px at equator)
 MOSAIC_WIDTH = 16384

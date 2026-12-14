@@ -102,9 +102,11 @@ def _ensure_preview_jpg(
 
 
 def _post_status(capture_id: str, payload: Dict[str, Any]) -> None:
-    url = f"{config.BACKEND_WEBHOOK_BASE}/api/internal/captures/{capture_id}/status"
+    base = config.BACKEND_WEBHOOK_BASE
+    url = f"{base}/api/internal/captures/{capture_id}/status"
+    verify_tls = not base.lower().startswith(("https://127.0.0.1", "https://localhost", "https://[::1]"))
     try:
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0, verify=verify_tls) as client:
             client.post(url, json=payload)
     except Exception:
         # Also persist directly to SQLite if backend webhook is temporarily unreachable
@@ -261,6 +263,8 @@ def _fetch_completed_captures_ordered() -> List[Dict[str, Any]]:
 
 
 def _process_single_capture(capture_id: str) -> None:
+    if not capture_id or ".." in capture_id or "/" in capture_id or "\\" in capture_id:
+        return
     capture_dir = config.CAPTURES_DIR / capture_id
     if not capture_dir.exists():
         _post_status(capture_id, {"status": "FAILED", "errorMessage": f"Pasta não encontrada: {capture_dir}"})
@@ -956,6 +960,87 @@ def retry_failed_captures() -> Dict[str, Any]:
         if _enqueue_capture_id(cid):
             queued_ids.append(cid)
     return {"queued": len(queued_ids), "capture_ids": queued_ids}
+
+
+_perceptual_hash_lock = threading.Lock()
+_perceptual_hash_cache: Dict[str, tuple[str, int, int, str]] = {}
+
+
+def _compute_dhash128_hex(img_path: Path) -> Optional[str]:
+    try:
+        with Image.open(img_path) as im:
+            gray = im.convert("L").resize((64, 64), Image.Resampling.BILINEAR)
+        arr = np.asarray(gray, dtype=np.float32)
+        lo = float(np.percentile(arr, 5.0))
+        hi = float(np.percentile(arr, 99.5))
+        if hi - lo > 1e-3:
+            arr = np.clip((arr - lo) / (hi - lo), 0.0, 1.0) * 255.0
+        norm_im = Image.fromarray(arr.astype(np.uint8), mode="L")
+
+        h_arr = np.asarray(norm_im.resize((9, 8), Image.Resampling.BOX), dtype=np.int16)
+        v_arr = np.asarray(norm_im.resize((8, 9), Image.Resampling.BOX), dtype=np.int16)
+
+        h_bits = (h_arr[:, 1:] > h_arr[:, :-1]).ravel()
+        v_bits = (v_arr[1:, :] > v_arr[:-1, :]).ravel()
+        bits = np.concatenate([h_bits, v_bits])
+
+        val = 0
+        for b in bits:
+            val = (val << 1) | (1 if b else 0)
+        return f"{val:032x}"
+    except Exception:
+        return None
+
+
+def compute_all_perceptual_hashes() -> Dict[str, str]:
+    if not config.CAPTURES_DIR.exists():
+        return {}
+
+    result: Dict[str, str] = {}
+    for cap_dir in config.CAPTURES_DIR.iterdir():
+        if not cap_dir.is_dir():
+            continue
+        cid = cap_dir.name
+        if ".." in cid or "/" in cid or "\\" in cid:
+            continue
+
+        target: Optional[Path] = None
+        prev = cap_dir / "preview_stretched.jpg"
+        if prev.exists() and prev.stat().st_size > 0:
+            target = prev
+        else:
+            for p in sorted(cap_dir.iterdir()):
+                if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"):
+                    target = p
+                    break
+        if target is None:
+            continue
+
+        try:
+            st = target.stat()
+        except OSError:
+            continue
+
+        key_path = str(target)
+        with _perceptual_hash_lock:
+            cached = _perceptual_hash_cache.get(cid)
+        if cached and cached[0] == key_path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            result[cid] = cached[3]
+            continue
+
+        digest = _compute_dhash128_hex(target)
+        if digest:
+            with _perceptual_hash_lock:
+                _perceptual_hash_cache[cid] = (key_path, st.st_mtime_ns, st.st_size, digest)
+            result[cid] = digest
+
+    return result
+
+
+@app.get("/captures/perceptual-hashes")
+def get_perceptual_hashes() -> Dict[str, Any]:
+    hashes = compute_all_perceptual_hashes()
+    return {"hashes": hashes, "count": len(hashes)}
 
 
 @app.get("/captures/overlaps")

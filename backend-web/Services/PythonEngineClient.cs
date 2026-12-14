@@ -174,6 +174,34 @@ public class PythonEngineClient
         }
     }
 
+    public async Task<Dictionary<string, string>?> GetPerceptualHashesAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            using var resp = await _http.GetAsync("/captures/perceptual-hashes", ct);
+            if (!resp.IsSuccessStatusCode) return null;
+            var raw = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(raw);
+            if (!doc.RootElement.TryGetProperty("hashes", out var hProp) || hProp.ValueKind != JsonValueKind.Object)
+                return null;
+
+            var dict = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var kv in hProp.EnumerateObject())
+            {
+                if (kv.Value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(kv.Value.GetString()))
+                {
+                    dict[kv.Name] = kv.Value.GetString()!;
+                }
+            }
+            return dict;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to fetch perceptual hashes from Python engine");
+            return null;
+        }
+    }
+
     public async Task<JsonElement?> GetOverlapsAsync(CancellationToken ct = default)
     {
         try

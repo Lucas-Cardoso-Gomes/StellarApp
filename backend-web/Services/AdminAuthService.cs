@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -289,6 +290,10 @@ public sealed class AdminAuthService
         _failedAttemptsByIp.TryRemove(key, out _);
     }
 
+    private static readonly object LocalPrefixCacheLock = new();
+    private static DateTimeOffset _localPrefixesExpiresUtc = DateTimeOffset.MinValue;
+    private static HashSet<ulong> _cachedLocalIpv6Prefixes64 = new();
+
     public static bool IsLoopbackRequest(HttpContext ctx)
     {
         var ip = ctx.Connection.RemoteIpAddress;
@@ -320,10 +325,72 @@ public sealed class AdminAuthService
             var b = ip.GetAddressBytes();
             if ((b[0] & 0xFE) == 0xFC) return true; // fc00::/7 (ULA)
             if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true; // fe80::/10
+            if (IsSameLocalIpv6Prefix64(b)) return true; // Same local SLAAC /64 LAN segment
             return false;
         }
 
         return false;
+    }
+
+    private static bool IsSameLocalIpv6Prefix64(byte[] ipv6Bytes)
+    {
+        if (ipv6Bytes.Length != 16) return false;
+        ulong prefix = BitConverter.ToUInt64(ipv6Bytes, 0);
+        if (prefix == 0) return false;
+
+        var now = DateTimeOffset.UtcNow;
+        HashSet<ulong> prefixes;
+        lock (LocalPrefixCacheLock)
+        {
+            if (now >= _localPrefixesExpiresUtc)
+            {
+                _cachedLocalIpv6Prefixes64 = EnumerateLocalIpv6Prefixes64();
+                _localPrefixesExpiresUtc = now.AddSeconds(60);
+            }
+            prefixes = _cachedLocalIpv6Prefixes64;
+        }
+
+        return prefixes.Contains(prefix);
+    }
+
+    private static HashSet<ulong> EnumerateLocalIpv6Prefixes64()
+    {
+        var set = new HashSet<ulong>();
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    var addr = ua.Address;
+                    if (addr.AddressFamily != AddressFamily.InterNetworkV6 ||
+                        IPAddress.IsLoopback(addr) ||
+                        addr.IsIPv6LinkLocal ||
+                        addr.IsIPv6Multicast ||
+                        addr.IsIPv6Teredo)
+                    {
+                        continue;
+                    }
+
+                    var bytes = addr.GetAddressBytes();
+                    if (bytes.Length == 16)
+                    {
+                        set.Add(BitConverter.ToUInt64(bytes, 0));
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore interface enumeration issues
+        }
+        return set;
     }
 
     private static string HashPassword(string password)
@@ -434,6 +501,17 @@ public sealed class AdminAuthService
         var ip = ctx.Connection.RemoteIpAddress;
         if (ip is null) return "unknown";
         if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+
+        // Bucket non-loopback IPv6 addresses by /64 subnet prefix to prevent brute-force rotation across a /64 block
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6 && !IPAddress.IsLoopback(ip))
+        {
+            var bytes = ip.GetAddressBytes();
+            if (bytes.Length == 16)
+            {
+                return $"v6_64:{Convert.ToHexString(bytes.AsSpan(0, 8))}";
+            }
+        }
+
         return ip.ToString();
     }
 

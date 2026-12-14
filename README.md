@@ -45,10 +45,10 @@ Execute `launcher\iniciar.bat` (ou via PowerShell: `.\launcher\start_observatory
 O script realiza automaticamente:
 1. Cria `astro-engine\.venv` e instala as dependências Python (usando `astro-engine\wheelhouse\` se presente para operação sem internet, ou `pip --prefer-binary`).
 2. Gera o catálogo estelar offline (`data/star_catalog.db`), constelações/DSOs (`data/deep_sky_catalog.json`) e o manifesto DeepZoom inicial (`data/mosaic_tiles/sky_mosaic.dzi`).
-3. Compila o backend **C# ASP.NET Core** e inicia:
+3. Compila o backend **C# ASP.NET Core** (gerando automaticamente o certificado TLS auto-assinado em `data/tls/observatory-https.pfx`) e inicia:
    - Motor científico Python em `http://127.0.0.1:8011` (ou próxima porta livre se ocupada)
-   - Servidor web do Observatório em `http://0.0.0.0:5000` (aberto na rede Wi-Fi local)
-4. Exibe o IP local da máquina (ex.: `http://192.168.1.50:5000`) para configurar na aba **Sincronizar** do app Android **AstroStacker** e abre `http://localhost:5000` no navegador.
+   - Servidor web do Observatório em `https://*:5000` (HTTPS auto-assinado, dual-stack IPv4 + IPv6)
+4. Exibe o IP local/IPv6 da máquina (ex.: `https://192.168.1.50:5000`) para configurar na aba **Sincronizar** do app Android **AstroStacker** e abre `https://localhost:5000` no navegador.
 
 > **Dica de Catálogo Expandido Offline:** O projeto já inclui um catálogo estelar J2000 funcional para ambos os hemisférios. Caso queira expandir para dezenas de milhares de estrelas até magnitude 8.5+, baixe o arquivo CSV do catálogo HYG e execute:
 > ```powershell
