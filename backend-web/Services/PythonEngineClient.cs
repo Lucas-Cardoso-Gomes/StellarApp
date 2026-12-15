@@ -204,44 +204,6 @@ public class PythonEngineClient
         }
     }
 
-    public async Task<(bool Ok, int StatusCode, string? Error, JsonElement? Data)> UnifyMosaicAsync(
-        bool replaceOriginals,
-        string? unifiedCaptureId,
-        CancellationToken ct = default)
-    {
-        try
-        {
-            using var resp = await _http.PostAsJsonAsync(
-                "/mosaic/unify",
-                new
-                {
-                    replace_originals = replaceOriginals,
-                    unified_capture_id = unifiedCaptureId
-                },
-                ct);
-            var raw = await resp.Content.ReadAsStringAsync(ct);
-            if (!resp.IsSuccessStatusCode)
-            {
-                string? detail = null;
-                try
-                {
-                    using var errDoc = JsonDocument.Parse(raw);
-                    if (errDoc.RootElement.TryGetProperty("detail", out var dp))
-                        detail = dp.GetString();
-                }
-                catch { }
-                return (false, (int)resp.StatusCode, detail ?? $"Erro HTTP {(int)resp.StatusCode}", null);
-            }
-            var data = JsonSerializer.Deserialize<JsonElement>(raw);
-            return (true, (int)resp.StatusCode, null, data);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to unify mosaic on Python engine");
-            return (false, 503, "Motor científico Python offline ou indisponível.", null);
-        }
-    }
-
     public async Task<JsonElement?> GetOverlapsAsync(CancellationToken ct = default)
     {
         try

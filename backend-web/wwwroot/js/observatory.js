@@ -11,6 +11,7 @@
     nightMode: false,
     filters2d: { grid: true, constellations: true, dso: true, footprints: false },
     filtersSphere: { grid: true, constellations: true, dso: true, footprints: false },
+    filtersTimelapse: { grid: true, constellations: true, dso: true, footprints: false },
   };
 
   function readCookie(name) {
@@ -40,6 +41,7 @@
       nightMode: DEFAULT_VIEW_PREFS.nightMode,
       filters2d: { ...DEFAULT_VIEW_PREFS.filters2d },
       filtersSphere: { ...DEFAULT_VIEW_PREFS.filtersSphere },
+      filtersTimelapse: { ...DEFAULT_VIEW_PREFS.filtersTimelapse },
     };
   }
 
@@ -60,12 +62,15 @@
     try {
       const parsed = JSON.parse(rawStr);
       if (!parsed || typeof parsed !== "object") return defaults;
+      const rawMode = parsed.viewMode;
+      const validMode = rawMode === "sphere" || rawMode === "timelapse" ? rawMode : "2d";
       return {
-        viewMode: parsed.viewMode === "sphere" ? "sphere" : "2d",
+        viewMode: validMode,
         sphereSubMode: parsed.sphereSubMode === "dome" ? "dome" : "globe",
         nightMode: typeof parsed.nightMode === "boolean" ? parsed.nightMode : defaults.nightMode,
         filters2d: sanitizeFilterPrefs(parsed.filters2d, defaults.filters2d),
         filtersSphere: sanitizeFilterPrefs(parsed.filtersSphere, defaults.filtersSphere),
+        filtersTimelapse: sanitizeFilterPrefs(parsed.filtersTimelapse, defaults.filtersTimelapse),
       };
     } catch {
       return defaults;
@@ -237,9 +242,11 @@
   const canvas = document.getElementById("skyOverlayCanvas");
   const ctx = canvas.getContext("2d");
   const sphereContainer = document.getElementById("sphereContainer");
+  const timelapseContainer = document.getElementById("timelapseContainer");
   const hudModeLabel = document.getElementById("hudModeLabel");
   const btnMode2D = document.getElementById("btnMode2D");
   const btnModeSphere = document.getElementById("btnModeSphere");
+  const btnModeTimelapse = document.getElementById("btnModeTimelapse");
   const btnSphereGlobe = document.getElementById("btnSphereGlobe");
   const btnSphereDome = document.getElementById("btnSphereDome");
   const overlapCountBadge = document.getElementById("overlapCountBadge");
@@ -576,8 +583,10 @@
 
     if (state.viewMode === "2d") {
       osdEl.style.cursor = hasHits ? "pointer" : "";
-    } else if (sphereViewer) {
+    } else if (state.viewMode === "sphere" && sphereViewer) {
       sphereViewer.setHoverPointer(hasHits);
+    } else if (state.viewMode === "timelapse" && timelapseViewer) {
+      timelapseViewer.setHoverPointer(hasHits);
     }
 
     if (!setsEqual(state.hoveredMapCaptureIds, nextSet)) {
@@ -896,9 +905,30 @@
       const vs = sphereViewer.getViewState();
       const subLbl = vs.subMode === "dome" ? "Cúpula" : "Globo 3D";
       hudModeLabel.textContent = `Esférico (${subLbl}) • FOV ${vs.skyFovDeg.toFixed(0)}°`;
+    } else if (state.viewMode === "timelapse" && timelapseViewer) {
+      const vs = timelapseViewer.getViewState();
+      const ps = timelapseViewer.getPlaybackState();
+      const stepTxt = ps.count > 0 ? `${ps.activeIndex + 1}/${ps.count}` : "0";
+      hudModeLabel.textContent = `Timelapse (${stepTxt}) • FOV ${vs.skyFovDeg.toFixed(0)}°`;
     } else {
       hudModeLabel.textContent = "2D Equiretangular";
     }
+  }
+
+  function buildOverlayDataPayload() {
+    return {
+      showGrid: document.getElementById("chkGrid").checked,
+      showConst: document.getElementById("chkConstellations").checked,
+      showDso: document.getElementById("chkDso").checked,
+      showFoot: document.getElementById("chkFootprints").checked,
+      catalog: state.catalog,
+      footprints: state.footprints,
+      selectedCaptureId: state.selectedCaptureId,
+      selectedCaptureIds: state.selectedCaptureIds,
+      candidateCaptureIds: state.footprintPicker.open ? new Set(state.footprintPicker.candidateIds) : null,
+      hoveredCaptureId: state.hoveredCaptureId,
+      hoveredMapCaptureIds: state.hoveredMapCaptureIds,
+    };
   }
 
   // --- Initialize Spherical WebGL Sky Viewer ---
@@ -907,19 +937,7 @@
         containerEl: sphereContainer,
         glCanvasEl: document.getElementById("sphereGlCanvas"),
         overlayCanvasEl: document.getElementById("sphereOverlayCanvas"),
-        getOverlayData: () => ({
-          showGrid: document.getElementById("chkGrid").checked,
-          showConst: document.getElementById("chkConstellations").checked,
-          showDso: document.getElementById("chkDso").checked,
-          showFoot: document.getElementById("chkFootprints").checked,
-          catalog: state.catalog,
-          footprints: state.footprints,
-          selectedCaptureId: state.selectedCaptureId,
-          selectedCaptureIds: state.selectedCaptureIds,
-          candidateCaptureIds: state.footprintPicker.open ? new Set(state.footprintPicker.candidateIds) : null,
-          hoveredCaptureId: state.hoveredCaptureId,
-          hoveredMapCaptureIds: state.hoveredMapCaptureIds,
-        }),
+        getOverlayData: buildOverlayDataPayload,
         onCursorMove: (sky) => {
           updateCursorHud(sky);
           updateFootprintHover(sky);
@@ -931,10 +949,263 @@
       })
     : null;
 
+  // --- Initialize Chronological Timelapse Mosaic Viewer ---
+  let tlRenderedTickCount = -1;
+  const tlRefs = {
+    activeThumb: document.getElementById("tlActiveThumb"),
+    orderBadge: document.getElementById("tlOrderBadge"),
+    activeName: document.getElementById("tlActiveName"),
+    activeMeta: document.getElementById("tlActiveMeta"),
+    btnFocusPhoto: document.getElementById("btnTlFocusPhoto"),
+    btnOpenPhoto: document.getElementById("btnTlOpenPhoto"),
+    btnTransition: document.getElementById("btnTlTransition"),
+    chkHighlight: document.getElementById("chkTlHighlight"),
+    oldestDate: document.getElementById("tlOldestDate"),
+    newestDate: document.getElementById("tlNewestDate"),
+    scrubber: document.getElementById("tlScrubber"),
+    ticks: document.getElementById("tlTicks"),
+    btnPrev: document.getElementById("btnTlPrev"),
+    btnPlay: document.getElementById("btnTlPlay"),
+    btnNext: document.getElementById("btnTlNext"),
+    speedBtns: Array.from(document.querySelectorAll("[data-tl-speed]")),
+    btnLoopMode: document.getElementById("btnTlLoopMode"),
+    chkAutoFollow: document.getElementById("chkTlAutoFollow"),
+  };
+
+  function renderTimelapseDock(ps) {
+    if (!ps || !tlRefs.orderBadge) return;
+    updateModeHudText();
+
+    const count = ps.count || 0;
+    const canAnimate = count >= 2;
+    const activeLayer = ps.activeLayer;
+
+    if (tlRefs.btnPlay) {
+      tlRefs.btnPlay.disabled = !canAnimate;
+      tlRefs.btnPlay.textContent = ps.playing ? "⏸ Pausar" : "▶ Reproduzir";
+    }
+    if (tlRefs.btnPrev) tlRefs.btnPrev.disabled = !canAnimate;
+    if (tlRefs.btnNext) tlRefs.btnNext.disabled = !canAnimate;
+    if (tlRefs.scrubber) {
+      tlRefs.scrubber.disabled = !canAnimate;
+      tlRefs.scrubber.max = String(Math.max(1, count - 1));
+      if (!timelapseViewer?.scrubbing) {
+        tlRefs.scrubber.value = String(ps.position || 0);
+      }
+    }
+
+    if (count === 0) {
+      if (tlRefs.activeThumb) tlRefs.activeThumb.classList.add("hidden");
+      tlRefs.orderBadge.textContent = "0 fotos";
+      if (tlRefs.activeName) tlRefs.activeName.textContent = "Nenhuma foto integrada visível";
+      if (tlRefs.activeMeta) {
+        tlRefs.activeMeta.textContent = "Envie fotos astronômicas resolvidas para visualizar a evolução temporal do céu.";
+      }
+      if (tlRefs.oldestDate) tlRefs.oldestDate.textContent = "--";
+      if (tlRefs.newestDate) tlRefs.newestDate.textContent = "--";
+      if (tlRefs.btnFocusPhoto) tlRefs.btnFocusPhoto.disabled = true;
+      if (tlRefs.btnOpenPhoto) tlRefs.btnOpenPhoto.disabled = true;
+    } else if (activeLayer) {
+      const idx1 = ps.activeIndex + 1;
+      const posTag =
+        count > 1 && idx1 === 1
+          ? " • Mais antiga"
+          : count > 1 && idx1 === count
+            ? " • Mais recente"
+            : "";
+      tlRefs.orderBadge.textContent = `Foto ${idx1}/${count} na frente${posTag}`;
+
+      if (tlRefs.activeThumb) {
+        if (tlRefs.activeThumb.getAttribute("src") !== activeLayer.previewUrl) {
+          tlRefs.activeThumb.src = activeLayer.previewUrl;
+        }
+        tlRefs.activeThumb.classList.remove("hidden");
+      }
+      if (tlRefs.activeName) {
+        tlRefs.activeName.textContent = activeLayer.displayName;
+        tlRefs.activeName.title = activeLayer.displayName;
+      }
+      if (tlRefs.activeMeta) {
+        const metaParts = [
+          `${activeLayer.dateText} (${activeLayer.dateSourceLabel})`,
+          `FOV ${activeLayer.fovH.toFixed(0)}°×${activeLayer.fovV.toFixed(0)}°`,
+        ];
+        if (ps.loadedCount < count) {
+          metaParts.push(`Carregando texturas ${ps.loadedCount}/${count}...`);
+        } else if (count === 1) {
+          metaParts.push("Adicione mais fotos para animar o timelapse");
+        }
+        tlRefs.activeMeta.textContent = metaParts.join(" • ");
+      }
+      if (tlRefs.oldestDate) {
+        tlRefs.oldestDate.textContent = ps.oldestLayer ? ps.oldestLayer.dateText.split(",")[0].split(" ")[0] : "--";
+        tlRefs.oldestDate.title = ps.oldestLayer ? `Início (mais antiga na frente): ${ps.oldestLayer.dateText}` : "";
+      }
+      if (tlRefs.newestDate) {
+        tlRefs.newestDate.textContent = ps.newestLayer ? ps.newestLayer.dateText.split(",")[0].split(" ")[0] : "--";
+        tlRefs.newestDate.title = ps.newestLayer ? `Fim (mais recente na frente): ${ps.newestLayer.dateText}` : "";
+      }
+      if (tlRefs.btnFocusPhoto) tlRefs.btnFocusPhoto.disabled = false;
+      if (tlRefs.btnOpenPhoto) tlRefs.btnOpenPhoto.disabled = false;
+    }
+
+    if (tlRefs.btnTransition) {
+      const isStep = ps.transitionMode === "step";
+      tlRefs.btnTransition.textContent = isStep ? "Transição: Blink" : "Transição: Suave";
+      tlRefs.btnTransition.classList.toggle("tl-pill-active", !isStep);
+      tlRefs.btnTransition.classList.toggle("tl-pill-blink", isStep);
+    }
+
+    if (tlRefs.btnLoopMode) {
+      if (ps.loopMode === "pingpong") {
+        tlRefs.btnLoopMode.textContent = "⇄ Vai-e-Volta";
+      } else if (ps.loopMode === "once") {
+        tlRefs.btnLoopMode.textContent = "→ 1×";
+      } else {
+        tlRefs.btnLoopMode.textContent = "↻ Loop";
+      }
+    }
+
+    for (const btn of tlRefs.speedBtns) {
+      btn.classList.toggle("active", Number(btn.dataset.tlSpeed) === ps.speed);
+    }
+
+    if (tlRefs.chkHighlight && tlRefs.chkHighlight.checked !== ps.highlightActive) {
+      tlRefs.chkHighlight.checked = ps.highlightActive;
+    }
+    if (tlRefs.chkAutoFollow && tlRefs.chkAutoFollow.checked !== ps.autoFollow) {
+      tlRefs.chkAutoFollow.checked = ps.autoFollow;
+    }
+
+    // Render clickable timeline photo ticks
+    if (tlRefs.ticks) {
+      if (tlRenderedTickCount !== count) {
+        tlRenderedTickCount = count;
+        tlRefs.ticks.innerHTML = "";
+        if (count >= 2 && count <= 80) {
+          for (let i = 0; i < count; i++) {
+            const dot = document.createElement("button");
+            dot.type = "button";
+            dot.className = "tl-tick-dot";
+            dot.style.left = `${(i / (count - 1)) * 100}%`;
+            const l = ps.layers[i];
+            dot.title = `#${i + 1}: ${l.displayName} (${l.dateText})`;
+            dot.addEventListener("click", () => {
+              if (!timelapseViewer) return;
+              timelapseViewer.pause();
+              timelapseViewer.seekTo(i);
+            });
+            tlRefs.ticks.appendChild(dot);
+          }
+        }
+      }
+      if (count >= 2 && count <= 80) {
+        const dots = tlRefs.ticks.children;
+        for (let i = 0; i < dots.length; i++) {
+          dots[i].classList.toggle("is-active", i === ps.activeIndex);
+          dots[i].classList.toggle("is-passed", i < ps.activeIndex);
+        }
+      }
+    }
+  }
+
+  const timelapseViewer = window.TimelapseSkyViewer && timelapseContainer
+    ? new window.TimelapseSkyViewer({
+        containerEl: timelapseContainer,
+        glCanvasEl: document.getElementById("timelapseGlCanvas"),
+        overlayCanvasEl: document.getElementById("timelapseOverlayCanvas"),
+        getOverlayData: buildOverlayDataPayload,
+        onCursorMove: (sky) => {
+          updateCursorHud(sky);
+          updateFootprintHover(sky);
+        },
+        onClickSky: (sky, modifiers) => {
+          if (sky) handleSkyClick(sky.ra, sky.dec, modifiers);
+        },
+        onViewChange: () => updateModeHudText(),
+        onStateChange: (ps) => renderTimelapseDock(ps),
+      })
+    : null;
+
+  if (timelapseViewer) {
+    document.getElementById("btnTlZoomIn")?.addEventListener("click", () => timelapseViewer.zoomBy(1.35));
+    document.getElementById("btnTlZoomOut")?.addEventListener("click", () => timelapseViewer.zoomBy(1 / 1.35));
+    document.getElementById("btnTlZoomReset")?.addEventListener("click", () => timelapseViewer.resetView());
+
+    tlRefs.btnPlay?.addEventListener("click", () => timelapseViewer.togglePlay());
+    tlRefs.btnPrev?.addEventListener("click", () => timelapseViewer.stepBy(-1));
+    tlRefs.btnNext?.addEventListener("click", () => timelapseViewer.stepBy(1));
+
+    tlRefs.scrubber?.addEventListener("input", () => {
+      timelapseViewer.seekTo(Number(tlRefs.scrubber.value), { fromScrub: true });
+    });
+    tlRefs.scrubber?.addEventListener("change", () => {
+      timelapseViewer.endScrub();
+    });
+
+    tlRefs.speedBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        timelapseViewer.setSpeed(Number(btn.dataset.tlSpeed));
+      });
+    });
+
+    tlRefs.btnLoopMode?.addEventListener("click", () => {
+      const cur = timelapseViewer.getPlaybackState().loopMode;
+      const next = cur === "loop" ? "pingpong" : cur === "pingpong" ? "once" : "loop";
+      timelapseViewer.setLoopMode(next);
+    });
+
+    tlRefs.btnTransition?.addEventListener("click", () => {
+      const cur = timelapseViewer.getPlaybackState().transitionMode;
+      timelapseViewer.setTransitionMode(cur === "smooth" ? "step" : "smooth");
+    });
+
+    tlRefs.chkHighlight?.addEventListener("change", (e) => {
+      timelapseViewer.setHighlightActive(Boolean(e.target.checked));
+    });
+
+    tlRefs.chkAutoFollow?.addEventListener("change", (e) => {
+      timelapseViewer.setAutoFollow(Boolean(e.target.checked));
+    });
+
+    tlRefs.btnFocusPhoto?.addEventListener("click", () => {
+      timelapseViewer.focusActiveCapture();
+    });
+
+    tlRefs.btnOpenPhoto?.addEventListener("click", () => {
+      const cap = timelapseViewer.getActiveCapture();
+      if (cap) openLightbox(cap);
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (state.currentPage !== "sky" || state.viewMode !== "timelapse") return;
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      // Ignore if any modal is open
+      if (document.querySelector(".modal-backdrop:not(.hidden)")) return;
+
+      if (e.code === "Space" && tag !== "BUTTON") {
+        e.preventDefault();
+        timelapseViewer.togglePlay();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        timelapseViewer.stepBy(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        timelapseViewer.stepBy(1);
+      }
+    });
+  }
+
   function locateOnSky(raDeg, decDeg, fovDeg = 55.0) {
-    const fov = Math.max(8, Math.min(135, fovDeg || 55));
+    const fov = Math.max(8, Math.min(180, fovDeg || 55));
     if (state.viewMode === "sphere" && sphereViewer) {
-      sphereViewer.flyTo(raDeg, decDeg, fov);
+      sphereViewer.flyTo(raDeg, decDeg, Math.min(135, fov));
+      updateModeHudText();
+      return;
+    }
+    if (state.viewMode === "timelapse" && timelapseViewer) {
+      timelapseViewer.flyTo(raDeg, decDeg, Math.max(12, fov * 1.35));
       updateModeHudText();
       return;
     }
@@ -948,7 +1219,9 @@
   }
 
   function getActiveFilterPrefs() {
-    return state.viewMode === "sphere" ? state.viewPrefs.filtersSphere : state.viewPrefs.filters2d;
+    if (state.viewMode === "sphere") return state.viewPrefs.filtersSphere;
+    if (state.viewMode === "timelapse") return state.viewPrefs.filtersTimelapse;
+    return state.viewPrefs.filters2d;
   }
 
   function syncCheckboxesFromViewPrefs() {
@@ -963,77 +1236,113 @@
     if (chkFoot) chkFoot.checked = prefs.footprints;
   }
 
-  function setViewMode(mode, { persist = true } = {}) {
-    const next = mode === "sphere" && sphereViewer ? "sphere" : "2d";
+  function captureCurrentCameraForSync() {
+    if (state.viewMode === "sphere" && sphereViewer) {
+      const vs = sphereViewer.getViewState();
+      return {
+        ra: vs.raDeg,
+        dec: vs.decDeg,
+        fov2dH: Math.max(14, Math.min(390, vs.skyFovDeg * 1.45)),
+        fovSphere: vs.skyFovDeg,
+      };
+    }
+    if (state.viewMode === "timelapse" && timelapseViewer) {
+      const vs = timelapseViewer.getViewState();
+      return {
+        ra: vs.raDeg,
+        dec: vs.decDeg,
+        fov2dH: vs.skyFovDeg,
+        fovSphere: Math.max(10, Math.min(125, vs.skyFovDeg * 0.65)),
+      };
+    }
+    let ra = 180.0;
+    let dec = -15.0;
+    let fov2dH = 360.0;
+    if (viewer.world.getItemCount() > 0 && viewer.viewport) {
+      const vpCenter = viewer.viewport.getCenter(true);
+      const imgCenter = viewer.viewport.viewportToImageCoordinates(vpCenter);
+      const sky = pixelToRaDec(imgCenter.x, imgCenter.y);
+      if (Number.isFinite(sky.ra) && Number.isFinite(sky.dec)) {
+        ra = sky.ra;
+        dec = Math.max(-88, Math.min(88, sky.dec));
+      }
+      const bounds = viewer.viewport.getBounds(true);
+      const imgBounds = viewer.viewport.viewportToImageRectangle(bounds);
+      const hDeg = (imgBounds.width / MOSAIC_W) * 360.0;
+      if (Number.isFinite(hDeg) && hDeg > 1) {
+        fov2dH = Math.max(4, Math.min(410, hDeg));
+      }
+    }
+    return {
+      ra,
+      dec,
+      fov2dH,
+      fovSphere: Math.max(10, Math.min(125, fov2dH * 0.65)),
+    };
+  }
+
+  function setViewMode(mode, { persist = true, autoPlayTimelapse = false } = {}) {
+    let next = "2d";
+    if (mode === "sphere" && sphereViewer) next = "sphere";
+    else if (mode === "timelapse" && timelapseViewer) next = "timelapse";
+
     if (state.viewMode === next) return;
 
+    const cam = captureCurrentCameraForSync();
+
+    if (state.viewMode === "sphere" && sphereViewer) {
+      sphereViewer.setActive(false);
+    } else if (state.viewMode === "timelapse" && timelapseViewer) {
+      timelapseViewer.setActive(false);
+    }
+
+    state.viewMode = next;
+    syncCheckboxesFromViewPrefs();
+
+    osdEl.classList.toggle("hidden", next !== "2d");
+    canvas.classList.toggle("hidden", next !== "2d");
+    sphereContainer.classList.toggle("hidden", next !== "sphere");
+    if (timelapseContainer) timelapseContainer.classList.toggle("hidden", next !== "timelapse");
+
+    btnMode2D.classList.toggle("active", next === "2d");
+    btnModeSphere.classList.toggle("active", next === "sphere");
+    if (btnModeTimelapse) btnModeTimelapse.classList.toggle("active", next === "timelapse");
+
     if (next === "sphere") {
-      // Sync current 2D OpenSeadragon viewport center -> Spherical camera
-      let targetRa = 180.0;
-      let targetDec = -20.0;
-      let targetFov = 110.0;
-      if (viewer.world.getItemCount() > 0 && viewer.viewport) {
-        const vpCenter = viewer.viewport.getCenter(true);
-        const imgCenter = viewer.viewport.viewportToImageCoordinates(vpCenter);
-        const sky = pixelToRaDec(imgCenter.x, imgCenter.y);
-        if (Number.isFinite(sky.ra) && Number.isFinite(sky.dec)) {
-          targetRa = sky.ra;
-          targetDec = Math.max(-85, Math.min(85, sky.dec));
-        }
-        const bounds = viewer.viewport.getBounds(true);
-        const imgBounds = viewer.viewport.viewportToImageRectangle(bounds);
-        const hDeg = (imgBounds.width / MOSAIC_W) * 360.0;
-        if (Number.isFinite(hDeg) && hDeg > 1) {
-          targetFov = Math.max(10, Math.min(125, hDeg * 0.65));
-        }
-      }
-
-      state.viewMode = "sphere";
-      syncCheckboxesFromViewPrefs();
-      osdEl.classList.add("hidden");
-      canvas.classList.add("hidden");
-      sphereContainer.classList.remove("hidden");
-      btnMode2D.classList.remove("active");
-      btnModeSphere.classList.add("active");
-
       sphereViewer.setNightMode(state.nightMode);
       if (state.activeChunks) sphereViewer.setActiveChunks(state.activeChunks);
       if (state.lastMosaicVersion) sphereViewer.invalidateTiles(state.lastMosaicVersion);
-      sphereViewer.setView(targetRa, targetDec, targetFov);
+      sphereViewer.setView(cam.ra, Math.max(-85, Math.min(85, cam.dec)), cam.fovSphere);
       sphereViewer.setActive(true);
       updateModeHudText();
+    } else if (next === "timelapse") {
+      timelapseViewer.setNightMode(state.nightMode);
+      timelapseViewer.setCaptures(state.captures);
+      timelapseViewer.setView(cam.ra, cam.dec, cam.fov2dH);
+      timelapseViewer.setActive(true);
+      if (autoPlayTimelapse && timelapseViewer.getPlaybackState().count >= 2) {
+        timelapseViewer.seekTo(0);
+        timelapseViewer.play();
+      }
+      updateModeHudText();
     } else {
-      // Sync Spherical camera -> 2D OpenSeadragon viewport
-      const vs = sphereViewer ? sphereViewer.getViewState() : null;
-      if (sphereViewer) sphereViewer.setActive(false);
-
-      state.viewMode = "2d";
-      syncCheckboxesFromViewPrefs();
-      sphereContainer.classList.add("hidden");
-      osdEl.classList.remove("hidden");
-      canvas.classList.remove("hidden");
-      btnModeSphere.classList.remove("active");
-      btnMode2D.classList.add("active");
-
       if (state.osdNeedsReload) {
         state.osdNeedsReload = false;
         const ver = state.osdReloadToken || state.lastMosaicVersion || Date.now();
         state.osdReloadToken = null;
-        if (vs) {
-          viewer.addOnceHandler("open", () => {
-            const p = raDecToPixel(vs.raDeg, vs.decDeg);
-            const vpCenter = viewer.viewport.imageToViewportCoordinates(p.x, p.y);
-            const zoomRatio = Math.min(24, Math.max(1.0, 360.0 / Math.max(12, vs.skyFovDeg * 1.45)));
-            viewer.viewport.panTo(vpCenter, true);
-            viewer.viewport.zoomTo(zoomRatio, null, true);
-            drawOverlays();
-          });
-        }
+        viewer.addOnceHandler("open", () => {
+          const p = raDecToPixel(cam.ra, cam.dec);
+          const vpCenter = viewer.viewport.imageToViewportCoordinates(p.x, p.y);
+          const zoomRatio = Math.min(24, Math.max(0.85, 360.0 / Math.max(4, cam.fov2dH)));
+          viewer.viewport.panTo(vpCenter, true);
+          viewer.viewport.zoomTo(zoomRatio, null, true);
+          drawOverlays();
+        });
         viewer.open(`/mosaic_tiles/sky_mosaic.dzi?t=${encodeURIComponent(String(ver))}`);
-      } else if (vs && viewer.world.getItemCount() > 0 && viewer.viewport) {
-        const p = raDecToPixel(vs.raDeg, vs.decDeg);
+      } else if (viewer.world.getItemCount() > 0 && viewer.viewport) {
+        const p = raDecToPixel(cam.ra, cam.dec);
         const vpCenter = viewer.viewport.imageToViewportCoordinates(p.x, p.y);
-        const zoomRatio = Math.min(24, Math.max(1.0, 360.0 / Math.max(12, vs.skyFovDeg * 1.45)));
+        const zoomRatio = Math.min(24, Math.max(0.85, 360.0 / Math.max(4, cam.fov2dH)));
         viewer.viewport.panTo(vpCenter, true);
         viewer.viewport.zoomTo(zoomRatio, null, true);
       }
@@ -1046,6 +1355,7 @@
       state.hoveredMapCaptureIds = new Set();
       osdEl.style.cursor = "";
       if (sphereViewer) sphereViewer.setHoverPointer(false);
+      if (timelapseViewer) timelapseViewer.setHoverPointer(false);
     }
 
     if (persist) {
@@ -1056,6 +1366,9 @@
 
   btnMode2D.addEventListener("click", () => setViewMode("2d"));
   btnModeSphere.addEventListener("click", () => setViewMode("sphere"));
+  if (btnModeTimelapse) {
+    btnModeTimelapse.addEventListener("click", () => setViewMode("timelapse", { autoPlayTimelapse: true }));
+  }
 
   if (sphereViewer) {
     btnSphereGlobe.addEventListener("click", () => {
@@ -1370,194 +1683,6 @@
     });
   }
 
-  // --- Unify Mosaic Modal (Admin-only) ---
-  const unifyModal = document.getElementById("unifyModal");
-  const unifyStatCount = document.getElementById("unifyStatCount");
-  const unifyStatExposure = document.getElementById("unifyStatExposure");
-  const unifyStatCoverage = document.getElementById("unifyStatCoverage");
-  const unifyStatChunks = document.getElementById("unifyStatChunks");
-  const chkUnifyReplaceOriginals = document.getElementById("chkUnifyReplaceOriginals");
-  const unifyResultBox = document.getElementById("unifyResultBox");
-  const unifyResultTitle = document.getElementById("unifyResultTitle");
-  const unifyResultMeta = document.getElementById("unifyResultMeta");
-  const btnDownloadUnifiedResult = document.getElementById("btnDownloadUnifiedResult");
-  const unifyStatus = document.getElementById("unifyStatus");
-  const btnConfirmUnify = document.getElementById("btnConfirmUnify");
-  const btnCancelUnify = document.getElementById("btnCancelUnify");
-  const btnCloseUnifyModal = document.getElementById("btnCloseUnifyModal");
-  let unifyRunning = false;
-
-  function syncUnifyButtonLabel() {
-    if (!btnConfirmUnify || unifyRunning) return;
-    const replace = Boolean(chkUnifyReplaceOriginals?.checked);
-    btnConfirmUnify.textContent = replace
-      ? "⊞ Gerar Imagem Gigante & Unificar"
-      : "⊞ Apenas Gerar Imagem Gigante";
-  }
-
-  function openUnifyModal() {
-    if (!state.auth.isAdmin || !unifyModal) return;
-    if (photoConfig && photoConfig.isOpen) photoConfig.close();
-
-    const visibleCompleted = (state.captures || []).filter(
-      (c) => c && c.status === "COMPLETED" && c.isVisible !== false
-    );
-    const totalExp = visibleCompleted.reduce(
-      (acc, c) => acc + (Number.isFinite(Number(c.totalIntegrationSec)) && Number(c.totalIntegrationSec) > 0 ? Number(c.totalIntegrationSec) : 0),
-      0
-    );
-    const covPct = Number(state.lastStats?.skyCoveragePct || 0);
-    const activeChunks = Number(state.lastStats?.activeChunks || 0);
-
-    if (unifyStatCount) unifyStatCount.textContent = String(visibleCompleted.length);
-    if (unifyStatExposure) unifyStatExposure.textContent = formatDuration(totalExp);
-    if (unifyStatCoverage) unifyStatCoverage.textContent = `${covPct.toFixed(2)}%`;
-    if (unifyStatChunks) unifyStatChunks.textContent = String(activeChunks);
-
-    if (unifyResultBox) unifyResultBox.classList.add("hidden");
-    if (chkUnifyReplaceOriginals) chkUnifyReplaceOriginals.disabled = false;
-
-    const alreadySingleUnified =
-      visibleCompleted.length === 1 &&
-      String(visibleCompleted[0]?.solveMode || "").toUpperCase() === "UNIFIED";
-
-    if (chkUnifyReplaceOriginals) {
-      chkUnifyReplaceOriginals.checked = !alreadySingleUnified;
-    }
-
-    if (visibleCompleted.length === 0) {
-      if (unifyStatus) unifyStatus.textContent = "Nenhuma foto visível e integrada disponível para unificar.";
-      if (btnConfirmUnify) btnConfirmUnify.disabled = true;
-    } else if (state.lastStats?.engineBusy) {
-      if (unifyStatus) unifyStatus.textContent = "Aguarde o processamento atual da fila terminar antes de unificar.";
-      if (btnConfirmUnify) btnConfirmUnify.disabled = true;
-    } else {
-      if (unifyStatus) {
-        unifyStatus.textContent = alreadySingleUnified
-          ? "O mosaico já está consolidado em 1 camada unificada. Você pode gerar/baixar a imagem gigante ou adicionar novas fotos."
-          : `Pronto para somar ${visibleCompleted.length} camada(s) visível(is) em uma imagem gigante.`;
-      }
-      if (btnConfirmUnify) btnConfirmUnify.disabled = false;
-    }
-
-    syncUnifyButtonLabel();
-    unifyModal.classList.remove("hidden");
-  }
-
-  function closeUnifyModal() {
-    if (!unifyModal || unifyRunning) return;
-    unifyModal.classList.add("hidden");
-  }
-
-  if (chkUnifyReplaceOriginals) {
-    chkUnifyReplaceOriginals.addEventListener("change", () => syncUnifyButtonLabel());
-  }
-  if (btnCloseUnifyModal) btnCloseUnifyModal.addEventListener("click", () => closeUnifyModal());
-  if (btnCancelUnify) btnCancelUnify.addEventListener("click", () => closeUnifyModal());
-  if (unifyModal) {
-    unifyModal.addEventListener("click", (e) => {
-      if (e.target === unifyModal && !unifyRunning) closeUnifyModal();
-    });
-  }
-
-  const btnUnifyFromSystem = document.getElementById("btnUnifyFromSystem");
-  if (btnUnifyFromSystem) {
-    btnUnifyFromSystem.addEventListener("click", () => openUnifyModal());
-  }
-  const btnUnifyFromConfig = document.getElementById("btnUnifyFromConfig");
-  if (btnUnifyFromConfig) {
-    btnUnifyFromConfig.addEventListener("click", () => openUnifyModal());
-  }
-
-  if (btnConfirmUnify) {
-    btnConfirmUnify.addEventListener("click", async () => {
-      if (!state.auth.isAdmin || unifyRunning) return;
-      const replaceOriginals = Boolean(chkUnifyReplaceOriginals?.checked);
-
-      unifyRunning = true;
-      btnConfirmUnify.disabled = true;
-      if (btnCancelUnify) btnCancelUnify.disabled = true;
-      if (chkUnifyReplaceOriginals) chkUnifyReplaceOriginals.disabled = true;
-      if (unifyResultBox) unifyResultBox.classList.add("hidden");
-      btnConfirmUnify.innerHTML = `<span class="btn-spinner"></span> Gerando imagem gigante...`;
-      if (unifyStatus) {
-        unifyStatus.textContent = replaceOriginals
-          ? "Somando todas as camadas em uma imagem gigante e consolidando o acervo..."
-          : "Gerando imagem gigante do mosaico atual...";
-      }
-
-      try {
-        const res = await fetch("/api/mosaic/unify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ replaceOriginals }),
-        });
-
-        if (res.status === 401) {
-          await fetchAuthStatus();
-          closeUnifyModal();
-          return;
-        }
-
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data.error || `Erro HTTP ${res.status}`);
-        }
-
-        const dimTxt = `${data.width || 0}×${data.height || 0} px`;
-        const mpVal = data.width && data.height ? ((data.width * data.height) / 1_000_000.0).toFixed(1) : "0";
-        const sizeTxt = formatBytes(Number(data.fileSizeBytes || 0));
-
-        if (unifyResultTitle) {
-          unifyResultTitle.textContent = data.replaceOriginals
-            ? `✓ ${data.unifiedCount} foto(s) unificadas em 1 camada gigante!`
-            : `✓ Imagem gigante gerada com ${data.unifiedCount} foto(s)!`;
-        }
-        if (unifyResultMeta) {
-          unifyResultMeta.textContent = `${data.imageFileName} • ${dimTxt} (${mpVal} MP) • ${sizeTxt} • ${Number(data.skyCoveragePct || 0).toFixed(2)}% do céu`;
-        }
-        if (btnDownloadUnifiedResult && data.downloadUrl) {
-          btnDownloadUnifiedResult.href = data.downloadUrl;
-          btnDownloadUnifiedResult.setAttribute("download", data.imageFileName || "mosaico_unificado.png");
-        }
-        if (unifyResultBox) unifyResultBox.classList.remove("hidden");
-
-        if (unifyStatus) {
-          unifyStatus.textContent = data.replaceOriginals
-            ? "Mosaico consolidado! Novas fotos incluídas a partir de agora aparecerão acima desta imagem gigante."
-            : "Imagem gigante pronta para download (suas camadas originais foram mantidas intactas).";
-        }
-
-        upsertToast("unify_ok", {
-          kind: "ok",
-          title: data.replaceOriginals ? "Fotos unificadas com sucesso!" : "Imagem gigante gerada!",
-          detail: `${data.unifiedCount} foto(s) → ${dimTxt} (${sizeTxt})`,
-          autoHideMs: 6000,
-        });
-
-        await refreshAll();
-        if (data.replaceOriginals) {
-          reloadMosaicPreservingView(data.mosaicVersion || Date.now(), true);
-          if (photoConfig) photoConfig.refreshOverlapBadge();
-          if (duplicateComparator) duplicateComparator.refreshDuplicateBadge();
-          if (unifyStatCount) unifyStatCount.textContent = "1";
-        }
-      } catch (err) {
-        if (unifyStatus) {
-          unifyStatus.textContent = `Erro ao unificar: ${err?.message || "Tente novamente."}`;
-        }
-      } finally {
-        unifyRunning = false;
-        if (btnCancelUnify) btnCancelUnify.disabled = false;
-        if (chkUnifyReplaceOriginals) chkUnifyReplaceOriginals.disabled = false;
-        if (btnConfirmUnify) {
-          btnConfirmUnify.disabled = false;
-          syncUnifyButtonLabel();
-        }
-      }
-    });
-  }
-
   // --- 2D Canvas Overlays (Sacred Coordinate & Projection Logic) ---
   function imgPtToScreen(px, py) {
     const vp = viewer.viewport.imageToViewportCoordinates(px, py);
@@ -1784,6 +1909,8 @@
   function redrawActiveOverlays() {
     if (state.viewMode === "sphere" && sphereViewer) {
       sphereViewer.requestRender();
+    } else if (state.viewMode === "timelapse" && timelapseViewer) {
+      timelapseViewer.requestRender();
     } else {
       drawOverlays();
     }
@@ -1811,6 +1938,7 @@
         state.hoveredMapCaptureIds = new Set();
         osdEl.style.cursor = "";
         if (sphereViewer) sphereViewer.setHoverPointer(false);
+        if (timelapseViewer) timelapseViewer.setHoverPointer(false);
         closeFootprintPicker(false);
       } else {
         redrawActiveOverlays();
@@ -1896,8 +2024,13 @@
         if (viewer && viewer.world.getItemCount() > 0 && typeof viewer.forceRedraw === "function") {
           viewer.forceRedraw();
         }
+        if (state.viewMode === "timelapse" && timelapseViewer) {
+          timelapseViewer.resize();
+        }
         redrawActiveOverlays();
       });
+    } else if (state.viewMode === "timelapse" && timelapseViewer) {
+      timelapseViewer.pause();
     }
   }
 
@@ -1929,7 +2062,6 @@
               duplicateComparator.open();
             }
           },
-          onUnifyPhotos: () => openUnifyModal(),
           onOpenUploadModal: () => openUploadModal(),
           onOpenBatchModal: () => openBatchModal(),
           onDeleteCapture: (cap, btnEl) => deleteCapture(cap, btnEl),
@@ -2011,8 +2143,7 @@
   function openLightbox(cap) {
     if (!cap) return;
     const isTiff = /\.tiff?$/i.test(cap.imageFileName || "");
-    const isUnified = String(cap.solveMode || "").toUpperCase() === "UNIFIED";
-    const fileToShow = isTiff || isUnified
+    const fileToShow = isTiff
       ? (cap.previewFileName || "preview_stretched.jpg")
       : (cap.imageFileName || cap.previewFileName || "preview_stretched.jpg");
     const label = cap.imageFileName && !/^input\./i.test(cap.imageFileName)
@@ -2198,7 +2329,6 @@
       // Close any admin-only modals if session expired or logged out
       if (photoConfig && photoConfig.isOpen) photoConfig.close();
       if (duplicateComparator && duplicateComparator.isOpen) duplicateComparator.close();
-      if (unifyModal && !unifyRunning) unifyModal.classList.add("hidden");
       const upModal = document.getElementById("uploadModal");
       if (upModal) upModal.classList.add("hidden");
       const bModal = document.getElementById("batchModal");
@@ -2654,6 +2784,9 @@
 
       if (caps) {
         state.captures = caps;
+        if (timelapseViewer) {
+          timelapseViewer.setCaptures(caps);
+        }
       }
 
       // Apply overlays & activeChunks BEFORE any mosaic tile reload so Sphere Viewer
@@ -2875,6 +3008,7 @@
     saveViewPrefs();
     document.body.classList.toggle("night-mode", state.nightMode);
     if (sphereViewer) sphereViewer.setNightMode(state.nightMode);
+    if (timelapseViewer) timelapseViewer.setNightMode(state.nightMode);
     redrawActiveOverlays();
   });
 
@@ -3180,10 +3314,16 @@
       if (btnSphereDome) btnSphereDome.classList.toggle("active", sub === "dome");
     }
 
+    if (timelapseViewer) {
+      timelapseViewer.setNightMode(state.nightMode);
+    }
+
     syncCheckboxesFromViewPrefs();
 
     if (prefs.viewMode === "sphere" && sphereViewer) {
       setViewMode("sphere", { persist: false });
+    } else if (prefs.viewMode === "timelapse" && timelapseViewer) {
+      setViewMode("timelapse", { persist: false, autoPlayTimelapse: false });
     } else {
       updateModeHudText();
     }

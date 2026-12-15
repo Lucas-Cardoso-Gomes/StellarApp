@@ -84,6 +84,81 @@
         </div>
       </div>
 
+      <!-- Chronological Timelapse Mosaic Mode Container -->
+      <div id="timelapseContainer" class="timelapse-container hidden">
+        <canvas id="timelapseGlCanvas" class="timelapse-gl-canvas"></canvas>
+        <canvas id="timelapseOverlayCanvas" class="sky-overlay"></canvas>
+
+        <div class="timelapse-top-nav">
+          <button id="btnTlZoomIn" class="sphere-nav-btn" type="button" title="Aproximar">+</button>
+          <button id="btnTlZoomOut" class="sphere-nav-btn" type="button" title="Afastar">−</button>
+          <button id="btnTlZoomReset" class="sphere-nav-btn" type="button" title="Ver mapa completo">⌂</button>
+        </div>
+
+        <div id="timelapseDock" class="timelapse-dock" role="region" aria-label="Controles do Timelapse Cronológico">
+          <div class="tl-dock-top">
+            <div class="tl-epoch-card">
+              <img id="tlActiveThumb" class="tl-epoch-thumb hidden" src="" alt="" />
+              <div class="tl-epoch-info">
+                <div class="tl-epoch-headline">
+                  <span id="tlOrderBadge" class="tl-order-badge">Timelapse</span>
+                  <strong id="tlActiveName" class="tl-epoch-name">Carregando fotos...</strong>
+                </div>
+                <div id="tlActiveMeta" class="tl-epoch-meta">Todas as fotos visíveis • Mais antigas na frente → mais novas avançando</div>
+              </div>
+            </div>
+
+            <div class="tl-dock-quick">
+              <button type="button" id="btnTlFocusPhoto" class="btn-mini" title="Centralizar câmera na foto em destaque">🎯 Ir p/ Foto</button>
+              <button type="button" id="btnTlOpenPhoto" class="btn-mini" title="Ampliar captura original">🔍 Foto</button>
+              <button type="button" id="btnTlTransition" class="btn-mini tl-pill-active" title="Alternar entre transição suave (crossfade) e corte seco (blink para detectar planetas/objetos em movimento)">Transição: Suave</button>
+              <label class="tl-mini-chk" title="Destacar no mapa o contorno e a data da foto que está avançando para a frente">
+                <input type="checkbox" id="chkTlHighlight" checked /> Borda ativa
+              </label>
+            </div>
+          </div>
+
+          <div class="tl-scrubber-row">
+            <span id="tlOldestDate" class="tl-edge-date" title="Foto mais antiga (começa na frente)">--</span>
+            <div class="tl-slider-wrap">
+              <input
+                type="range"
+                id="tlScrubber"
+                class="tl-scrubber"
+                min="0"
+                max="1"
+                step="0.005"
+                value="0"
+                aria-label="Linha do tempo do timelapse (mais antigas para mais recentes)"
+              />
+              <div id="tlTicks" class="tl-ticks" aria-hidden="true"></div>
+            </div>
+            <span id="tlNewestDate" class="tl-edge-date" title="Foto mais recente (termina na frente)">--</span>
+          </div>
+
+          <div class="tl-controls-row">
+            <div class="tl-transport">
+              <button type="button" id="btnTlPrev" class="btn-mini tl-step-btn" title="Foto anterior (Seta ←)">⏮</button>
+              <button type="button" id="btnTlPlay" class="btn btn-primary tl-play-btn" title="Reproduzir / Pausar timelapse (Espaço)">▶ Reproduzir</button>
+              <button type="button" id="btnTlNext" class="btn-mini tl-step-btn" title="Próxima foto mais nova (Seta →)">⏭</button>
+            </div>
+
+            <div class="tl-options">
+              <div class="tl-speed-group" role="group" aria-label="Velocidade do timelapse">
+                <button type="button" class="tl-speed-btn" data-tl-speed="0.5">0.5×</button>
+                <button type="button" class="tl-speed-btn active" data-tl-speed="1">1×</button>
+                <button type="button" class="tl-speed-btn" data-tl-speed="2">2×</button>
+                <button type="button" class="tl-speed-btn" data-tl-speed="4">4×</button>
+              </div>
+              <button type="button" id="btnTlLoopMode" class="btn-mini" title="Alternar repetição: Loop contínuo, Vai-e-Volta (ótimo p/ ver movimento!) ou Uma vez">↻ Loop</button>
+              <label class="tl-mini-chk" title="Mover a câmera automaticamente para cada foto conforme o tempo avança">
+                <input type="checkbox" id="chkTlAutoFollow" /> Seguir
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Floating Top-Left Sky Controls HUD -->
       <div id="skyHudTopLeft" class="sky-hud-top-left">
         <button type="button" id="btnToggleSkyHud" class="sky-hud-collapse-btn" aria-expanded="true" title="Recolher ou expandir controles do mapa">
@@ -93,6 +168,7 @@
           <div class="view-mode-switch" role="group" aria-label="Modo de visualização do céu">
             <button id="btnMode2D" class="mode-btn active" type="button" title="Visualização plana equiretangular 2D">2D</button>
             <button id="btnModeSphere" class="mode-btn" type="button" title="Visualização esférica celeste 3D">Esférico</button>
+            <button id="btnModeTimelapse" class="mode-btn" type="button" title="Timelapse cronológico com todas as fotos à mostra (mais antigas na frente → mais novas avançando)">⏱ Timelapse</button>
           </div>
           <div class="layer-toggles">
             <label class="toggle-chip"><input type="checkbox" id="chkGrid" checked /> Grade RA/Dec</label>
@@ -192,7 +268,6 @@
 
             <div class="sys-card-actions">
               <button type="button" id="btnReprocess" class="btn btn-primary">Reprocessar Mosaico</button>
-              <button type="button" id="btnUnifyFromSystem" class="btn btn-outline" title="Somar todas as fotos visíveis em uma imagem gigante e consolidar camadas">⊞ Unificar Fotos</button>
               <button type="button" id="btnProcessPending" class="btn btn-outline">Processar Pendentes</button>
               <button type="button" id="btnRetryFailed" class="btn btn-outline btn-warn hidden">Re-resolver Falhas</button>
             </div>
@@ -467,7 +542,6 @@
       <div class="photo-config-footer">
         <div id="photoConfigStatus" class="upload-status"></div>
         <div class="modal-actions">
-          <button type="button" id="btnUnifyFromConfig" class="btn btn-outline" title="Unificar todas as fotos visíveis em uma única imagem gigante">⊞ Unificar Fotos</button>
           <button type="button" id="btnResetPhotoConfig" class="btn btn-outline">Restaurar Padrões</button>
           <button type="button" id="btnCancelPhotoConfig" class="btn btn-outline">Fechar</button>
           <button type="button" id="btnApplyPhotoConfig" class="btn btn-primary">Aplicar no Mosaico</button>
@@ -557,64 +631,8 @@
     </div>
   </div>
 
-  <!-- Unify Mosaic Modal -->
-  <div id="unifyModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="unifyModalTitle">
-    <div class="modal-card modal-card-wide unify-modal-card">
-      <div class="modal-header">
-        <div>
-          <h3 id="unifyModalTitle">⊞ Unificar Fotos em Imagem Gigante</h3>
-          <p class="subtitle">Soma todas as camadas visíveis do mosaico atual em uma única imagem inteira de alta resolução</p>
-        </div>
-        <button type="button" id="btnCloseUnifyModal" class="btn-mini" title="Fechar">✕</button>
-      </div>
-
-      <div class="unify-summary-grid">
-        <div class="unify-stat">
-          <span class="unify-stat-lbl">Camadas Visíveis</span>
-          <strong id="unifyStatCount" class="unify-stat-val">0</strong>
-        </div>
-        <div class="unify-stat">
-          <span class="unify-stat-lbl">Exposição Somada</span>
-          <strong id="unifyStatExposure" class="unify-stat-val">0s</strong>
-        </div>
-        <div class="unify-stat">
-          <span class="unify-stat-lbl">Cobertura do Céu</span>
-          <strong id="unifyStatCoverage" class="unify-stat-val">0.00%</strong>
-        </div>
-        <div class="unify-stat">
-          <span class="unify-stat-lbl">Chunks Ativos</span>
-          <strong id="unifyStatChunks" class="unify-stat-val">0</strong>
-        </div>
-      </div>
-
-      <label class="unify-option-card">
-        <input type="checkbox" id="chkUnifyReplaceOriginals" checked />
-        <div>
-          <strong>Consolidar camadas: substituir as fotos atuais por 1 única camada gigante no mosaico</strong>
-          <p class="subtitle">
-            Recomendado quando há muitas camadas. Preserva 100% da imagem e precisão linear do mosaico em uma única camada base; as próximas fotos que você enviar ficarão acima dela para controle fácil e rápido. Desmarque se quiser apenas gerar e baixar a imagem gigante sem alterar as camadas atuais.
-          </p>
-        </div>
-      </label>
-
-      <div id="unifyResultBox" class="unify-result-box hidden">
-        <div class="unify-result-info">
-          <strong id="unifyResultTitle">Imagem gigante gerada!</strong>
-          <span id="unifyResultMeta" class="subtitle"></span>
-        </div>
-        <a id="btnDownloadUnifiedResult" class="btn btn-primary btn-sm" href="#" download>⬇ Baixar Imagem Gigante</a>
-      </div>
-
-      <div id="unifyStatus" class="upload-status"></div>
-
-      <div class="modal-actions">
-        <button type="button" id="btnCancelUnify" class="btn btn-outline">Fechar</button>
-        <button type="button" id="btnConfirmUnify" class="btn btn-primary">⊞ Gerar Imagem Gigante &amp; Unificar</button>
-      </div>
-    </div>
-  </div>
-
   <script src="/js/sphere-viewer.js"></script>
+  <script src="/js/timelapse-viewer.js"></script>
   <script src="/js/photo-config.js"></script>
   <script src="/js/duplicate-comparator.js"></script>
   <script src="/js/sky-search.js"></script>

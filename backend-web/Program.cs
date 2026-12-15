@@ -18,7 +18,6 @@ var repoRoot = Path.GetFullPath(Path.Combine(builder.Environment.ContentRootPath
 var dataDir = Environment.GetEnvironmentVariable("ASTRO_DATA_DIR") ?? Path.Combine(repoRoot, "data");
 var capturesDir = Path.Combine(dataDir, "captures");
 var solvedDir = Path.Combine(dataDir, "solved");
-var exportsDir = Path.Combine(dataDir, "exports");
 var mosaicTilesDir = Path.Combine(dataDir, "mosaic_tiles");
 var mosaicChunksDir = Path.Combine(dataDir, "mosaic_state", "chunks");
 var mosaicMetaPath = Path.Combine(dataDir, "mosaic_state", "mosaic_meta.json");
@@ -28,14 +27,11 @@ var dbPath = Path.Combine(dataDir, "observatory.db");
 Directory.CreateDirectory(dataDir);
 Directory.CreateDirectory(capturesDir);
 Directory.CreateDirectory(solvedDir);
-Directory.CreateDirectory(exportsDir);
 Directory.CreateDirectory(mosaicTilesDir);
 
 var capturesDirFull = Path.GetFullPath(capturesDir)
     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
 var solvedDirFull = Path.GetFullPath(solvedDir)
-    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-var exportsDirFull = Path.GetFullPath(exportsDir)
     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
 int webPort = int.TryParse(Environment.GetEnvironmentVariable("ASTRO_WEB_PORT"), out var parsedWebPort) &&
@@ -979,11 +975,11 @@ var technicalMetaCache = new ConcurrentDictionary<string, CachedTechnicalMeta>(S
 async Task<WcsParsedMeta> ParseWcsJsonAsync(string? wcsPath)
 {
     if (string.IsNullOrWhiteSpace(wcsPath))
-        return new WcsParsedMeta(null, null, null, null, null, null, null, null, null);
+        return new WcsParsedMeta(null, null, null, null, null, null, null, null, null, null, null, null);
 
     var raw = await TryReadAllTextSharedAsync(wcsPath);
     if (string.IsNullOrWhiteSpace(raw))
-        return new WcsParsedMeta(null, null, null, null, null, null, null, null, null);
+        return new WcsParsedMeta(null, null, null, null, null, null, null, null, null, null, null, null);
 
     try
     {
@@ -1003,11 +999,30 @@ async Task<WcsParsedMeta> ParseWcsJsonAsync(string? wcsPath)
             ? projP.GetString()
             : null;
 
-        int aSipLen = 0;
-        if (r.TryGetProperty("a_sip", out var aSipP) && aSipP.ValueKind == JsonValueKind.Array)
+        static double[]? ParseDoubleArray(JsonElement root, string propName)
         {
-            aSipLen = aSipP.GetArrayLength();
+            if (!root.TryGetProperty(propName, out var arrEl) || arrEl.ValueKind != JsonValueKind.Array)
+                return null;
+            int len = arrEl.GetArrayLength();
+            if (len == 0) return null;
+            var arr = new double[len];
+            int idx = 0;
+            foreach (var item in arrEl.EnumerateArray())
+            {
+                if (!item.TryGetDouble(out var val) || !double.IsFinite(val))
+                    return null;
+                arr[idx++] = val;
+            }
+            return arr;
         }
+
+        double[]? aSip = ParseDoubleArray(r, "a_sip");
+        double[]? bSip = ParseDoubleArray(r, "b_sip");
+        int aSipLen = aSip?.Length ?? 0;
+        double? sipNorm = r.TryGetProperty("sip_norm", out var snP) && snP.TryGetDouble(out var sn) && double.IsFinite(sn) && sn > 0
+            ? sn
+            : null;
+
         string wcsProj = !string.IsNullOrWhiteSpace(explicitProj)
             ? explicitProj!
             : (aSipLen > 0 ? "TAN-SIP" : "TAN");
@@ -1037,11 +1052,11 @@ async Task<WcsParsedMeta> ParseWcsJsonAsync(string? wcsPath)
             }
         }
 
-        return new WcsParsedMeta(imgW, imgH, pxScale, wcsProj, sipOrder, crpixX, crpixY, cdMatrix, skyAreaSqDeg);
+        return new WcsParsedMeta(imgW, imgH, pxScale, wcsProj, sipOrder, crpixX, crpixY, cdMatrix, skyAreaSqDeg, aSip, bSip, sipNorm);
     }
     catch
     {
-        return new WcsParsedMeta(null, null, null, null, null, null, null, null, null);
+        return new WcsParsedMeta(null, null, null, null, null, null, null, null, null, null, null, null);
     }
 }
 
@@ -1197,9 +1212,14 @@ static void PopulateTechnicalMeta(CaptureTechnicalMetadataDto dto, CaptureRecord
     dto.RmsErrorPixels = rmsPixels;
     dto.WcsProjection = wcs.WcsProjection;
     dto.SipOrder = wcs.SipOrder;
+    dto.WcsImageWidth = wcs.ImageWidth;
+    dto.WcsImageHeight = wcs.ImageHeight;
     dto.CrpixX = wcs.CrpixX;
     dto.CrpixY = wcs.CrpixY;
     dto.CdMatrix = wcs.CdMatrix;
+    dto.ASip = wcs.ASip;
+    dto.BSip = wcs.BSip;
+    dto.SipNorm = wcs.SipNorm;
 }
 
 static CaptureListItemDto BuildCaptureListItemDto(CaptureRecord cap, CachedTechnicalMeta cached, bool isAdmin)
@@ -1822,31 +1842,6 @@ async Task DeleteCaptureArtifactsAsync(
         });
 }
 
-async Task RemoveCapturesFromDbInBatchesAsync(
-    ObservatoryDbContext db,
-    IReadOnlyList<string> captureIds)
-{
-    foreach (var chunk in captureIds.Chunk(400))
-    {
-        var chunkList = chunk.ToList();
-        var caps = await db.Captures
-            .Where(c => chunkList.Contains(c.CaptureId))
-            .ToListAsync();
-        if (caps.Count > 0)
-        {
-            db.Captures.RemoveRange(caps);
-        }
-
-        var overlaps = await db.ResolvedOverlaps
-            .Where(r => chunkList.Contains(r.CaptureIdA) || chunkList.Contains(r.CaptureIdB))
-            .ToListAsync();
-        if (overlaps.Count > 0)
-        {
-            db.ResolvedOverlaps.RemoveRange(overlaps);
-        }
-    }
-}
-
 app.MapGet("/api/captures/duplicates", async (
     string? mode,
     ObservatoryDbContext db,
@@ -2266,171 +2261,6 @@ app.MapGet("/api/captures/{id}/download", async (
     return Results.File(imgPath, mimeType, fileDownloadName: fileName, enableRangeProcessing: true);
 });
 
-app.MapGet("/api/mosaic/exports/{fileName}", (string fileName) =>
-{
-    if (string.IsNullOrWhiteSpace(fileName) ||
-        fileName.Contains("..") ||
-        fileName.Contains('/') ||
-        fileName.Contains('\\'))
-    {
-        return Results.BadRequest(new { error = "Nome de arquivo inválido." });
-    }
-
-    if (!TryResolveChildPath(exportsDirFull, fileName, out var fullPath) || !File.Exists(fullPath))
-        return Results.NotFound();
-
-    if (!contentTypeProvider.TryGetContentType(fileName, out var mimeType))
-        mimeType = "image/png";
-
-    return Results.File(fullPath, mimeType, fileDownloadName: Path.GetFileName(fullPath), enableRangeProcessing: true);
-}).WithMetadata(new RequireAdminMetadata());
-
-app.MapPost("/api/mosaic/unify", async (
-    UnifyMosaicRequestDto? req,
-    ObservatoryDbContext db,
-    PythonEngineClient pyClient,
-    DuplicateCaptureService dupService) =>
-{
-    bool replaceOriginals = req?.ReplaceOriginals ?? true;
-    string? unifiedId = replaceOriginals ? Guid.NewGuid().ToString() : null;
-
-    var (ok, statusCode, err, pyDataOpt) = await pyClient.UnifyMosaicAsync(replaceOriginals, unifiedId);
-    if (!ok || !pyDataOpt.HasValue)
-    {
-        return Results.Json(
-            new { error = err ?? "Falha ao unificar mosaico no motor Python." },
-            statusCode: statusCode is >= 400 and <= 599 ? statusCode : 503);
-    }
-
-    var r = pyDataOpt.Value;
-    string imgName = r.TryGetProperty("image_file_name", out var inP) ? (inP.GetString() ?? "mosaico_unificado.png") : "mosaico_unificado.png";
-    string prevName = r.TryGetProperty("preview_file_name", out var pnP) && pnP.ValueKind == JsonValueKind.String
-        ? (pnP.GetString() ?? "preview_stretched.jpg")
-        : "preview_stretched.jpg";
-    string? exportName = r.TryGetProperty("export_file_name", out var exP) && exP.ValueKind == JsonValueKind.String
-        ? exP.GetString()
-        : null;
-    string? wcsPath = r.TryGetProperty("wcs_json_path", out var wpP) && wpP.ValueKind == JsonValueKind.String
-        ? wpP.GetString()
-        : null;
-
-    int outW = r.TryGetProperty("width", out var wP) && wP.TryGetInt32(out var wV) ? wV : 0;
-    int outH = r.TryGetProperty("height", out var hP) && hP.TryGetInt32(out var hV) ? hV : 0;
-    long fileBytes = r.TryGetProperty("file_size_bytes", out var fbP) && fbP.TryGetInt64(out var fbV) ? fbV : 0;
-    int unifiedCount = r.TryGetProperty("unified_count", out var ucP) && ucP.TryGetInt32(out var ucV) ? ucV : 0;
-    double? totalInt = r.TryGetProperty("total_integration_sec", out var tiP) && tiP.ValueKind == JsonValueKind.Number && tiP.TryGetDouble(out var tiV) && double.IsFinite(tiV) && tiV > 0
-        ? tiV
-        : null;
-    int matchedStars = r.TryGetProperty("matched_stars", out var msP) && msP.TryGetInt32(out var msV) ? msV : 0;
-    int frameCount = r.TryGetProperty("frame_count", out var fcP) && fcP.TryGetInt32(out var fcV) ? fcV : unifiedCount;
-    double centerRa = r.TryGetProperty("center_ra", out var raP) && raP.TryGetDouble(out var raV) ? raV : 180.0;
-    double centerDec = r.TryGetProperty("center_dec", out var decP) && decP.TryGetDouble(out var decV) ? decV : 0.0;
-    double fovH = r.TryGetProperty("fov_h_deg", out var fhP) && fhP.TryGetDouble(out var fhV) ? fhV : 360.0;
-    double fovV = r.TryGetProperty("fov_v_deg", out var fvP) && fvP.TryGetDouble(out var fvV) ? fvV : 180.0;
-    double skyCovPct = r.TryGetProperty("sky_coverage_pct", out var spP) && spP.TryGetDouble(out var spV) ? spV : 0.0;
-    double skyCovSq = r.TryGetProperty("sky_coverage_sq_deg", out var ssP) && ssP.TryGetDouble(out var ssV) ? ssV : 0.0;
-    long mosaicVer = r.TryGetProperty("mosaic_version", out var mvP) && mvP.TryGetInt64(out var mvV) ? mvV : 0;
-
-    var sourceIds = new List<string>();
-    if (r.TryGetProperty("source_capture_ids", out var srcP) && srcP.ValueKind == JsonValueKind.Array)
-    {
-        foreach (var el in srcP.EnumerateArray())
-        {
-            var s = el.GetString();
-            if (!string.IsNullOrWhiteSpace(s) && IsSafeCaptureId(s))
-                sourceIds.Add(s);
-        }
-    }
-
-    int removedOriginals = 0;
-    if (replaceOriginals && !string.IsNullOrWhiteSpace(unifiedId))
-    {
-        try
-        {
-            await using var tx = await db.Database.BeginTransactionAsync();
-
-            var unifiedRecord = new CaptureRecord
-            {
-                CaptureId = unifiedId,
-                CreatedUtc = DateTime.UtcNow,
-                Status = "COMPLETED",
-                IsBlindSolve = false,
-                SolveMode = "UNIFIED",
-                ImageFileName = imgName,
-                PreviewFileName = prevName,
-                HasTelemetry = false,
-                TimestampUtc = DateTime.UtcNow.ToString("O"),
-                DeviceModel = $"Mosaico Unificado ({unifiedCount} fotos)",
-                FrameCount = frameCount > 0 ? frameCount : unifiedCount,
-                TotalIntegrationSec = totalInt,
-                ExposureSource = "UNIFIED",
-                SolvedRaDeg = centerRa,
-                SolvedDecDeg = centerDec,
-                SolvedFovHorizontalDeg = fovH,
-                SolvedFovVerticalDeg = fovV,
-                SolvedRotationDeg = 0.0,
-                RmsErrorArcsec = null,
-                MatchedStars = matchedStars > 0 ? matchedStars : null,
-                FootprintJson = null,
-                WcsJsonPath = wcsPath,
-                LayerOrder = 1,
-                Opacity = 1.0,
-                IsVisible = true,
-                FeatherPct = 0.0
-            };
-
-            await RemoveCapturesFromDbInBatchesAsync(db, sourceIds);
-            await db.SaveChangesAsync();
-
-            // Keep unified base layer at LayerOrder = 1 and any remaining (hidden/pending/failed) layers above it
-            var remaining = await db.Captures
-                .OrderBy(c => c.LayerOrder)
-                .ThenBy(c => c.CreatedUtc)
-                .ToListAsync();
-            int nextOrder = 2;
-            foreach (var rem in remaining)
-            {
-                rem.LayerOrder = nextOrder++;
-            }
-
-            db.Captures.Add(unifiedRecord);
-            await db.SaveChangesAsync();
-            await tx.CommitAsync();
-
-            removedOriginals = sourceIds.Count;
-            await DeleteCaptureArtifactsAsync(sourceIds, dupService);
-        }
-        catch
-        {
-            await DeleteCaptureArtifactsAsync(new[] { unifiedId }, dupService);
-            throw;
-        }
-    }
-
-    string downloadUrl = replaceOriginals && !string.IsNullOrWhiteSpace(unifiedId)
-        ? $"/api/captures/{Uri.EscapeDataString(unifiedId)}/download"
-        : $"/api/mosaic/exports/{Uri.EscapeDataString(exportName ?? imgName)}";
-
-    return Results.Ok(new UnifyMosaicResponseDto
-    {
-        UnifiedCaptureId = unifiedId,
-        ReplaceOriginals = replaceOriginals,
-        ImageFileName = imgName,
-        DownloadUrl = downloadUrl,
-        Width = outW,
-        Height = outH,
-        FileSizeBytes = fileBytes,
-        UnifiedCount = unifiedCount,
-        RemovedOriginalsCount = removedOriginals,
-        TotalIntegrationSec = totalInt,
-        MatchedStars = matchedStars,
-        FrameCount = frameCount,
-        SkyCoveragePct = skyCovPct,
-        SkyCoverageSqDeg = skyCovSq,
-        MosaicVersion = mosaicVer
-    });
-}).WithMetadata(new RequireAdminMetadata());
-
 // DeepZoom manifest & seamless missing-tile dark-sky fallback (prevents 404 floods on unmapped sky)
 app.MapGet("/mosaic_tiles/sky_mosaic.dzi", async (HttpResponse response) =>
 {
@@ -2482,7 +2312,10 @@ sealed record WcsParsedMeta(
     double? CrpixX,
     double? CrpixY,
     double[][]? CdMatrix,
-    double? SkyAreaSqDeg);
+    double? SkyAreaSqDeg,
+    double[]? ASip,
+    double[]? BSip,
+    double? SipNorm);
 
 sealed record CachedTechnicalMeta(
     long ImageTicks,

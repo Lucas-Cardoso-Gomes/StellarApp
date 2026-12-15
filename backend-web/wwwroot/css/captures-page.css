@@ -498,11 +498,6 @@ body.night-mode .cp-view-btn.active {
   border-color: color-mix(in srgb, var(--accent-2) 45%, transparent);
 }
 
-.cp-chip-unified {
-  color: var(--ok);
-  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
-}
-
 .cp-chip-fov {
   color: var(--text);
   font-weight: 600;

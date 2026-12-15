@@ -154,9 +154,14 @@ public class CaptureTechnicalMetadataDto
     public double? RmsErrorPixels { get; set; }
     public string? WcsProjection { get; set; }
     public int? SipOrder { get; set; }
+    public int? WcsImageWidth { get; set; }
+    public int? WcsImageHeight { get; set; }
     public double? CrpixX { get; set; }
     public double? CrpixY { get; set; }
     public double[][]? CdMatrix { get; set; }
+    public double[]? ASip { get; set; }
+    public double[]? BSip { get; set; }
+    public double? SipNorm { get; set; }
 }
 
 public class CapturePublicDetailDto : CaptureTechnicalMetadataDto
@@ -275,28 +280,4 @@ public class DuplicateScanResultDto
     public int RemovableCapturesCount { get; set; }
     public long ReclaimableBytes { get; set; }
     public List<DuplicateGroupDto> Groups { get; set; } = new();
-}
-
-public class UnifyMosaicRequestDto
-{
-    public bool ReplaceOriginals { get; set; } = true;
-}
-
-public class UnifyMosaicResponseDto
-{
-    public string? UnifiedCaptureId { get; set; }
-    public bool ReplaceOriginals { get; set; }
-    public string ImageFileName { get; set; } = string.Empty;
-    public string DownloadUrl { get; set; } = string.Empty;
-    public int Width { get; set; }
-    public int Height { get; set; }
-    public long FileSizeBytes { get; set; }
-    public int UnifiedCount { get; set; }
-    public int RemovedOriginalsCount { get; set; }
-    public double? TotalIntegrationSec { get; set; }
-    public int MatchedStars { get; set; }
-    public int FrameCount { get; set; }
-    public double SkyCoveragePct { get; set; }
-    public double SkyCoverageSqDeg { get; set; }
-    public long MosaicVersion { get; set; }
 }

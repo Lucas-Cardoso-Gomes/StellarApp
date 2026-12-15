@@ -1384,7 +1384,7 @@
         const img = new Image();
         img.crossOrigin = "anonymous";
         img.onload = () => {
-          const maxDim = cap.solveMode === "UNIFIED" ? 2400 : 900;
+          const maxDim = 900;
           let tw = img.naturalWidth || img.width;
           let th = img.naturalHeight || img.height;
           if (Math.max(tw, th) > maxDim) {

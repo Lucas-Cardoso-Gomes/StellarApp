@@ -458,24 +458,6 @@ def _reprocess_all_mosaic(job_id: int = 0) -> None:
             )
 
             cap_dir = config.CAPTURES_DIR / capture_id
-            unified_chunks_dir = cap_dir / "unified_chunks"
-            if unified_chunks_dir.is_dir() and any(unified_chunks_dir.glob("chunk_*_*.npz")):
-                try:
-                    dirty = mosaic_builder.add_unified_layer_to_mosaic(
-                        unified_chunks_dir,
-                        opacity=item["opacity"],
-                        is_visible=item["is_visible"],
-                        defer_finalize=True,
-                        chunks_dir=staging_chunks,
-                    )
-                    all_dirty.update(dirty)
-                    processed += 1
-                except Exception as cap_exc:
-                    skipped += 1
-                    print(f"[AstroEngine] Erro ao compor camada unificada {capture_id}: {cap_exc}")
-                    traceback.print_exc()
-                continue
-
             wcs_path = config.SOLVED_DIR / f"{capture_id}_wcs.json"
             if not wcs_path.exists() and item.get("wcs_json_path"):
                 alt_wcs = Path(item["wcs_json_path"])
@@ -1069,7 +1051,6 @@ def retry_failed_captures() -> Dict[str, Any]:
 
 _pixel_hash_lock = threading.Lock()
 _pixel_hash_cache: Dict[str, tuple[str, int, int, str]] = {}
-_unify_lock = threading.Lock()
 
 
 def _find_capture_science_image(cap_dir: Path) -> Optional[Path]:
@@ -1106,9 +1087,6 @@ def compute_all_pixel_hashes() -> Dict[str, str]:
             continue
         cid = cap_dir.name
         if ".." in cid or "/" in cid or "\\" in cid:
-            continue
-        # Skip unified mosaic captures from duplicate pixel scanning
-        if (cap_dir / "unified_chunks").is_dir():
             continue
         target = _find_capture_science_image(cap_dir)
         if target is None:
@@ -1156,153 +1134,6 @@ def get_pixel_hashes() -> Dict[str, Any]:
 def get_perceptual_hashes() -> Dict[str, Any]:
     hashes = compute_all_pixel_hashes()
     return {"hashes": hashes, "count": len(hashes)}
-
-
-class UnifyMosaicRequest(BaseModel):
-    replace_originals: bool = True
-    unified_capture_id: Optional[str] = None
-
-
-@app.post("/mosaic/unify")
-def unify_mosaic(req: UnifyMosaicRequest) -> Dict[str, Any]:
-    if not _unify_lock.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Uma unificação já está em andamento.")
-    try:
-        with _queue_lock:
-            if _active_job is not None or not _job_queue.empty():
-                raise HTTPException(
-                    status_code=409,
-                    detail="Aguarde o processamento atual da fila terminar antes de unificar o mosaico.",
-                )
-
-        caps = _fetch_completed_captures_ordered()
-        visible_caps = [c for c in caps if c["is_visible"]]
-        if not visible_caps:
-            raise HTTPException(status_code=400, detail="Nenhuma foto visível e integrada encontrada para unificar.")
-
-        if req.replace_originals:
-            non_unified = [
-                c for c in visible_caps
-                if not (config.CAPTURES_DIR / c["capture_id"] / "unified_chunks").is_dir()
-            ]
-            if len(visible_caps) < 2 and len(non_unified) == 0:
-                raise HTTPException(status_code=400, detail="O mosaico já está unificado em uma única camada.")
-
-        has_npz = any(config.MOSAIC_CHUNKS_DIR.glob("chunk_*_*.npz"))
-        if not has_npz:
-            _reprocess_all_mosaic(job_id=0)
-
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        img_name = f"mosaico_unificado_{stamp}.png"
-
-        if req.replace_originals:
-            unified_id = (req.unified_capture_id or "").strip() or str(uuid.uuid4())
-            if ".." in unified_id or "/" in unified_id or "\\" in unified_id:
-                raise HTTPException(status_code=400, detail="Identificador de captura unificada inválido.")
-            cap_dir = config.CAPTURES_DIR / unified_id
-            cap_dir.mkdir(parents=True, exist_ok=True)
-            giant_png_path = cap_dir / img_name
-            preview_jpg_path = cap_dir / "preview_stretched.jpg"
-            unified_chunks_dst = cap_dir / "unified_chunks"
-        else:
-            unified_id = None
-            exports_dir = config.DATA_DIR / "exports"
-            exports_dir.mkdir(parents=True, exist_ok=True)
-            giant_png_path = exports_dir / img_name
-            preview_jpg_path = None
-            unified_chunks_dst = None
-
-        artifacts = mosaic_builder.build_unified_mosaic_artifacts(
-            giant_png_path=giant_png_path,
-            preview_jpg_path=preview_jpg_path,
-            unified_chunks_dst=unified_chunks_dst,
-        )
-        meta = mosaic_builder.update_mosaic_metadata()
-        sky_cov_pct = float(meta.get("sky_coverage_pct", 0.0))
-        sky_cov_sq_deg = float(meta.get("sky_coverage_sq_deg", 0.0))
-
-        # Aggregate scientific stats from visible completed source captures
-        total_int = 0.0
-        total_stars = 0
-        total_frames = 0
-        if config.OBSERVATORY_DB.exists():
-            conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
-            ids_list = [c["capture_id"] for c in visible_caps]
-            for i in range(0, len(ids_list), 400):
-                chunk_ids = ids_list[i:i + 400]
-                ph = ",".join("?" for _ in chunk_ids)
-                rows = conn.execute(
-                    f"SELECT TotalIntegrationSec, MatchedStars, FrameCount FROM Captures WHERE CaptureId IN ({ph})",
-                    chunk_ids,
-                ).fetchall()
-                for r in rows:
-                    if r[0] is not None and math.isfinite(float(r[0])) and float(r[0]) > 0:
-                        total_int += float(r[0])
-                    if r[1] is not None and int(r[1]) > 0:
-                        total_stars += int(r[1])
-                    total_frames += int(r[2]) if (r[2] is not None and int(r[2]) > 0) else 1
-            conn.close()
-
-        wcs_path_str: Optional[str] = None
-        if req.replace_originals and unified_id is not None:
-            wcs_path = config.SOLVED_DIR / f"{unified_id}_wcs.json"
-            pixel_scale = round((360.0 / float(config.MOSAIC_WIDTH)) * 3600.0, 4)
-            wcs_payload = {
-                "capture_id": unified_id,
-                "ctype": ["RA---CAR", "DEC--CAR"],
-                "projection": "EQUIRECTANGULAR",
-                "solve_mode": "UNIFIED",
-                "mosaic_width": config.MOSAIC_WIDTH,
-                "mosaic_height": config.MOSAIC_HEIGHT,
-                "chunk_size": config.CHUNK_SIZE,
-                "crop_x": artifacts["crop_x"],
-                "crop_y": artifacts["crop_y"],
-                "crop_w": artifacts["out_w"],
-                "crop_h": artifacts["out_h"],
-                "image_width": artifacts["out_w"],
-                "image_height": artifacts["out_h"],
-                "crval_ra": artifacts["center_ra"],
-                "crval_dec": artifacts["center_dec"],
-                "pixel_scale_arcsec": pixel_scale,
-                "fov_horizontal_deg": artifacts["fov_h_deg"],
-                "fov_vertical_deg": artifacts["fov_v_deg"],
-                "rotation_deg": 0.0,
-                "sky_area_sq_deg": sky_cov_sq_deg,
-                "matched_stars": total_stars,
-                "source_capture_count": len(visible_caps),
-                "active_chunks": artifacts["active_chunks"],
-                "coverage_mask_w": artifacts["coverage_mask_w"],
-                "coverage_mask_h": artifacts["coverage_mask_h"],
-                "coverage_mask_b64": artifacts["coverage_mask_b64"],
-            }
-            wcs_path.write_text(json.dumps(wcs_payload, indent=2), encoding="utf-8")
-            wcs_path_str = str(wcs_path)
-
-        return {
-            "unified_capture_id": unified_id,
-            "replace_originals": req.replace_originals,
-            "image_file_name": img_name,
-            "preview_file_name": "preview_stretched.jpg" if req.replace_originals else None,
-            "export_file_name": None if req.replace_originals else img_name,
-            "wcs_json_path": wcs_path_str,
-            "width": artifacts["out_w"],
-            "height": artifacts["out_h"],
-            "file_size_bytes": artifacts["file_size_bytes"],
-            "source_capture_ids": [c["capture_id"] for c in visible_caps],
-            "unified_count": len(visible_caps),
-            "total_integration_sec": round(total_int, 2) if total_int > 0 else None,
-            "matched_stars": total_stars,
-            "frame_count": total_frames,
-            "center_ra": artifacts["center_ra"],
-            "center_dec": artifacts["center_dec"],
-            "fov_h_deg": artifacts["fov_h_deg"],
-            "fov_v_deg": artifacts["fov_v_deg"],
-            "sky_coverage_pct": sky_cov_pct,
-            "sky_coverage_sq_deg": sky_cov_sq_deg,
-            "mosaic_version": int(meta.get("mosaic_version", 0)),
-        }
-    finally:
-        _unify_lock.release()
 
 
 @app.get("/captures/overlaps")
