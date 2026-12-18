@@ -30,14 +30,16 @@ if (-not (Test-Path $VenvPython)) {
     Write-Host "[1/5] Ambiente Python .venv encontrado." -ForegroundColor Green
 }
 
-# 2. Initialize offline star & deep-sky catalogs if needed
+# 2. Initialize offline star, deep-sky & planetary catalogs if needed
 $CatalogDb = Join-Path $DataDir "star_catalog.db"
 $DziPath = Join-Path $DataDir "mosaic_tiles\sky_mosaic.dzi"
-if (-not (Test-Path $CatalogDb) -or -not (Test-Path $DziPath)) {
-    Write-Host "[2/5] Inicializando catalogo estelar offline e piramide DeepZoom..." -ForegroundColor Yellow
+$LunarCatalog = Join-Path $DataDir "lunar_features.json"
+$MoonRefTex = Join-Path $DataDir "bodies\moon\reference_albedo.png"
+if (-not (Test-Path $CatalogDb) -or -not (Test-Path $DziPath) -or -not (Test-Path $LunarCatalog) -or -not (Test-Path $MoonRefTex)) {
+    Write-Host "[2/5] Inicializando catalogos estelar, planetario (IAU) e texturas de referencia offline..." -ForegroundColor Yellow
     & $VenvPython (Join-Path $EngineDir "init_catalog.py")
 } else {
-    Write-Host "[2/5] Catalogo estelar e DZI ja inicializados." -ForegroundColor Green
+    Write-Host "[2/5] Catalogos estelar, planetario e DZI ja inicializados." -ForegroundColor Green
 }
 
 # 3. Build C# ASP.NET Core project

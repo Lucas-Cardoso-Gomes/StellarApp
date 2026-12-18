@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Observatório Planetário 3D • StellarApp</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%2305070c' stroke='%2338bdf8' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2394a3b8'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/css/observatory.css" />
+  <link rel="stylesheet" href="/css/globe.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/lib/three/three.module.min.js"
+      }
+    }
+  </script>
+</head>
+<body class="theme-astro globe-page">
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div class="brand-text">
+          <h1>Observatório Celeste</h1>
+        </div>
+      </div>
+      <div class="module-switcher" role="navigation" aria-label="Modo do Observatório">
+        <a href="/" class="module-pill" title="Pipeline de Céu Profundo 2D (OpenSeadragon)">🌌 Céu Profundo (2D)</a>
+        <a href="/globe.html" class="module-pill active" title="Observatório Planetário 3D (Lua e Planetas)">🪐 Globo Planetário (3D)</a>
+      </div>
+      <div id="globeSummaryPill" class="top-sky-pill" title="Resumo do astro selecionado">
+        Lua • 0.0% coberto • 0 capturas
+      </div>
+    </div>
+
+    <div class="body-selector" id="bodySelector" role="tablist" aria-label="Selecionar corpo celeste">
+      <button type="button" class="body-tab active" data-body="moon" role="tab" aria-selected="true">🌙 Lua</button>
+      <button type="button" class="body-tab" data-body="mars" role="tab" aria-selected="false">🔴 Marte</button>
+      <button type="button" class="body-tab" data-body="jupiter" role="tab" aria-selected="false">🟠 Júpiter</button>
+      <button type="button" class="body-tab" data-body="saturn" role="tab" aria-selected="false">🪐 Saturno</button>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" id="btnToggleLayers" class="btn btn-outline" title="Camadas temporais e histórico de sessões">
+        🗂 Camadas <span id="layersCountBadge" class="badge-pill">0</span>
+      </button>
+      <button type="button" id="btnOpenImport" class="btn btn-primary" title="Importar fotos de telescópio em lote">
+        + Importar Fotos
+      </button>
+      <button type="button" id="btnNightMode" class="btn btn-outline" title="Alternar visão noturna vermelha">
+        ☾ Modo Noturno
+      </button>
+    </div>
+  </header>
+
+  <main class="globe-main">
+    <!-- 3D WebGL Viewport -->
+    <div id="globeViewport" class="globe-viewport">
+      <canvas id="globeCanvas" class="globe-canvas"></canvas>
+      <!-- Projected 3D Crater / Feature Labels Layer -->
+      <div id="labelsLayer" class="labels-layer" aria-hidden="false"></div>
+
+      <!-- Top-left Telemetry & Coordinates HUD -->
+      <div class="globe-hud-tl">
+        <div class="hud-card">
+          <div class="hud-title-row">
+            <strong id="hudBodyName">Lua</strong>
+            <span id="hudBodyType" class="hud-tag">Sólido</span>
+          </div>
+          <div class="hud-metrics">
+            <div><span>Raio:</span> <strong id="hudRadius">1.737 km</strong></div>
+            <div><span>Cobertura:</span> <strong id="hudCoverage">0.00%</strong></div>
+            <div><span>Capturas:</span> <strong id="hudCaptures">0</strong></div>
+          </div>
+          <div class="hud-coords" id="hudCursorCoords">Lat --° • Lon --°</div>
+        </div>
+      </div>
+
+      <!-- Top-right Camera & Quick Toggles -->
+      <div class="globe-hud-tr">
+        <button type="button" id="btnCamZoomIn" class="globe-icon-btn" title="Aproximar">+</button>
+        <button type="button" id="btnCamZoomOut" class="globe-icon-btn" title="Afastar">−</button>
+        <button type="button" id="btnCamReset" class="globe-icon-btn" title="Resetar câmera">⌂</button>
+        <button type="button" id="btnAutoRotate" class="globe-icon-btn" title="Alternar rotação automática">⟳</button>
+      </div>
+
+      <!-- Bottom Control Dock: Visualization Modes, Solar Slider, Labels -->
+      <div class="globe-dock" role="region" aria-label="Controles do Globo 3D">
+        <div class="dock-section">
+          <span class="dock-label">Modo Visual</span>
+          <div class="mode-pills" role="group" aria-label="Modo de visualização">
+            <button type="button" class="mode-pill" data-mode="albedo" title="Iluminação uniforme para inspecionar o mosaico completo">
+              ☀ Mapa Completo (Albedo)
+            </button>
+            <button type="button" class="mode-pill active" data-mode="solar" title="Simulação solar 3D com relevo de crateras no terminador">
+              🌗 Simulação Solar 3D
+            </button>
+            <button type="button" class="mode-pill" data-mode="coverage" title="Modo Colecionador: destaca regiões fotografadas e zonas de libração">
+              🎯 Cobertura (Colecionador)
+            </button>
+          </div>
+        </div>
+
+        <div class="dock-section" id="solarControls">
+          <label class="slider-group" title="Ângulo de longitude solar (fase lunar/planetária)">
+            <span class="dock-label">Fase Solar <strong id="solarLonVal">35°</strong></span>
+            <input type="range" id="sliderSolarLon" min="-180" max="180" step="1" value="35" />
+          </label>
+          <label class="slider-group" title="Intensidade do relevo das crateras perto do terminador">
+            <span class="dock-label">Relevo <strong id="bumpScaleVal">0.035</strong></span>
+            <input type="range" id="sliderBumpScale" min="0" max="0.10" step="0.005" value="0.035" />
+          </label>
+        </div>
+
+        <div class="dock-section hidden" id="coverageLegend">
+          <span class="legend-chip"><i class="dot-captured"></i> Fotografado</span>
+          <span class="legend-chip"><i class="dot-missing"></i> Pendente</span>
+          <span class="legend-chip" id="legendLibration"><i class="dot-libration"></i> Zona de Libração (±82°..98°)</span>
+        </div>
+
+        <div class="dock-section dock-toggles">
+          <label class="chk-pill" title="Exibir rótulos 3D de crateras e mares (ocultos automaticamente no lado oposto)">
+            <input type="checkbox" id="chkShowLabels" checked />
+            <span>Rótulos IAU</span>
+          </label>
+          <label class="chk-pill" id="chkRefBaseWrap" title="Mostrar mapa de referência base em áreas ainda não fotografadas">
+            <input type="checkbox" id="chkShowReference" checked />
+            <span>Base Ref.</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Toast / Status Banner -->
+      <div id="globeToast" class="globe-toast hidden"></div>
+    </div>
+
+    <!-- Side Drawer: Temporal Layers & Session History -->
+    <aside id="layersDrawer" class="side-drawer hidden" aria-label="Camadas Temporais e Sessões">
+      <div class="drawer-header">
+        <div>
+          <h2>Camadas &amp; Sessões</h2>
+          <p id="layersSubtitle" class="drawer-sub">Mosaico contínuo + histórico de capturas</p>
+        </div>
+        <button type="button" id="btnCloseLayers" class="icon-close" title="Fechar">✕</button>
+      </div>
+      <div class="drawer-body">
+        <button type="button" id="btnUseGlobalMosaic" class="layer-item active">
+          <div class="layer-item-top">
+            <strong>🌍 Mosaico Global / Base</strong>
+            <span class="status-badge ok">Ativo</span>
+          </div>
+          <div class="layer-item-meta">Exibe o mosaico integrado mais recente do astro selecionado.</div>
+        </button>
+        <div id="layersList" class="layers-list"></div>
+      </div>
+    </aside>
+
+    <!-- Side Drawer: Batch Telescope Photo Import -->
+    <aside id="importDrawer" class="side-drawer import-drawer hidden" aria-label="Importação em Lote de Fotos Planetárias">
+      <div class="drawer-header">
+        <div>
+          <h2>Importar Fotos de Telescópio</h2>
+          <p class="drawer-sub">Reprojeção automática para a esfera 3D (100% offline)</p>
+        </div>
+        <button type="button" id="btnCloseImport" class="icon-close" title="Fechar">✕</button>
+      </div>
+
+      <div class="drawer-body">
+        <div class="form-row">
+          <label for="importBodySelect">Astro Alvo</label>
+          <select id="importBodySelect" class="form-control">
+            <option value="moon">🌙 Lua (Mosaico contínuo + alinhamento de crateras)</option>
+            <option value="mars">🔴 Marte (Mosaico contínuo)</option>
+            <option value="jupiter">🟠 Júpiter (Camada temporal por data)</option>
+            <option value="saturn">🪐 Saturno (Camada temporal por data)</option>
+          </select>
+        </div>
+
+        <div id="dropZone" class="drop-zone" tabindex="0">
+          <div class="drop-icon">🔭</div>
+          <div class="drop-title">Arraste fotos de telescópio aqui</div>
+          <div class="drop-hint">TIFF, PNG, JPEG, WebP ou FITS • Seleção múltipla suportada</div>
+          <input type="file" id="fileInput" multiple accept=".tif,.tiff,.png,.jpg,.jpeg,.webp,.fit,.fits,.fts" class="hidden" />
+          <button type="button" id="btnPickFiles" class="btn btn-outline">Escolher Arquivos</button>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="importDateUtc">Data/Hora UTC (opcional — substitui EXIF)</label>
+            <input type="datetime-local" id="importDateUtc" class="form-control" step="1" />
+          </div>
+          <div class="form-row">
+            <label for="importOptics">Óptica / Distância Focal</label>
+            <input type="text" id="importOptics" class="form-control" placeholder="Ex.: 2000mm f/10 SCT" />
+          </div>
+        </div>
+
+        <div id="selectedFilesWrap" class="selected-files-wrap hidden">
+          <div class="selected-header">
+            <span id="selectedFilesCount">0 arquivos selecionados</span>
+            <button type="button" id="btnClearFiles" class="btn-link">Limpar</button>
+          </div>
+          <ul id="selectedFilesList" class="selected-files-list"></ul>
+        </div>
+
+        <button type="button" id="btnStartImport" class="btn btn-primary btn-full" disabled>
+          🚀 Enviar e Projetar no Globo 3D
+        </button>
+
+        <div id="importQueueBox" class="queue-box hidden">
+          <div class="queue-header">
+            <strong>Fila de Processamento</strong>
+            <span id="importQueueSummary" class="queue-summary"></span>
+          </div>
+          <div id="importQueueList" class="queue-list"></div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="/js/globe_viewer.js"></script>
+</body>
+</html>

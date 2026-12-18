@@ -291,4 +291,36 @@ public class PythonEngineClient
             return false;
         }
     }
+
+    public async Task<bool> EnqueuePlanetaryCaptureAsync(
+        string captureId,
+        string bodyId,
+        string filePath,
+        string? capturedAtUtc,
+        string? telescopeOptics,
+        double? observerLat = null,
+        double? observerLon = null,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var payload = new
+            {
+                capture_id = captureId,
+                body_id = bodyId,
+                file_path = filePath,
+                captured_at_utc = capturedAtUtc,
+                telescope_optics = telescopeOptics,
+                observer_lat = observerLat,
+                observer_lon = observerLon
+            };
+            using var resp = await _http.PostAsJsonAsync("/api/planetary/process", payload, ct);
+            return resp.IsSuccessStatusCode;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to enqueue planetary capture {CaptureId} ({BodyId}) to Python engine", captureId, bodyId);
+            return false;
+        }
+    }
 }

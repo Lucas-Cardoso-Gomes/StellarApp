@@ -36,6 +36,9 @@ import config
 import hw_accel
 import metadata_extractor
 import mosaic_builder
+import planetary_ephemeris
+import planetary_mosaic
+import planetary_solver
 import plate_solver
 import telemetry_to_radec
 import tile_generator
@@ -872,6 +875,128 @@ def _recover_unfinished_captures() -> List[str]:
     return queued
 
 
+def _post_planetary_webhook(payload: Dict[str, Any]) -> None:
+    base = config.BACKEND_WEBHOOK_BASE
+    url = f"{base}/api/planetary/webhook"
+    verify_tls = not base.lower().startswith(("https://127.0.0.1", "https://localhost", "https://[::1]"))
+    try:
+        with httpx.Client(timeout=15.0, verify=verify_tls) as client:
+            client.post(url, json=payload)
+    except Exception:
+        _fallback_update_planetary_sqlite(payload)
+
+
+def _fallback_update_planetary_sqlite(payload: Dict[str, Any]) -> None:
+    if not config.OBSERVATORY_DB.exists():
+        return
+    try:
+        conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
+        cur = conn.cursor()
+        cid = payload.get("captureId")
+        bid = payload.get("bodyId")
+        if cid:
+            cur.execute(
+                """
+                UPDATE PlanetaryCaptures
+                SET Status = COALESCE(?, Status),
+                    ErrorMessage = ?,
+                    SubsolarLat = COALESCE(?, SubsolarLat),
+                    SubsolarLon = COALESCE(?, SubsolarLon),
+                    LibrationLat = COALESCE(?, LibrationLat),
+                    LibrationLon = COALESCE(?, LibrationLon),
+                    LayerTextureUrl = COALESCE(?, LayerTextureUrl)
+                WHERE Id = ?
+                """,
+                (
+                    payload.get("status"),
+                    payload.get("errorMessage") or None,
+                    payload.get("subsolarLat"),
+                    payload.get("subsolarLon"),
+                    payload.get("librationLat"),
+                    payload.get("librationLon"),
+                    payload.get("layerTextureUrl"),
+                    cid,
+                ),
+            )
+        if bid and payload.get("status") == "Completed":
+            cur.execute(
+                """
+                UPDATE CelestialBodies
+                SET MosaicTextureUrl = COALESCE(?, MosaicTextureUrl),
+                    CoveragePercent = COALESCE(?, CoveragePercent),
+                    UpdatedAt = ?
+                WHERE Id = ?
+                """,
+                (
+                    payload.get("mosaicTextureUrl"),
+                    payload.get("coveragePercent"),
+                    datetime.now(timezone.utc).isoformat(),
+                    bid,
+                ),
+            )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def _process_planetary_capture(job: Dict[str, Any]) -> None:
+    capture_id = str(job["capture_id"])
+    body_id = str(job["body_id"]).strip().lower()
+    file_path = Path(str(job["file_path"]))
+    captured_at_utc = job.get("captured_at_utc")
+    observer_lat = job.get("observer_lat")
+    observer_lon = job.get("observer_lon")
+
+    if not file_path.exists():
+        _post_planetary_webhook({
+            "captureId": capture_id,
+            "bodyId": body_id,
+            "status": "Failed",
+            "errorMessage": f"Arquivo não encontrado: {file_path}",
+        })
+        return
+
+    _post_planetary_webhook({
+        "captureId": capture_id,
+        "bodyId": body_id,
+        "status": "Processing",
+        "errorMessage": "",
+    })
+
+    eph = planetary_ephemeris.compute_ephemeris(
+        body_id=body_id,
+        captured_at_utc=captured_at_utc,
+        observer_lat=observer_lat,
+        observer_lon=observer_lon,
+    )
+    image_rgb = planetary_solver.load_planetary_image(file_path)
+    reproj = planetary_solver.reproject_disk_to_equirectangular(
+        image_rgb=image_rgb,
+        body_id=body_id,
+        eph=eph,
+    )
+    meta = planetary_mosaic.add_planetary_capture(reproj, capture_id=capture_id)
+
+    _post_planetary_webhook({
+        "captureId": capture_id,
+        "bodyId": body_id,
+        "status": "Completed",
+        "errorMessage": "",
+        "subsolarLat": eph.subsolar_lat_deg,
+        "subsolarLon": eph.subsolar_lon_deg,
+        "librationLat": eph.libration_lat_deg,
+        "librationLon": eph.libration_lon_deg,
+        "layerTextureUrl": meta["last_layer_url"],
+        "mosaicTextureUrl": meta["mosaic_texture_url"],
+        "coveragePercent": meta["coverage_percent"],
+        "positionAngleDeg": reproj.refined_rotation_deg,
+        "illuminatedFraction": eph.illuminated_fraction,
+        "diskRadiusPx": round(reproj.disk.radius_px, 2),
+        "matchedFeatures": reproj.matched_features,
+    })
+
+
 def _worker_loop() -> None:
     global _active_job, _reprocess_pending_job_id
     while True:
@@ -884,6 +1009,12 @@ def _worker_loop() -> None:
                     _queued_ids.discard(cid)
                     _active_job = cid
                 _process_single_capture(cid)
+            elif kind == "planetary":
+                cid = f"planetary:{job['body_id']}:{job['capture_id']}"
+                with _queue_lock:
+                    _queued_ids.discard(cid)
+                    _active_job = cid
+                _process_planetary_capture(job)
             elif kind == "reprocess":
                 job_id = int(job.get("job_id") or 0)
                 with _queue_lock:
@@ -897,6 +1028,13 @@ def _worker_loop() -> None:
                 _post_status(job["capture_id"], {
                     "status": "FAILED",
                     "errorMessage": f"Erro interno no motor Python: {exc}",
+                })
+            elif job.get("kind") == "planetary":
+                _post_planetary_webhook({
+                    "captureId": job.get("capture_id"),
+                    "bodyId": job.get("body_id"),
+                    "status": "Failed",
+                    "errorMessage": f"Erro no pipeline planetário: {exc}",
                 })
         finally:
             with _queue_lock:
@@ -933,6 +1071,9 @@ def on_startup() -> None:
         init_catalog.build_star_catalog(config.STAR_CATALOG_DB)
     if not config.DEEP_SKY_JSON.exists():
         init_catalog.build_deep_sky_catalog(config.DEEP_SKY_JSON)
+    if not config.LUNAR_FEATURES_JSON.exists() or not config.PLANETARY_FEATURES_JSON.exists():
+        init_catalog.build_lunar_features_catalog(config.LUNAR_FEATURES_JSON, config.PLANETARY_FEATURES_JSON)
+    planetary_mosaic.ensure_all_reference_textures(force=False)
     t = threading.Thread(target=_worker_loop, daemon=True, name="AstroWorker")
     t.start()
     recovered = _recover_unfinished_captures()
@@ -1146,6 +1287,64 @@ def mosaic_meta() -> Dict[str, Any]:
     if config.MOSAIC_META_PATH.exists():
         return json.loads(config.MOSAIC_META_PATH.read_text(encoding="utf-8"))
     return mosaic_builder.update_mosaic_metadata()
+
+
+class PlanetaryProcessRequest(BaseModel):
+    capture_id: str
+    body_id: str
+    file_path: str
+    captured_at_utc: Optional[str] = None
+    telescope_optics: Optional[str] = None
+    observer_lat: Optional[float] = None
+    observer_lon: Optional[float] = None
+
+
+@app.post("/api/planetary/process")
+def enqueue_planetary_capture(req: PlanetaryProcessRequest) -> Dict[str, Any]:
+    bid = req.body_id.strip().lower()
+    if bid not in planetary_ephemeris.BODY_METADATA:
+        raise HTTPException(status_code=400, detail=f"Corpo planetário não suportado: {req.body_id}")
+    job_key = f"planetary:{bid}:{req.capture_id}"
+    with _queue_lock:
+        if _active_job == job_key or job_key in _queued_ids:
+            return {"queued": True, "newly_queued": False, "capture_id": req.capture_id, "body_id": bid}
+        _queued_ids.add(job_key)
+        _job_queue.put({
+            "kind": "planetary",
+            "capture_id": req.capture_id,
+            "body_id": bid,
+            "file_path": req.file_path,
+            "captured_at_utc": req.captured_at_utc,
+            "telescope_optics": req.telescope_optics,
+            "observer_lat": req.observer_lat,
+            "observer_lon": req.observer_lon,
+        })
+    return {
+        "queued": True,
+        "newly_queued": True,
+        "capture_id": req.capture_id,
+        "body_id": bid,
+        "queue_size": _job_queue.qsize(),
+    }
+
+
+@app.get("/api/planetary/ephemeris")
+def get_planetary_ephemeris(
+    body_id: str = "moon",
+    timestamp_utc: Optional[str] = None,
+    observer_lat: Optional[float] = None,
+    observer_lon: Optional[float] = None,
+) -> Dict[str, Any]:
+    try:
+        eph = planetary_ephemeris.compute_ephemeris(
+            body_id=body_id,
+            captured_at_utc=timestamp_utc,
+            observer_lat=observer_lat,
+            observer_lon=observer_lon,
+        )
+        return eph.to_dict()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 if __name__ == "__main__":

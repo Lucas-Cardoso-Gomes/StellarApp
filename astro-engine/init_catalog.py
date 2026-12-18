@@ -548,14 +548,160 @@ def build_deep_sky_catalog(json_path: Path) -> None:
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+# Authentic IAU Planetary Nomenclature (Moon, Mars, Jupiter, Saturn)
+# Format: {"body_id", "name", "type", "lat", "lon", "diameter_km"}
+LUNAR_FEATURES = [
+    # --- Major Craters ---
+    {"body_id": "moon", "name": "Tycho", "type": "Crater", "lat": -43.31, "lon": -11.36, "diameter_km": 85.3},
+    {"body_id": "moon", "name": "Copernicus", "type": "Crater", "lat": 9.62, "lon": -20.08, "diameter_km": 96.1},
+    {"body_id": "moon", "name": "Plato", "type": "Crater", "lat": 51.62, "lon": -9.38, "diameter_km": 100.7},
+    {"body_id": "moon", "name": "Clavius", "type": "Crater", "lat": -58.62, "lon": -14.73, "diameter_km": 230.8},
+    {"body_id": "moon", "name": "Aristarchus", "type": "Crater", "lat": 23.73, "lon": -47.49, "diameter_km": 40.0},
+    {"body_id": "moon", "name": "Kepler", "type": "Crater", "lat": 8.12, "lon": -38.01, "diameter_km": 29.5},
+    {"body_id": "moon", "name": "Grimaldi", "type": "Crater", "lat": -5.38, "lon": -68.36, "diameter_km": 173.5},
+    {"body_id": "moon", "name": "Archimedes", "type": "Crater", "lat": 29.72, "lon": -3.99, "diameter_km": 81.0},
+    {"body_id": "moon", "name": "Eratosthenes", "type": "Crater", "lat": 14.47, "lon": -11.32, "diameter_km": 58.8},
+    {"body_id": "moon", "name": "Ptolemaeus", "type": "Crater", "lat": -9.16, "lon": -1.84, "diameter_km": 153.7},
+    {"body_id": "moon", "name": "Alphonsus", "type": "Crater", "lat": -13.39, "lon": -2.85, "diameter_km": 110.5},
+    {"body_id": "moon", "name": "Arzachel", "type": "Crater", "lat": -18.26, "lon": -1.93, "diameter_km": 97.0},
+    {"body_id": "moon", "name": "Theophilus", "type": "Crater", "lat": -11.45, "lon": 26.28, "diameter_km": 98.6},
+    {"body_id": "moon", "name": "Cyrillus", "type": "Crater", "lat": -13.29, "lon": 24.07, "diameter_km": 98.1},
+    {"body_id": "moon", "name": "Catharina", "type": "Crater", "lat": -17.98, "lon": 23.55, "diameter_km": 98.8},
+    {"body_id": "moon", "name": "Langrenus", "type": "Crater", "lat": -8.86, "lon": 61.04, "diameter_km": 131.9},
+    {"body_id": "moon", "name": "Petavius", "type": "Crater", "lat": -25.39, "lon": 60.78, "diameter_km": 184.1},
+    {"body_id": "moon", "name": "Gassendi", "type": "Crater", "lat": -17.55, "lon": -39.96, "diameter_km": 111.4},
+    {"body_id": "moon", "name": "Posidonius", "type": "Crater", "lat": 31.88, "lon": 29.99, "diameter_km": 95.1},
+    {"body_id": "moon", "name": "Aristoteles", "type": "Crater", "lat": 50.24, "lon": 17.32, "diameter_km": 87.6},
+    {"body_id": "moon", "name": "Eudoxus", "type": "Crater", "lat": 44.27, "lon": 16.23, "diameter_km": 70.2},
+    {"body_id": "moon", "name": "Schickard", "type": "Crater", "lat": -44.38, "lon": -55.11, "diameter_km": 212.2},
+    {"body_id": "moon", "name": "Schiller", "type": "Crater", "lat": -51.72, "lon": -39.78, "diameter_km": 179.4},
+    {"body_id": "moon", "name": "Moretus", "type": "Crater", "lat": -70.63, "lon": -5.95, "diameter_km": 114.5},
+    {"body_id": "moon", "name": "Bailly", "type": "Crater", "lat": -66.82, "lon": -68.90, "diameter_km": 300.6},
+    {"body_id": "moon", "name": "Endymion", "type": "Crater", "lat": 53.61, "lon": 56.48, "diameter_km": 122.1},
+    {"body_id": "moon", "name": "Atlas", "type": "Crater", "lat": 46.74, "lon": 44.38, "diameter_km": 88.1},
+    {"body_id": "moon", "name": "Hercules", "type": "Crater", "lat": 46.82, "lon": 39.13, "diameter_km": 68.3},
+    {"body_id": "moon", "name": "Tsiolkovskiy", "type": "Crater", "lat": -20.38, "lon": 128.97, "diameter_km": 184.4},
+    {"body_id": "moon", "name": "Hertzsprung", "type": "Crater", "lat": 1.37, "lon": -128.66, "diameter_km": 536.4},
+    {"body_id": "moon", "name": "Korolev", "type": "Crater", "lat": -4.19, "lon": -157.41, "diameter_km": 423.4},
+    {"body_id": "moon", "name": "Apollo", "type": "Crater", "lat": -35.69, "lon": -151.48, "diameter_km": 524.2},
+    {"body_id": "moon", "name": "Shackleton", "type": "Crater", "lat": -89.67, "lon": 129.78, "diameter_km": 20.9},
+    # --- Maria & Oceanus ---
+    {"body_id": "moon", "name": "Mare Tranquillitatis", "type": "Mare", "lat": 8.35, "lon": 30.83, "diameter_km": 875.8},
+    {"body_id": "moon", "name": "Mare Imbrium", "type": "Mare", "lat": 34.72, "lon": -14.91, "diameter_km": 1145.5},
+    {"body_id": "moon", "name": "Mare Serenitatis", "type": "Mare", "lat": 27.29, "lon": 18.36, "diameter_km": 674.3},
+    {"body_id": "moon", "name": "Mare Crisium", "type": "Mare", "lat": 16.18, "lon": 59.10, "diameter_km": 555.9},
+    {"body_id": "moon", "name": "Mare Fecunditatis", "type": "Mare", "lat": -7.83, "lon": 53.67, "diameter_km": 840.4},
+    {"body_id": "moon", "name": "Mare Nectaris", "type": "Mare", "lat": -15.19, "lon": 34.60, "diameter_km": 339.4},
+    {"body_id": "moon", "name": "Mare Nubium", "type": "Mare", "lat": -20.59, "lon": -17.29, "diameter_km": 714.5},
+    {"body_id": "moon", "name": "Mare Humorum", "type": "Mare", "lat": -24.48, "lon": -38.57, "diameter_km": 419.7},
+    {"body_id": "moon", "name": "Mare Frigoris", "type": "Mare", "lat": 57.59, "lon": 0.01, "diameter_km": 1446.4},
+    {"body_id": "moon", "name": "Mare Vaporum", "type": "Mare", "lat": 13.20, "lon": 4.09, "diameter_km": 242.5},
+    {"body_id": "moon", "name": "Mare Orientale", "type": "Mare", "lat": -19.87, "lon": -94.67, "diameter_km": 294.2},
+    {"body_id": "moon", "name": "Oceanus Procellarum", "type": "Oceanus", "lat": 20.67, "lon": -56.68, "diameter_km": 2592.2},
+    {"body_id": "moon", "name": "Sinus Iridum", "type": "Sinus", "lat": 45.01, "lon": -31.67, "diameter_km": 249.3},
+    # --- Mountains, Valleys & Scarps ---
+    {"body_id": "moon", "name": "Montes Apenninus", "type": "Mons", "lat": 19.87, "lon": -0.03, "diameter_km": 600.0},
+    {"body_id": "moon", "name": "Montes Alpes", "type": "Mons", "lat": 48.36, "lon": -0.58, "diameter_km": 334.0},
+    {"body_id": "moon", "name": "Montes Caucasus", "type": "Mons", "lat": 37.53, "lon": 9.93, "diameter_km": 443.0},
+    {"body_id": "moon", "name": "Montes Carpatus", "type": "Mons", "lat": 14.57, "lon": -23.62, "diameter_km": 332.0},
+    {"body_id": "moon", "name": "Montes Jura", "type": "Mons", "lat": 47.49, "lon": -36.11, "diameter_km": 422.0},
+    {"body_id": "moon", "name": "Vallis Alpes", "type": "Vallis", "lat": 49.21, "lon": 3.63, "diameter_km": 155.4},
+    {"body_id": "moon", "name": "Vallis Schröteri", "type": "Vallis", "lat": 26.16, "lon": -51.58, "diameter_km": 185.3},
+    {"body_id": "moon", "name": "Rupes Recta", "type": "Rupes", "lat": -21.67, "lon": -7.69, "diameter_km": 116.5},
+    # --- Historic Apollo Landing Sites ---
+    {"body_id": "moon", "name": "Apollo 11 (Statio Tranquillitatis)", "type": "LandingSite", "lat": 0.67, "lon": 23.47, "diameter_km": 10.0},
+    {"body_id": "moon", "name": "Apollo 15 (Hadley Rille)", "type": "LandingSite", "lat": 26.13, "lon": 3.63, "diameter_km": 10.0},
+]
+
+OTHER_PLANET_FEATURES = [
+    # --- Mars ---
+    {"body_id": "mars", "name": "Olympus Mons", "type": "Mons", "lat": 18.65, "lon": -133.80, "diameter_km": 624.0},
+    {"body_id": "mars", "name": "Valles Marineris", "type": "Vallis", "lat": -13.90, "lon": -59.20, "diameter_km": 3769.0},
+    {"body_id": "mars", "name": "Syrtis Major Planum", "type": "Planum", "lat": 8.40, "lon": 69.50, "diameter_km": 1350.0},
+    {"body_id": "mars", "name": "Hellas Planitia", "type": "Planitia", "lat": -42.40, "lon": 70.50, "diameter_km": 2300.0},
+    {"body_id": "mars", "name": "Acidalia Planitia", "type": "Planitia", "lat": 49.80, "lon": -21.00, "diameter_km": 3363.0},
+    {"body_id": "mars", "name": "Gale Crater", "type": "Crater", "lat": -5.40, "lon": 137.80, "diameter_km": 154.0},
+    {"body_id": "mars", "name": "Jezero Crater", "type": "Crater", "lat": 18.38, "lon": 77.58, "diameter_km": 45.0},
+    {"body_id": "mars", "name": "Planum Boreum", "type": "PolarCap", "lat": 87.00, "lon": 0.00, "diameter_km": 1100.0},
+    # --- Jupiter ---
+    {"body_id": "jupiter", "name": "Grande Mancha Vermelha", "type": "Storm", "lat": -22.00, "lon": -25.00, "diameter_km": 16350.0},
+    {"body_id": "jupiter", "name": "Zona Equatorial (EZ)", "type": "Zone", "lat": 0.00, "lon": 0.00, "diameter_km": 14000.0},
+    {"body_id": "jupiter", "name": "Cinturão Equatorial Norte (NEB)", "type": "Belt", "lat": 13.00, "lon": 40.00, "diameter_km": 12000.0},
+    {"body_id": "jupiter", "name": "Cinturão Equatorial Sul (SEB)", "type": "Belt", "lat": -14.00, "lon": 90.00, "diameter_km": 14000.0},
+    {"body_id": "jupiter", "name": "Região Polar Norte", "type": "Polar", "lat": 72.00, "lon": 0.00, "diameter_km": 20000.0},
+    # --- Saturn ---
+    {"body_id": "saturn", "name": "Hexágono Polar Norte", "type": "Storm", "lat": 78.00, "lon": 0.00, "diameter_km": 29000.0},
+    {"body_id": "saturn", "name": "Zona Equatorial", "type": "Zone", "lat": 0.00, "lon": 0.00, "diameter_km": 16000.0},
+    {"body_id": "saturn", "name": "Cinturão Temperado Norte", "type": "Belt", "lat": 36.00, "lon": 45.00, "diameter_km": 10000.0},
+    {"body_id": "saturn", "name": "Cinturão Temperado Sul", "type": "Belt", "lat": -38.00, "lon": -45.00, "diameter_km": 10000.0},
+]
+
+
+def build_lunar_features_catalog(
+    lunar_json_path: Path = config.LUNAR_FEATURES_JSON,
+    all_json_path: Path = config.PLANETARY_FEATURES_JSON,
+    sync_sqlite: bool = True,
+) -> int:
+    """
+    Writes offline IAU lunar_features.json and planetary_features.json,
+    and optionally populates SurfaceFeatures in observatory.db if present.
+    """
+    lunar_json_path.parent.mkdir(parents=True, exist_ok=True)
+    lunar_json_path.write_text(json.dumps(LUNAR_FEATURES, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    all_features = LUNAR_FEATURES + OTHER_PLANET_FEATURES
+    all_json_path.write_text(json.dumps(all_features, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if sync_sqlite and config.OBSERVATORY_DB.exists():
+        try:
+            conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
+            cur = conn.cursor()
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS "SurfaceFeatures" (
+                    "Id" INTEGER NOT NULL CONSTRAINT "PK_SurfaceFeatures" PRIMARY KEY AUTOINCREMENT,
+                    "BodyId" TEXT NOT NULL,
+                    "Name" TEXT NOT NULL,
+                    "FeatureType" TEXT NOT NULL,
+                    "Latitude" REAL NOT NULL,
+                    "Longitude" REAL NOT NULL,
+                    "DiameterKm" REAL NOT NULL
+                );
+                """
+            )
+            existing = int(cur.execute("SELECT COUNT(*) FROM SurfaceFeatures").fetchone()[0])
+            if existing == 0:
+                cur.executemany(
+                    """
+                    INSERT INTO SurfaceFeatures (BodyId, Name, FeatureType, Latitude, Longitude, DiameterKm)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (f["body_id"], f["name"], f["type"], float(f["lat"]), float(f["lon"]), float(f["diameter_km"]))
+                        for f in all_features
+                    ],
+                )
+                conn.commit()
+            conn.close()
+        except Exception:
+            pass
+
+    return len(all_features)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Initialize offline star & deep-sky catalogs")
+    parser = argparse.ArgumentParser(description="Initialize offline star, deep-sky & planetary catalogs")
     parser.add_argument("--import-hyg-csv", type=Path, default=None, help="Optional HYG CSV path")
     parser.add_argument("--mag-limit", type=float, default=8.5, help="Magnitude limit for HYG CSV")
     args = parser.parse_args()
 
     n_stars = build_star_catalog(config.STAR_CATALOG_DB, args.import_hyg_csv, args.mag_limit)
     build_deep_sky_catalog(config.DEEP_SKY_JSON)
+    n_features = build_lunar_features_catalog(config.LUNAR_FEATURES_JSON, config.PLANETARY_FEATURES_JSON)
+
+    # Generate offline procedural reference textures for Moon, Mars, Jupiter, Saturn
+    import planetary_mosaic
+    planetary_mosaic.ensure_all_reference_textures(force=False)
 
     # Also initialize empty DeepZoom manifest & blank sky tile so OpenSeadragon works immediately
     import tile_generator
@@ -564,6 +710,7 @@ def main() -> None:
 
     print(f"Initialized star catalog ({n_stars} stars) at {config.STAR_CATALOG_DB}")
     print(f"Initialized deep-sky & constellation overlays at {config.DEEP_SKY_JSON}")
+    print(f"Initialized planetary IAU features ({n_features} features) at {config.LUNAR_FEATURES_JSON}")
 
 
 if __name__ == "__main__":
