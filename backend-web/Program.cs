@@ -22,12 +22,19 @@ var mosaicTilesDir = Path.Combine(dataDir, "mosaic_tiles");
 var mosaicChunksDir = Path.Combine(dataDir, "mosaic_state", "chunks");
 var mosaicMetaPath = Path.Combine(dataDir, "mosaic_state", "mosaic_meta.json");
 var deepSkyJsonPath = Path.Combine(dataDir, "deep_sky_catalog.json");
+var lunarFeaturesJsonPath = Path.Combine(dataDir, "lunar_features.json");
+var planetaryFeaturesJsonPath = Path.Combine(dataDir, "planetary_features.json");
+var bodiesDir = Path.Combine(dataDir, "bodies");
 var dbPath = Path.Combine(dataDir, "observatory.db");
 
 Directory.CreateDirectory(dataDir);
 Directory.CreateDirectory(capturesDir);
 Directory.CreateDirectory(solvedDir);
 Directory.CreateDirectory(mosaicTilesDir);
+Directory.CreateDirectory(bodiesDir);
+
+var bodiesDirFull = Path.GetFullPath(bodiesDir)
+    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
 var capturesDirFull = Path.GetFullPath(capturesDir)
     .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
@@ -220,6 +227,123 @@ using (var scope = app.Services.CreateScope())
         );
         """);
 
+    // Ensure Planetary Observatory tables exist for existing SQLite databases
+    db.Database.ExecuteSqlRaw("""
+        CREATE TABLE IF NOT EXISTS "CelestialBodies" (
+            "Id" TEXT NOT NULL CONSTRAINT "PK_CelestialBodies" PRIMARY KEY,
+            "Name" TEXT NOT NULL,
+            "Type" TEXT NOT NULL,
+            "RadiusKm" REAL NOT NULL,
+            "MosaicTextureUrl" TEXT NULL,
+            "CoveragePercent" REAL NOT NULL DEFAULT 0.0,
+            "UpdatedAt" TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS "PlanetaryCaptures" (
+            "Id" TEXT NOT NULL CONSTRAINT "PK_PlanetaryCaptures" PRIMARY KEY,
+            "BodyId" TEXT NOT NULL,
+            "FileName" TEXT NOT NULL,
+            "CapturedAtUtc" TEXT NOT NULL,
+            "TelescopeOptics" TEXT NULL,
+            "Status" TEXT NOT NULL,
+            "ErrorMessage" TEXT NULL,
+            "SubsolarLat" REAL NULL,
+            "SubsolarLon" REAL NULL,
+            "LibrationLat" REAL NULL,
+            "LibrationLon" REAL NULL,
+            "LayerTextureUrl" TEXT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_PlanetaryCaptures_BodyId" ON "PlanetaryCaptures" ("BodyId");
+        CREATE TABLE IF NOT EXISTS "SurfaceFeatures" (
+            "Id" INTEGER NOT NULL CONSTRAINT "PK_SurfaceFeatures" PRIMARY KEY AUTOINCREMENT,
+            "BodyId" TEXT NOT NULL,
+            "Name" TEXT NOT NULL,
+            "FeatureType" TEXT NOT NULL,
+            "Latitude" REAL NOT NULL,
+            "Longitude" REAL NOT NULL,
+            "DiameterKm" REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_SurfaceFeatures_BodyId" ON "SurfaceFeatures" ("BodyId");
+        """);
+
+    // Seed default celestial bodies if missing
+    var defaultBodies = new[]
+    {
+        new CelestialBody { Id = "moon", Name = "Lua", Type = "Solid", RadiusKm = 1737.4, MosaicTextureUrl = null, CoveragePercent = 0.0, UpdatedAt = DateTime.UtcNow },
+        new CelestialBody { Id = "jupiter", Name = "Júpiter", Type = "GasGiant", RadiusKm = 69911.0, MosaicTextureUrl = null, CoveragePercent = 0.0, UpdatedAt = DateTime.UtcNow },
+        new CelestialBody { Id = "saturn", Name = "Saturno", Type = "GasGiant", RadiusKm = 58232.0, MosaicTextureUrl = null, CoveragePercent = 0.0, UpdatedAt = DateTime.UtcNow },
+        new CelestialBody { Id = "mars", Name = "Marte", Type = "Solid", RadiusKm = 3389.5, MosaicTextureUrl = null, CoveragePercent = 0.0, UpdatedAt = DateTime.UtcNow }
+    };
+    bool planetarySeedDirty = false;
+    foreach (var b in defaultBodies)
+    {
+        if (!db.CelestialBodies.Any(x => x.Id == b.Id))
+        {
+            db.CelestialBodies.Add(b);
+            planetarySeedDirty = true;
+        }
+        Directory.CreateDirectory(Path.Combine(bodiesDir, b.Id, "raw"));
+        Directory.CreateDirectory(Path.Combine(bodiesDir, b.Id, "layers"));
+    }
+
+    // Seed IAU SurfaceFeatures from offline JSON (or minimal built-in fallback)
+    if (!db.SurfaceFeatures.Any())
+    {
+        var jsonSource = File.Exists(planetaryFeaturesJsonPath)
+            ? planetaryFeaturesJsonPath
+            : (File.Exists(lunarFeaturesJsonPath) ? lunarFeaturesJsonPath : null);
+        if (jsonSource is not null)
+        {
+            try
+            {
+                using var fdoc = JsonDocument.Parse(File.ReadAllText(jsonSource));
+                if (fdoc.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in fdoc.RootElement.EnumerateArray())
+                    {
+                        var fBody = el.TryGetProperty("body_id", out var bp) ? bp.GetString() : "moon";
+                        var fName = el.TryGetProperty("name", out var np) ? np.GetString() : null;
+                        if (string.IsNullOrWhiteSpace(fName)) continue;
+                        var fType = el.TryGetProperty("type", out var tp) ? tp.GetString() : "Crater";
+                        var fLat = el.TryGetProperty("lat", out var lap) && lap.TryGetDouble(out var lav) ? lav : 0.0;
+                        var fLon = el.TryGetProperty("lon", out var lop) && lop.TryGetDouble(out var lov) ? lov : 0.0;
+                        var fDiam = el.TryGetProperty("diameter_km", out var dp) && dp.TryGetDouble(out var dv) ? dv : 0.0;
+                        db.SurfaceFeatures.Add(new SurfaceFeature
+                        {
+                            BodyId = string.IsNullOrWhiteSpace(fBody) ? "moon" : fBody.Trim().ToLowerInvariant(),
+                            Name = fName.Trim(),
+                            FeatureType = string.IsNullOrWhiteSpace(fType) ? "Crater" : fType.Trim(),
+                            Latitude = fLat,
+                            Longitude = fLon,
+                            DiameterKm = fDiam
+                        });
+                        planetarySeedDirty = true;
+                    }
+                }
+            }
+            catch { }
+        }
+        else
+        {
+            var fallbackFeatures = new[]
+            {
+                new SurfaceFeature { BodyId = "moon", Name = "Tycho", FeatureType = "Crater", Latitude = -43.31, Longitude = -11.36, DiameterKm = 85.3 },
+                new SurfaceFeature { BodyId = "moon", Name = "Copernicus", FeatureType = "Crater", Latitude = 9.62, Longitude = -20.08, DiameterKm = 96.1 },
+                new SurfaceFeature { BodyId = "moon", Name = "Plato", FeatureType = "Crater", Latitude = 51.62, Longitude = -9.38, DiameterKm = 100.7 },
+                new SurfaceFeature { BodyId = "moon", Name = "Clavius", FeatureType = "Crater", Latitude = -58.62, Longitude = -14.73, DiameterKm = 230.8 },
+                new SurfaceFeature { BodyId = "moon", Name = "Mare Tranquillitatis", FeatureType = "Mare", Latitude = 8.35, Longitude = 30.83, DiameterKm = 875.8 },
+                new SurfaceFeature { BodyId = "moon", Name = "Mare Imbrium", FeatureType = "Mare", Latitude = 34.72, Longitude = -14.91, DiameterKm = 1145.5 },
+                new SurfaceFeature { BodyId = "moon", Name = "Montes Apenninus", FeatureType = "Mons", Latitude = 19.87, Longitude = -0.03, DiameterKm = 600.0 }
+            };
+            db.SurfaceFeatures.AddRange(fallbackFeatures);
+            planetarySeedDirty = true;
+        }
+    }
+
+    if (planetarySeedDirty)
+    {
+        db.SaveChanges();
+    }
+
     var adminAuth = scope.ServiceProvider.GetRequiredService<AdminAuthService>();
     adminAuth.Initialize(db);
 }
@@ -274,6 +398,17 @@ app.UseStaticFiles(new StaticFileOptions
     FileProvider = new PhysicalFileProvider(solvedDir),
     RequestPath = "/solved",
     ContentTypeProvider = contentTypeProvider
+});
+
+app.UseStaticFiles(new StaticFileOptions
+{
+    FileProvider = new PhysicalFileProvider(bodiesDir),
+    RequestPath = "/bodies_data",
+    ContentTypeProvider = contentTypeProvider,
+    OnPrepareResponse = ctx =>
+    {
+        ctx.Context.Response.Headers.CacheControl = "no-cache, must-revalidate";
+    }
 });
 
 app.UseRouting();
@@ -2296,6 +2431,365 @@ app.MapGet("/mosaic_tiles/sky_mosaic_files/{level:int}/{fileName}", async (
         return Results.Bytes(tileBytes, "image/jpeg");
     }
     return Results.Bytes(blankProvider.GetBlankTileBytes(), "image/jpeg");
+});
+
+// =====================================================================
+// Planetary Observatory 3D APIs (Moon, Jupiter, Saturn, Mars)
+// =====================================================================
+
+static bool IsSupportedPlanetaryFile(IFormFile file)
+{
+    if (file.Length == 0) return false;
+    var ext = Path.GetExtension(file.FileName);
+    return ext.Equals(".tiff", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".tif", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".fit", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".fits", StringComparison.OrdinalIgnoreCase)
+        || ext.Equals(".fts", StringComparison.OrdinalIgnoreCase);
+}
+
+static DateTime ParsePlanetaryUtcOrFallback(string? candidate, DateTime fallback)
+{
+    if (string.IsNullOrWhiteSpace(candidate)) return fallback;
+    var s = candidate.Trim();
+    if (DateTimeOffset.TryParse(s, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+            out var dto))
+    {
+        return dto.UtcDateTime;
+    }
+    return fallback;
+}
+
+app.MapGet("/api/bodies", async (ObservatoryDbContext db) =>
+{
+    var bodies = await db.CelestialBodies.OrderBy(b => b.Id == "moon" ? 0 : b.Id == "mars" ? 1 : b.Id == "jupiter" ? 2 : 3).ToListAsync();
+    var captureStats = await db.PlanetaryCaptures
+        .GroupBy(c => c.BodyId)
+        .Select(g => new
+        {
+            BodyId = g.Key,
+            Total = g.Count(),
+            Completed = g.Count(x => x.Status == "Completed"),
+            Processing = g.Count(x => x.Status == "Pending" || x.Status == "Processing"),
+            Failed = g.Count(x => x.Status == "Failed")
+        })
+        .ToDictionaryAsync(x => x.BodyId, StringComparer.OrdinalIgnoreCase);
+
+    var result = bodies.Select(b =>
+    {
+        var bDir = Path.Combine(bodiesDir, b.Id);
+        bool hasMosaic = File.Exists(Path.Combine(bDir, "mosaic_albedo.png"));
+        bool hasRef = File.Exists(Path.Combine(bDir, "reference_albedo.png"));
+        bool hasBump = File.Exists(Path.Combine(bDir, "reference_bump.png"));
+        bool hasCoverage = File.Exists(Path.Combine(bDir, "coverage_mask.png"));
+        captureStats.TryGetValue(b.Id, out var st);
+
+        return new
+        {
+            b.Id,
+            b.Name,
+            b.Type,
+            b.RadiusKm,
+            MosaicTextureUrl = hasMosaic ? (b.MosaicTextureUrl ?? $"/bodies_data/{b.Id}/mosaic_albedo.png") : null,
+            ReferenceTextureUrl = hasRef ? $"/bodies_data/{b.Id}/reference_albedo.png" : null,
+            BumpTextureUrl = hasBump ? $"/bodies_data/{b.Id}/reference_bump.png" : null,
+            CoverageMaskUrl = hasCoverage ? $"/bodies_data/{b.Id}/coverage_mask.png" : null,
+            b.CoveragePercent,
+            b.UpdatedAt,
+            TotalCaptures = st?.Total ?? 0,
+            CompletedCaptures = st?.Completed ?? 0,
+            ProcessingCaptures = st?.Processing ?? 0,
+            FailedCaptures = st?.Failed ?? 0
+        };
+    });
+
+    return Results.Ok(result);
+});
+
+app.MapPost("/api/bodies/{bodyId}/import", async (
+    string bodyId,
+    HttpContext ctx,
+    HttpRequest request,
+    ObservatoryDbContext db,
+    PythonEngineClient pyClient,
+    AdminAuthService auth) =>
+{
+    bool isAdmin = auth.IsAdmin(ctx);
+    if (!isAdmin && !AdminAuthService.IsPrivateLanOrLoopback(ctx))
+        return UnauthorizedAdminResult();
+
+    var bid = (bodyId ?? string.Empty).Trim().ToLowerInvariant();
+    var body = await db.CelestialBodies.FindAsync(bid);
+    if (body is null)
+        return Results.NotFound(new { error = $"Corpo planetário não encontrado: '{bodyId}'." });
+
+    if (!request.HasFormContentType)
+        return Results.BadRequest(new { error = "Requisição deve ser multipart/form-data." });
+
+    var form = await request.ReadFormAsync();
+    var files = form.Files.Where(IsSupportedPlanetaryFile).ToList();
+    if (files.Count == 0)
+        return Results.BadRequest(new { error = "Nenhum arquivo de imagem suportado enviado (TIFF, PNG, JPEG, WebP, FITS)." });
+
+    string? manualDateRaw = form["capturedAtUtc"].FirstOrDefault();
+    string? manualOptics = form["telescopeOptics"].FirstOrDefault();
+    double? observerLat = double.TryParse(form["observerLat"].FirstOrDefault(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var oLat) ? oLat : null;
+    double? observerLon = double.TryParse(form["observerLon"].FirstOrDefault(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var oLon) ? oLon : null;
+
+    // Optional per-file metadata overrides JSON array: [{"index":0,"capturedAtUtc":"...","telescopeOptics":"..."}]
+    var perFileMeta = new Dictionary<int, (string? Date, string? Optics)>();
+    var fileMetaRaw = form["fileMeta"].FirstOrDefault();
+    if (!string.IsNullOrWhiteSpace(fileMetaRaw))
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(fileMetaRaw);
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                int idx = 0;
+                foreach (var el in doc.RootElement.EnumerateArray())
+                {
+                    int key = el.TryGetProperty("index", out var ip) && ip.TryGetInt32(out var iv) ? iv : idx;
+                    string? d = el.TryGetProperty("capturedAtUtc", out var dp) && dp.ValueKind == JsonValueKind.String ? dp.GetString() : null;
+                    string? o = el.TryGetProperty("telescopeOptics", out var op) && op.ValueKind == JsonValueKind.String ? op.GetString() : null;
+                    perFileMeta[key] = (d, o);
+                    idx++;
+                }
+            }
+        }
+        catch { }
+    }
+
+    if (!TryResolveChildPath(bodiesDirFull, Path.Combine(bid, "raw"), out var rawDir))
+        return Results.BadRequest(new { error = "Diretório inválido para o corpo planetário." });
+    Directory.CreateDirectory(rawDir);
+
+    var created = new List<object>();
+    for (int i = 0; i < files.Count; i++)
+    {
+        var file = files[i];
+        var captureId = Guid.NewGuid().ToString();
+        var cleanName = SanitizeImageFileName(file);
+        var storedName = $"{captureId}_{cleanName}";
+        var destPath = Path.Combine(rawDir, storedName);
+
+        await using (var fs = File.Create(destPath))
+        {
+            await file.CopyToAsync(fs);
+        }
+
+        // Extract EXIF date / focal length automatically
+        var detailed = ImageMetadataExtractor.ExtractDetailedFromFile(destPath);
+
+        perFileMeta.TryGetValue(i, out var itemMeta);
+        string? effectiveDateStr = !string.IsNullOrWhiteSpace(itemMeta.Date)
+            ? itemMeta.Date
+            : (!string.IsNullOrWhiteSpace(manualDateRaw) ? manualDateRaw : null);
+
+        DateTime capturedUtc;
+        if (!string.IsNullOrWhiteSpace(effectiveDateStr))
+        {
+            capturedUtc = ParsePlanetaryUtcOrFallback(effectiveDateStr, DateTime.UtcNow);
+        }
+        else if (!string.IsNullOrWhiteSpace(detailed.ExifCaptureTime))
+        {
+            capturedUtc = ParsePlanetaryUtcOrFallback(detailed.ExifCaptureTime, DateTime.UtcNow);
+        }
+        else
+        {
+            var fromName = ImageMetadataExtractor.TryParseDateFromFileName(cleanName);
+            capturedUtc = ParsePlanetaryUtcOrFallback(fromName, DateTime.UtcNow);
+        }
+
+        string? optics = !string.IsNullOrWhiteSpace(itemMeta.Optics)
+            ? itemMeta.Optics!.Trim()
+            : (!string.IsNullOrWhiteSpace(manualOptics)
+                ? manualOptics!.Trim()
+                : (detailed.FocalLengthMm.HasValue ? $"{detailed.FocalLengthMm.Value:0.#}mm" : null));
+
+        var record = new PlanetaryCapture
+        {
+            Id = captureId,
+            BodyId = bid,
+            FileName = cleanName,
+            CapturedAtUtc = capturedUtc,
+            TelescopeOptics = optics,
+            Status = "Pending"
+        };
+
+        db.PlanetaryCaptures.Add(record);
+        await db.SaveChangesAsync();
+
+        var queued = await pyClient.EnqueuePlanetaryCaptureAsync(
+            captureId: record.Id,
+            bodyId: bid,
+            filePath: destPath,
+            capturedAtUtc: record.CapturedAtUtc.ToString("O"),
+            telescopeOptics: record.TelescopeOptics,
+            observerLat: observerLat,
+            observerLon: observerLon);
+
+        if (!queued)
+        {
+            record.ErrorMessage = $"Aguardando motor científico Python ({pyClient.BaseUrl}).";
+            await db.SaveChangesAsync();
+        }
+
+        created.Add(new
+        {
+            record.Id,
+            record.BodyId,
+            record.FileName,
+            record.CapturedAtUtc,
+            record.TelescopeOptics,
+            record.Status,
+            queued
+        });
+    }
+
+    return Results.Accepted(value: new
+    {
+        bodyId = bid,
+        importedCount = created.Count,
+        captures = created
+    });
+});
+
+app.MapPost("/api/planetary/webhook", async (
+    PlanetaryWebhookDto dto,
+    ObservatoryDbContext db) =>
+{
+    if (string.IsNullOrWhiteSpace(dto.CaptureId))
+        return Results.BadRequest(new { error = "CaptureId é obrigatório." });
+
+    var cap = await db.PlanetaryCaptures.FindAsync(dto.CaptureId);
+    if (cap is null)
+        return Results.NotFound(new { error = "Captura planetária não encontrada." });
+
+    if (!string.IsNullOrWhiteSpace(dto.Status))
+        cap.Status = dto.Status.Trim();
+    if (dto.ErrorMessage is not null)
+        cap.ErrorMessage = string.IsNullOrWhiteSpace(dto.ErrorMessage) ? null : dto.ErrorMessage;
+    if (dto.SubsolarLat.HasValue) cap.SubsolarLat = dto.SubsolarLat;
+    if (dto.SubsolarLon.HasValue) cap.SubsolarLon = dto.SubsolarLon;
+    if (dto.LibrationLat.HasValue) cap.LibrationLat = dto.LibrationLat;
+    if (dto.LibrationLon.HasValue) cap.LibrationLon = dto.LibrationLon;
+    if (!string.IsNullOrWhiteSpace(dto.LayerTextureUrl)) cap.LayerTextureUrl = dto.LayerTextureUrl;
+
+    var bid = !string.IsNullOrWhiteSpace(dto.BodyId) ? dto.BodyId.Trim().ToLowerInvariant() : cap.BodyId;
+    if (string.Equals(cap.Status, "Completed", StringComparison.OrdinalIgnoreCase))
+    {
+        var body = await db.CelestialBodies.FindAsync(bid);
+        if (body is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(dto.MosaicTextureUrl))
+                body.MosaicTextureUrl = dto.MosaicTextureUrl;
+            if (dto.CoveragePercent.HasValue && double.IsFinite(dto.CoveragePercent.Value))
+                body.CoveragePercent = Math.Round(dto.CoveragePercent.Value, 3);
+            body.UpdatedAt = DateTime.UtcNow;
+        }
+    }
+
+    await db.SaveChangesAsync();
+    return Results.Ok(new { updated = cap.Id, bodyId = bid, status = cap.Status });
+}).WithMetadata(new RequireLoopbackMetadata());
+
+app.MapGet("/api/bodies/{bodyId}/features", async (string bodyId, ObservatoryDbContext db) =>
+{
+    var bid = (bodyId ?? string.Empty).Trim().ToLowerInvariant();
+    var features = await db.SurfaceFeatures
+        .Where(f => f.BodyId == bid)
+        .OrderByDescending(f => f.DiameterKm)
+        .Select(f => new
+        {
+            f.Id,
+            f.BodyId,
+            f.Name,
+            f.FeatureType,
+            f.Latitude,
+            f.Longitude,
+            f.DiameterKm
+        })
+        .ToListAsync();
+
+    // If DB had no features yet (e.g. JSON generated after first boot), try loading from JSON on the fly
+    if (features.Count == 0 && (File.Exists(planetaryFeaturesJsonPath) || File.Exists(lunarFeaturesJsonPath)))
+    {
+        var src = File.Exists(planetaryFeaturesJsonPath) ? planetaryFeaturesJsonPath : lunarFeaturesJsonPath;
+        try
+        {
+            using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(src));
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                var seeded = new List<SurfaceFeature>();
+                foreach (var el in doc.RootElement.EnumerateArray())
+                {
+                    var fBody = (el.TryGetProperty("body_id", out var bp) ? bp.GetString() : "moon")?.Trim().ToLowerInvariant() ?? "moon";
+                    if (fBody != bid) continue;
+                    var fName = el.TryGetProperty("name", out var np) ? np.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(fName)) continue;
+                    seeded.Add(new SurfaceFeature
+                    {
+                        BodyId = fBody,
+                        Name = fName.Trim(),
+                        FeatureType = (el.TryGetProperty("type", out var tp) ? tp.GetString() : "Crater") ?? "Crater",
+                        Latitude = el.TryGetProperty("lat", out var lap) && lap.TryGetDouble(out var lav) ? lav : 0.0,
+                        Longitude = el.TryGetProperty("lon", out var lop) && lop.TryGetDouble(out var lov) ? lov : 0.0,
+                        DiameterKm = el.TryGetProperty("diameter_km", out var dp) && dp.TryGetDouble(out var dv) ? dv : 0.0
+                    });
+                }
+                if (seeded.Count > 0)
+                {
+                    db.SurfaceFeatures.AddRange(seeded);
+                    await db.SaveChangesAsync();
+                    return Results.Ok(seeded.OrderByDescending(f => f.DiameterKm).Select(f => new
+                    {
+                        f.Id,
+                        f.BodyId,
+                        f.Name,
+                        f.FeatureType,
+                        f.Latitude,
+                        f.Longitude,
+                        f.DiameterKm
+                    }));
+                }
+            }
+        }
+        catch { }
+    }
+
+    return Results.Ok(features);
+});
+
+app.MapGet("/api/bodies/{bodyId}/layers", async (string bodyId, ObservatoryDbContext db) =>
+{
+    var bid = (bodyId ?? string.Empty).Trim().ToLowerInvariant();
+    var layers = await db.PlanetaryCaptures
+        .Where(c => c.BodyId == bid)
+        .OrderByDescending(c => c.CapturedAtUtc)
+        .Select(c => new
+        {
+            c.Id,
+            c.BodyId,
+            c.FileName,
+            c.CapturedAtUtc,
+            c.TelescopeOptics,
+            c.Status,
+            c.ErrorMessage,
+            c.SubsolarLat,
+            c.SubsolarLon,
+            c.LibrationLat,
+            c.LibrationLon,
+            c.LayerTextureUrl
+        })
+        .ToListAsync();
+
+    return Results.Ok(layers);
 });
 
 app.Run();
