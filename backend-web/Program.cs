@@ -61,6 +61,8 @@ if (!hasExplicitUrls)
     builder.WebHost.UseUrls($"{webScheme}://*:{webPort}");
 }
 
+var httpsRedirectPorts = HttpToHttpsRedirectConnectionMiddleware.ResolveHttpsPorts(args, webPort, httpsEnabled);
+
 builder.WebHost.ConfigureKestrel(options =>
 {
     options.Limits.MaxRequestBodySize = 512L * 1024 * 1024;
@@ -70,6 +72,18 @@ builder.WebHost.ConfigureKestrel(options =>
         {
             httpsOptions.ServerCertificate = httpsCertificate;
         });
+
+        if (httpsRedirectPorts.Count > 0)
+        {
+            options.ConfigureEndpointDefaults(listenOptions =>
+            {
+                if (listenOptions.IPEndPoint is { Port: var endpointPort } &&
+                    httpsRedirectPorts.Contains(endpointPort))
+                {
+                    listenOptions.Use(HttpToHttpsRedirectConnectionMiddleware.Wrap);
+                }
+            });
+        }
     }
 });
 
