@@ -1,10 +1,12 @@
 #include "raw_demosaic.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <vector>
 #include <android/log.h>
+#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 
 #define LOG_TAG "AstroRawDemosaic"
@@ -15,6 +17,8 @@
 namespace astro {
 
 namespace {
+
+std::atomic<bool> g_stackCancel{false};
 
 // Maps (cfaPattern, rowParity, colParity) -> Android LensShadingMap channel index:
 //   0 = R, 1 = G_even (green on R row), 2 = G_odd (green on B row), 3 = B
@@ -147,6 +151,115 @@ void removeBayerHotPixels(cv::Mat& bayer16) {
 
 } // namespace
 
+void requestStackCancel() { g_stackCancel.store(true); }
+void resetStackCancel() { g_stackCancel.store(false); }
+bool isStackCancelled() { return g_stackCancel.load(); }
+
+cv::Mat loadRaw16(const std::string& path, int width, int height) {
+    if (width <= 0 || height <= 0) return {};
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) {
+        LOGE("Cannot open RAW file: %s", path.c_str());
+        return {};
+    }
+    cv::Mat raw16(height, width, CV_16UC1);
+    const size_t expectedBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * sizeof(uint16_t);
+    const size_t readBytes = std::fread(raw16.data, 1, expectedBytes, fp);
+    std::fclose(fp);
+    if (readBytes != expectedBytes) {
+        LOGE("Short read on %s: %zu / %zu", path.c_str(), readBytes, expectedBytes);
+        return {};
+    }
+    return raw16;
+}
+
+bool buildMasterDarkRaw16(
+    const std::vector<std::string>& darkPaths,
+    int width,
+    int height,
+    const std::string& outPath,
+    std::string& errorMessage
+) {
+    const int n = static_cast<int>(darkPaths.size());
+    if (n <= 0 || width <= 0 || height <= 0) {
+        errorMessage = "Nenhum dark válido";
+        return false;
+    }
+    std::vector<FILE*> streams(n, nullptr);
+    auto closeAll = [&]() {
+        for (FILE*& fp : streams) {
+            if (fp) std::fclose(fp);
+            fp = nullptr;
+        }
+    };
+    for (int i = 0; i < n; ++i) {
+        streams[i] = std::fopen(darkPaths[i].c_str(), "rb");
+        if (!streams[i]) {
+            closeAll();
+            errorMessage = "Não foi possível abrir " + darkPaths[i];
+            return false;
+        }
+    }
+    FILE* out = std::fopen(outPath.c_str(), "wb");
+    if (!out) {
+        closeAll();
+        errorMessage = "Não foi possível criar " + outPath;
+        return false;
+    }
+
+    const int64_t bytesPerRowAll = static_cast<int64_t>(n) * width * 2LL;
+    const int stripRows = std::clamp(static_cast<int>((48LL * 1024 * 1024) / std::max<int64_t>(1, bytesPerRowAll)), 1, 256);
+    std::vector<std::vector<uint16_t>> strips(n);
+    std::vector<uint16_t> outStrip;
+    bool ok = true;
+
+    for (int y0 = 0; y0 < height && ok; y0 += stripRows) {
+        if (isStackCancelled()) {
+            errorMessage = "Cancelado";
+            ok = false;
+            break;
+        }
+        const int rows = std::min(stripRows, height - y0);
+        const size_t px = static_cast<size_t>(rows) * width;
+        for (int i = 0; i < n; ++i) {
+            strips[i].resize(px);
+            if (std::fread(strips[i].data(), sizeof(uint16_t), px, streams[i]) != px) {
+                errorMessage = "Leitura incompleta do dark " + darkPaths[i];
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) break;
+        outStrip.assign(px, 0);
+        cv::parallel_for_(cv::Range(0, rows), [&](const cv::Range& range) {
+            std::vector<uint16_t> vals(n);
+            for (int r = range.start; r < range.end; ++r) {
+                const size_t base = static_cast<size_t>(r) * width;
+                for (int x = 0; x < width; ++x) {
+                    const size_t idx = base + x;
+                    for (int i = 0; i < n; ++i) vals[i] = strips[i][idx];
+                    const int mid = n / 2;
+                    std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
+                    uint32_t med = vals[mid];
+                    if ((n & 1) == 0 && n >= 2) {
+                        const uint16_t lower = *std::max_element(vals.begin(), vals.begin() + mid);
+                        med = (med + lower + 1U) / 2U;
+                    }
+                    outStrip[idx] = static_cast<uint16_t>(med);
+                }
+            }
+        });
+        if (std::fwrite(outStrip.data(), sizeof(uint16_t), px, out) != px) {
+            errorMessage = "Falha ao gravar master dark (disco cheio?)";
+            ok = false;
+        }
+    }
+    closeAll();
+    if (std::fclose(out) != 0) ok = false;
+    if (!ok) std::remove(outPath.c_str());
+    return ok;
+}
+
 bool saveRaw16Buffer(
     const uint8_t* data,
     int dataSizeBytes,
@@ -190,7 +303,12 @@ bool saveRaw16Buffer(
         }
     }
 
-    std::fclose(fp);
+    if (std::fclose(fp) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        std::remove(outPath.c_str());
+    }
     return ok;
 }
 
@@ -201,9 +319,10 @@ cv::Mat loadAndDemosaicRaw16(
     int cfaPattern,
     const float blackLevel[4],
     float whiteLevel,
-    const LensShadingGrid& shading
+    const LensShadingGrid& shading,
+    const MasterDark* masterDark
 ) {
-    if (width <= 0 || height <= 0) {
+    if (width <= 0 || height <= 0 || isStackCancelled()) {
         return {};
     }
 
@@ -262,49 +381,85 @@ cv::Mat loadAndDemosaicRaw16(
     // Signal range [0, 1] maps to [kRawPedestalU16, 65535], keeping negative read noise unclipped.
     const float usableRangeU16 = 65535.0f - kRawPedestalU16;
     const bool useShading = shading.valid();
+    const bool useDark = (masterDark != nullptr && masterDark->valid(width, height));
     const float gxScale = useShading ? (static_cast<float>(shading.cols - 1) / std::max(1, width - 1)) : 0.0f;
     const float gyScale = useShading ? (static_cast<float>(shading.rows - 1) / std::max(1, height - 1)) : 0.0f;
 
-    for (int y = 0; y < height; ++y) {
-        uint16_t* row = raw16.ptr<uint16_t>(y);
-        const int yPar = y & 1;
-        const float blEven = (yPar == 0) ? bl[0] : bl[2];
-        const float blOdd  = (yPar == 0) ? bl[1] : bl[3];
-        const float invSpanEven = usableRangeU16 / std::max(1.0f, effectiveWhite - blEven);
-        const float invSpanOdd  = usableRangeU16 / std::max(1.0f, effectiveWhite - blOdd);
+    // Dark current subtraction (dark - darkBlack) BEFORE hot-pixel filtering and demosaicing
+    float dBl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (useDark) {
+        for (int c = 0; c < 4; ++c) dBl[c] = masterDark->black[c];
+    }
 
-        if (!useShading) {
-            int x = 0;
-            for (; x + 1 < width; x += 2) {
-                const float v0 = (static_cast<float>(row[x]) - blEven) * invSpanEven + kRawPedestalU16;
-                const float v1 = (static_cast<float>(row[x + 1]) - blOdd) * invSpanOdd + kRawPedestalU16;
-                row[x]     = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
-                row[x + 1] = static_cast<uint16_t>(std::clamp(v1 + 0.5f, 0.0f, 65535.0f));
-            }
-            if (x < width) {
-                const float v0 = (static_cast<float>(row[x]) - blEven) * invSpanEven + kRawPedestalU16;
-                row[x] = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
-            }
-        } else {
-            const float gy = static_cast<float>(y) * gyScale;
-            const int chEven = shadingChannelIndex(cfaPattern, yPar, 0);
-            const int chOdd  = shadingChannelIndex(cfaPattern, yPar, 1);
+    cv::parallel_for_(cv::Range(0, height), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            uint16_t* row = raw16.ptr<uint16_t>(y);
+            const uint16_t* darkRow = useDark ? masterDark->raw16.ptr<uint16_t>(y) : nullptr;
+            const int yPar = y & 1;
+            const float blEven = (yPar == 0) ? bl[0] : bl[2];
+            const float blOdd  = (yPar == 0) ? bl[1] : bl[3];
+            const float dBlEven = (yPar == 0) ? dBl[0] : dBl[2];
+            const float dBlOdd  = (yPar == 0) ? dBl[1] : dBl[3];
+            const float invSpanEven = usableRangeU16 / std::max(1.0f, effectiveWhite - blEven);
+            const float invSpanOdd  = usableRangeU16 / std::max(1.0f, effectiveWhite - blOdd);
 
-            int x = 0;
-            for (; x + 1 < width; x += 2) {
-                const float g0 = sampleShadingGain(shading, static_cast<float>(x) * gxScale, gy, chEven);
-                const float g1 = sampleShadingGain(shading, static_cast<float>(x + 1) * gxScale, gy, chOdd);
-                const float v0 = (static_cast<float>(row[x]) - blEven) * invSpanEven * g0 + kRawPedestalU16;
-                const float v1 = (static_cast<float>(row[x + 1]) - blOdd) * invSpanOdd * g1 + kRawPedestalU16;
-                row[x]     = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
-                row[x + 1] = static_cast<uint16_t>(std::clamp(v1 + 0.5f, 0.0f, 65535.0f));
-            }
-            if (x < width) {
-                const float g0 = sampleShadingGain(shading, static_cast<float>(x) * gxScale, gy, chEven);
-                const float v0 = (static_cast<float>(row[x]) - blEven) * invSpanEven * g0 + kRawPedestalU16;
-                row[x] = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
+            if (!useShading) {
+                int x = 0;
+                for (; x + 1 < width; x += 2) {
+                    float s0 = static_cast<float>(row[x]) - blEven;
+                    float s1 = static_cast<float>(row[x + 1]) - blOdd;
+                    if (darkRow) {
+                        s0 -= (static_cast<float>(darkRow[x]) - dBlEven);
+                        s1 -= (static_cast<float>(darkRow[x + 1]) - dBlOdd);
+                    }
+                    const float v0 = s0 * invSpanEven + kRawPedestalU16;
+                    const float v1 = s1 * invSpanOdd + kRawPedestalU16;
+                    row[x]     = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
+                    row[x + 1] = static_cast<uint16_t>(std::clamp(v1 + 0.5f, 0.0f, 65535.0f));
+                }
+                if (x < width) {
+                    float s0 = static_cast<float>(row[x]) - blEven;
+                    if (darkRow) {
+                        s0 -= (static_cast<float>(darkRow[x]) - dBlEven);
+                    }
+                    const float v0 = s0 * invSpanEven + kRawPedestalU16;
+                    row[x] = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
+                }
+            } else {
+                const float gy = static_cast<float>(y) * gyScale;
+                const int chEven = shadingChannelIndex(cfaPattern, yPar, 0);
+                const int chOdd  = shadingChannelIndex(cfaPattern, yPar, 1);
+
+                int x = 0;
+                for (; x + 1 < width; x += 2) {
+                    const float g0 = sampleShadingGain(shading, static_cast<float>(x) * gxScale, gy, chEven);
+                    const float g1 = sampleShadingGain(shading, static_cast<float>(x + 1) * gxScale, gy, chOdd);
+                    float s0 = static_cast<float>(row[x]) - blEven;
+                    float s1 = static_cast<float>(row[x + 1]) - blOdd;
+                    if (darkRow) {
+                        s0 -= (static_cast<float>(darkRow[x]) - dBlEven);
+                        s1 -= (static_cast<float>(darkRow[x + 1]) - dBlOdd);
+                    }
+                    const float v0 = s0 * invSpanEven * g0 + kRawPedestalU16;
+                    const float v1 = s1 * invSpanOdd * g1 + kRawPedestalU16;
+                    row[x]     = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
+                    row[x + 1] = static_cast<uint16_t>(std::clamp(v1 + 0.5f, 0.0f, 65535.0f));
+                }
+                if (x < width) {
+                    const float g0 = sampleShadingGain(shading, static_cast<float>(x) * gxScale, gy, chEven);
+                    float s0 = static_cast<float>(row[x]) - blEven;
+                    if (darkRow) {
+                        s0 -= (static_cast<float>(darkRow[x]) - dBlEven);
+                    }
+                    const float v0 = s0 * invSpanEven * g0 + kRawPedestalU16;
+                    row[x] = static_cast<uint16_t>(std::clamp(v0 + 0.5f, 0.0f, 65535.0f));
+                }
             }
         }
+    });
+
+    if (isStackCancelled()) {
+        return {};
     }
 
     // Remove isolated hot/dead pixels before Bayer demosaicing so they never turn into 3x3 fake stars

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <opencv2/core.hpp>
 
 namespace astro {
@@ -23,6 +24,28 @@ struct LensShadingGrid {
         return gains != nullptr && cols >= 2 && rows >= 2;
     }
 };
+
+/**
+ * Master dark frame (packed RAW16, same geometry as light frames) plus the black levels that
+ * were in effect when it was captured. Per-pixel dark current = dark - darkBlack[channel].
+ * It is subtracted from each light frame BEFORE hot-pixel filtering.
+ */
+struct MasterDark {
+    cv::Mat raw16;                 // CV_16UC1, height x width
+    float black[4] = {0, 0, 0, 0}; // (y0x0, y0x1, y1x0, y1x1)
+
+    bool valid(int width, int height) const {
+        return !raw16.empty() && raw16.cols == width && raw16.rows == height && raw16.type() == CV_16UC1;
+    }
+};
+
+/** Global cooperative cancellation flag checked by long native loops (stacking, darks). */
+void requestStackCancel();
+void resetStackCancel();
+bool isStackCancelled();
+
+/** Loads a packed RAW16 file into a CV_16UC1 matrix (empty on failure). */
+cv::Mat loadRaw16(const std::string& path, int width, int height);
 
 /**
  * Strips Camera2 row stride padding (if any) and writes tightly packed
@@ -52,7 +75,21 @@ cv::Mat loadAndDemosaicRaw16(
     int cfaPattern,
     const float blackLevel[4],
     float whiteLevel,
-    const LensShadingGrid& shading = {}
+    const LensShadingGrid& shading = {},
+    const MasterDark* masterDark = nullptr
+);
+
+/**
+ * Builds a master dark (per-pixel median) from N packed RAW16 dark frames of identical size,
+ * streaming horizontal strips so peak RAM stays bounded. Writes packed RAW16 to outPath.
+ * Returns false on I/O error, size mismatch, or cancellation (see isStackCancelled()).
+ */
+bool buildMasterDarkRaw16(
+    const std::vector<std::string>& darkPaths,
+    int width,
+    int height,
+    const std::string& outPath,
+    std::string& errorMessage
 );
 
 /**

@@ -21,6 +21,15 @@ public class StatusUpdateWebhookDto
     public string? ExposureSource { get; set; }
     public int? Iso { get; set; }
     public string? DeviceModel { get; set; }
+
+    // Quality / photometry (contract §3)
+    public double? LimitingMag { get; set; }
+    public double? SkyBrightnessMagArcsec2 { get; set; }
+    public double? PhotometricZeroPoint { get; set; }
+    public double? FwhmArcsec { get; set; }
+    public double? Elongation { get; set; }
+    public double? QualityScore { get; set; }
+    public int? DetectedStars { get; set; }
 }
 
 public class HardwareStatusDto
@@ -121,6 +130,7 @@ public class OverlapResolutionRequestDto
 public class AuthPasswordRequestDto
 {
     public string? Password { get; set; }
+    public string? SetupToken { get; set; }
 }
 
 public class ChangePasswordRequestDto
@@ -162,6 +172,15 @@ public class CaptureTechnicalMetadataDto
     public double[]? ASip { get; set; }
     public double[]? BSip { get; set; }
     public double? SipNorm { get; set; }
+
+    // Quality / photometry (contract §3) — exposed in both public and admin capture DTOs
+    public double? LimitingMag { get; set; }
+    public double? SkyBrightnessMagArcsec2 { get; set; }
+    public double? PhotometricZeroPoint { get; set; }
+    public double? FwhmArcsec { get; set; }
+    public double? Elongation { get; set; }
+    public double? QualityScore { get; set; }
+    public int? DetectedStars { get; set; }
 }
 
 public class CapturePublicDetailDto : CaptureTechnicalMetadataDto

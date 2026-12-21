@@ -406,7 +406,8 @@ __kernel void wcs_world_to_pixel_grid_kernel(
 
 // FUSED WCS TAN-SIP projection + Lanczos4 RGB remap + Bilinear feather remap
 // Reads from a capture-resident float4 buffer (R, G, B, feather) uploaded ONCE per capture!
-// Uses work-group local reduction so global atomic is touched at most once per work-group.
+// Supports pre-filtered source images (orig_w/orig_h -> src_w/src_h via scale_x/scale_y)
+// so telephoto captures finer than mosaic scale do not alias.
 // IMPORTANT: Never return early before barrier(CLK_LOCAL_MEM_FENCE).
 __kernel void wcs_project_lanczos4_chunk(
     __global const float4* src_rgba,
@@ -422,6 +423,10 @@ __kernel void wcs_project_lanczos4_chunk(
     const int cs,
     const int src_w,
     const int src_h,
+    const int orig_w,
+    const int orig_h,
+    const float scale_x,
+    const float scale_y,
     const float sin_d0,
     const float cos_d0,
     const float cd_inv00,
@@ -475,8 +480,8 @@ __kernel void wcs_project_lanczos4_chunk(
             sy = vp + crpix_y;
 
             if (sip_terms > 0) {
-                if (sx < -sip_pad || sx > (float)src_w + sip_pad ||
-                    sy < -sip_pad || sy > (float)src_h + sip_pad) {
+                if (sx < -sip_pad || sx > (float)orig_w + sip_pad ||
+                    sy < -sip_pad || sy > (float)orig_h + sip_pad) {
                     ok = 0;
                 } else {
                     float u = up;
@@ -499,9 +504,12 @@ __kernel void wcs_project_lanczos4_chunk(
 
         if (ok != 0) {
             if (!isfinite(sx) || !isfinite(sy) ||
-                sx < 0.0f || sx > (float)(src_w - 1) ||
-                sy < 0.0f || sy > (float)(src_h - 1)) {
+                sx < 0.0f || sx > (float)(orig_w - 1) ||
+                sy < 0.0f || sy > (float)(orig_h - 1)) {
                 ok = 0;
+            } else if (src_w != orig_w || src_h != orig_h) {
+                sx = clamp((sx + 0.5f) * scale_x - 0.5f, 0.0f, (float)(src_w - 1));
+                sy = clamp((sy + 0.5f) * scale_y - 0.5f, 0.0f, (float)(src_h - 1));
             }
         }
 
@@ -565,7 +573,7 @@ __kernel void wcs_project_lanczos4_chunk(
                 acc += wy[j] * row_acc;
             }
 
-            acc = clamp(acc, 0.0f, 1.0f);
+            acc = clamp(acc, 0.0f, 65000.0f);
             out_rgb[idx3]     = acc.x;
             out_rgb[idx3 + 1] = acc.y;
             out_rgb[idx3 + 2] = acc.z;
@@ -589,18 +597,46 @@ __kernel void wcs_project_lanczos4_chunk(
     }
 }
 
-// Fused overlap-smart source-over compositing + optional linear-to-sRGB uint8 conversion
+static inline float apply_global_stretch_lin(
+    float x,
+    const float bp,
+    const float inv_scale,
+    const float beta,
+    const float inv_asinh_beta,
+    const float sky_pedestal
+) {
+    if (beta <= 1e-4f) {
+        return clamp(x, 0.0f, 1.0f);
+    }
+    float norm = fmax(0.0f, x - bp) * inv_scale;
+    float s = asinh(beta * norm) * inv_asinh_beta;
+    s = clamp(s, 0.0f, 1.0f);
+    if (sky_pedestal > 0.0f) {
+        s = clamp(s * (1.0f - sky_pedestal) + sky_pedestal, 0.0f, 1.0f);
+    }
+    return srgb_to_lin_scalar(s);
+}
+
+// Fused overlap-smart source-over + SNR-weighted compositing + optional global stretch tonemapping
 __kernel void composite_and_tonemap_chunk(
     __global float* comp_rgb,
     __global float* comp_cov,
+    __global float* comp_weight,
     __global const float* warped_rgb,
     __global const float* warped_f,
     __global uchar* out_u8,
     const int n_pixels,
     const float opacity,
+    const float layer_weight,
+    const int use_snr_weight,
     const float shift_r,
     const float shift_g,
     const float shift_b,
+    const float stretch_bp,
+    const float stretch_inv_scale,
+    const float stretch_beta,
+    const float stretch_inv_asinh_beta,
+    const float sky_pedestal,
     const float sky_lin_r,
     const float sky_lin_g,
     const float sky_lin_b,
@@ -622,21 +658,47 @@ __kernel void composite_and_tonemap_chunk(
     float cb = comp_rgb[p3 + 2];
 
     if (wf > 1e-6f) {
-        float wr = clamp(warped_rgb[p3]     + shift_r, 0.0f, 1.0f);
-        float wg = clamp(warped_rgb[p3 + 1] + shift_g, 0.0f, 1.0f);
-        float wb = clamp(warped_rgb[p3 + 2] + shift_b, 0.0f, 1.0f);
+        float wr = fmax(0.0f, warped_rgb[p3]     + shift_r);
+        float wg = fmax(0.0f, warped_rgb[p3 + 1] + shift_g);
+        float wb = fmax(0.0f, warped_rgb[p3 + 2] + shift_b);
 
-        float prev_w = c_cov * (1.0f - wf * opacity);
-        float new_w  = wf * (1.0f - c_cov * (1.0f - opacity));
-        float out_c  = clamp(prev_w + new_w, 0.0f, 1.0f);
+        float eff_op = opacity;
+        float prev_w_acc = (use_snr_weight != 0) ? fmax(0.0f, comp_weight[p]) : 0.0f;
+        float a_layer = wf * eff_op;
+        float prev_w, new_w;
+
+        if (use_snr_weight != 0 && c_cov > 1e-5f && prev_w_acc > 1e-5f && layer_weight > 1e-5f && a_layer < 0.999f && a_layer > 1e-5f) {
+            float r_snr = layer_weight / (layer_weight + prev_w_acc);
+            float wt = a_layer * r_snr;
+            float wb_ = (1.0f - a_layer) * (1.0f - r_snr);
+            float a_eff = wt / fmax(wt + wb_, 1e-6f);
+            float out_c_tmp = fmin(1.0f, c_cov + wf * (1.0f - c_cov));
+            // Blend inside overlap according to a_eff while preserving uncovered transition
+            float ov = fmin(c_cov, wf);
+            float only_old = fmax(0.0f, c_cov - ov);
+            float only_new = fmax(0.0f, wf - ov);
+            prev_w = only_old + ov * (1.0f - a_eff);
+            new_w  = only_new + ov * a_eff;
+            (void)out_c_tmp;
+        } else {
+            prev_w = c_cov * (1.0f - a_layer);
+            new_w  = wf * (1.0f - c_cov * (1.0f - eff_op));
+        }
+        float out_c = clamp(prev_w + new_w, 0.0f, 1.0f);
 
         if (out_c > 1e-6f) {
             float inv_c = 1.0f / out_c;
             cr = (cr * prev_w + wr * new_w) * inv_c;
             cg = (cg * prev_w + wg * new_w) * inv_c;
             cb = (cb * prev_w + wb * new_w) * inv_c;
+            if (use_snr_weight != 0) {
+                comp_weight[p] = (prev_w_acc * prev_w + layer_weight * new_w) * inv_c;
+            }
         } else {
             cr = cg = cb = 0.0f;
+            if (use_snr_weight != 0) {
+                comp_weight[p] = 0.0f;
+            }
         }
         c_cov = out_c;
         comp_rgb[p3]     = cr;
@@ -651,10 +713,13 @@ __kernel void composite_and_tonemap_chunk(
             out_u8[p3 + 1] = sky_u8_g;
             out_u8[p3 + 2] = sky_u8_b;
         } else {
+            float lr = apply_global_stretch_lin(cr, stretch_bp, stretch_inv_scale, stretch_beta, stretch_inv_asinh_beta, sky_pedestal);
+            float lg = apply_global_stretch_lin(cg, stretch_bp, stretch_inv_scale, stretch_beta, stretch_inv_asinh_beta, sky_pedestal);
+            float lb = apply_global_stretch_lin(cb, stretch_bp, stretch_inv_scale, stretch_beta, stretch_inv_asinh_beta, sky_pedestal);
             float inv = 1.0f - c_cov;
-            float br = lin_to_srgb_scalar(cr * c_cov + sky_lin_r * inv);
-            float bg = lin_to_srgb_scalar(cg * c_cov + sky_lin_g * inv);
-            float bb = lin_to_srgb_scalar(cb * c_cov + sky_lin_b * inv);
+            float br = lin_to_srgb_scalar(lr * c_cov + sky_lin_r * inv);
+            float bg = lin_to_srgb_scalar(lg * c_cov + sky_lin_g * inv);
+            float bb = lin_to_srgb_scalar(lb * c_cov + sky_lin_b * inv);
             uchar ur = (uchar)clamp(br * 255.0f + 0.5f, 0.0f, 255.0f);
             uchar ug = (uchar)clamp(bg * 255.0f + 0.5f, 0.0f, 255.0f);
             uchar ub = (uchar)clamp(bb * 255.0f + 0.5f, 0.0f, 255.0f);
@@ -665,12 +730,17 @@ __kernel void composite_and_tonemap_chunk(
     }
 }
 
-// Standalone linear chunk -> calibrated sRGB uint8 (used by finalize_chunks)
+// Standalone linear chunk -> globally stretched sRGB uint8 (used by finalize_chunks)
 __kernel void linear_chunk_to_u8(
     __global const float* comp_rgb,
     __global const float* comp_cov,
     __global uchar* out_u8,
     const int n_pixels,
+    const float stretch_bp,
+    const float stretch_inv_scale,
+    const float stretch_beta,
+    const float stretch_inv_asinh_beta,
+    const float sky_pedestal,
     const float sky_lin_r,
     const float sky_lin_g,
     const float sky_lin_b,
@@ -689,10 +759,13 @@ __kernel void linear_chunk_to_u8(
         out_u8[p3 + 2] = sky_u8_b;
         return;
     }
+    float lr = apply_global_stretch_lin(comp_rgb[p3],     stretch_bp, stretch_inv_scale, stretch_beta, stretch_inv_asinh_beta, sky_pedestal);
+    float lg = apply_global_stretch_lin(comp_rgb[p3 + 1], stretch_bp, stretch_inv_scale, stretch_beta, stretch_inv_asinh_beta, sky_pedestal);
+    float lb = apply_global_stretch_lin(comp_rgb[p3 + 2], stretch_bp, stretch_inv_scale, stretch_beta, stretch_inv_asinh_beta, sky_pedestal);
     float inv = 1.0f - cov;
-    float br = lin_to_srgb_scalar(comp_rgb[p3]     * cov + sky_lin_r * inv);
-    float bg = lin_to_srgb_scalar(comp_rgb[p3 + 1] * cov + sky_lin_g * inv);
-    float bb = lin_to_srgb_scalar(comp_rgb[p3 + 2] * cov + sky_lin_b * inv);
+    float br = lin_to_srgb_scalar(lr * cov + sky_lin_r * inv);
+    float bg = lin_to_srgb_scalar(lg * cov + sky_lin_g * inv);
+    float bb = lin_to_srgb_scalar(lb * cov + sky_lin_b * inv);
     uchar ur = (uchar)clamp(br * 255.0f + 0.5f, 0.0f, 255.0f);
     uchar ug = (uchar)clamp(bg * 255.0f + 0.5f, 0.0f, 255.0f);
     uchar ub = (uchar)clamp(bb * 255.0f + 0.5f, 0.0f, 255.0f);
@@ -872,7 +945,14 @@ def _cpu_linear_to_srgb(arr: np.ndarray) -> np.ndarray:
     ).astype(np.float32)
 
 
-def _cpu_linear_to_chunk_u8(comp_rgb: np.ndarray, comp_cov: np.ndarray) -> np.ndarray:
+def _cpu_linear_to_chunk_u8(
+    comp_rgb: np.ndarray,
+    comp_cov: np.ndarray,
+    stretch_bp: float = 0.0,
+    stretch_scale: float = 1.0,
+    stretch_beta: float = 0.0,
+    sky_pedestal: float = 0.0,
+) -> np.ndarray:
     cov = np.clip(comp_cov.astype(np.float32), 0.0, 1.0)
     has_data = cov > 1e-5
     out = np.empty((comp_rgb.shape[0], comp_rgb.shape[1], 3), dtype=np.uint8)
@@ -880,7 +960,17 @@ def _cpu_linear_to_chunk_u8(comp_rgb: np.ndarray, comp_cov: np.ndarray) -> np.nd
     if not np.any(has_data):
         return out
     sky_bg_lin = _cpu_srgb_to_linear(SKY_BG_UINT8.astype(np.float32) / 255.0)
-    blended_lin = comp_rgb * cov[..., None] + sky_bg_lin[None, None, :] * (1.0 - cov[..., None])
+    if stretch_beta > 1e-4:
+        inv_scale = 1.0 / max(float(stretch_scale), 1e-6)
+        inv_asinh_beta = 1.0 / math.asinh(float(stretch_beta))
+        norm = np.maximum(0.0, comp_rgb.astype(np.float32) - float(stretch_bp)) * inv_scale
+        stretched = np.clip(np.arcsinh(float(stretch_beta) * norm) * inv_asinh_beta, 0.0, 1.0)
+        if sky_pedestal > 0.0:
+            stretched = np.clip(stretched * (1.0 - float(sky_pedestal)) + float(sky_pedestal), 0.0, 1.0)
+        disp_lin = _cpu_srgb_to_linear(stretched)
+    else:
+        disp_lin = np.clip(comp_rgb.astype(np.float32), 0.0, 1.0)
+    blended_lin = disp_lin * cov[..., None] + sky_bg_lin[None, None, :] * (1.0 - cov[..., None])
     srgb = _cpu_linear_to_srgb(blended_lin)
     rgb_u8 = np.clip(srgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
     out[has_data] = np.maximum(rgb_u8[has_data], SKY_BG_UINT8)
@@ -1694,11 +1784,33 @@ class CaptureGpuSession:
         accel: "HardwareAccelerator",
         lin_rgb: np.ndarray,
         feather: np.ndarray,
+        prefilter_ratio: float = 1.0,
     ) -> None:
         self.accel = accel
-        self.lin_rgb = np.ascontiguousarray(lin_rgb, dtype=np.float32)
-        self.feather = np.ascontiguousarray(feather, dtype=np.float32)
+        self.orig_h, self.orig_w = lin_rgb.shape[:2]
+        src_rgb = np.ascontiguousarray(lin_rgb, dtype=np.float32)
+        src_feat = np.ascontiguousarray(feather, dtype=np.float32)
+
+        # Pre-filter with INTER_AREA when source pixel scale is finer than mosaic scale by > 1.5x
+        if prefilter_ratio > 1.5:
+            ds = prefilter_ratio / 1.2
+            new_w = max(16, int(round(self.orig_w / ds)))
+            new_h = max(16, int(round(self.orig_h / ds)))
+            if new_w < self.orig_w or new_h < self.orig_h:
+                src_rgb = np.ascontiguousarray(
+                    cv2.resize(src_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA),
+                    dtype=np.float32,
+                )
+                src_feat = np.ascontiguousarray(
+                    cv2.resize(src_feat, (new_w, new_h), interpolation=cv2.INTER_AREA),
+                    dtype=np.float32,
+                )
+
+        self.lin_rgb = src_rgb
+        self.feather = src_feat
         self.src_h, self.src_w = self.lin_rgb.shape[:2]
+        self.scale_x = float(self.src_w) / float(max(1, self.orig_w))
+        self.scale_y = float(self.src_h) / float(max(1, self.orig_h))
         self._src_rgba_buf: Any = None
         self._active_gpu = False
 
@@ -1819,6 +1931,8 @@ class CaptureGpuSession:
                         b_asip, b_bsip,
                         b_rgb, b_feat, b_cnt,
                         int(cs), int(self.src_w), int(self.src_h),
+                        int(self.orig_w), int(self.orig_h),
+                        float(self.scale_x), float(self.scale_y),
                         float(sin_d0), float(cos_d0),
                         float(wcs.cd_inv[0, 0]), float(wcs.cd_inv[0, 1]),
                         float(wcs.cd_inv[1, 0]), float(wcs.cd_inv[1, 1]),
@@ -1858,8 +1972,14 @@ class CaptureGpuSession:
         if not np.any(inside):
             return None
 
-        map_x = np.where(inside, src_x, -10.0).astype(np.float32)
-        map_y = np.where(inside, src_y, -10.0).astype(np.float32)
+        if self.src_w != self.orig_w or self.src_h != self.orig_h:
+            mx = np.clip((src_x + 0.5) * self.scale_x - 0.5, 0.0, self.src_w - 1.0)
+            my = np.clip((src_y + 0.5) * self.scale_y - 0.5, 0.0, self.src_h - 1.0)
+            map_x = np.where(inside, mx, -10.0).astype(np.float32)
+            map_y = np.where(inside, my, -10.0).astype(np.float32)
+        else:
+            map_x = np.where(inside, src_x, -10.0).astype(np.float32)
+            map_y = np.where(inside, src_y, -10.0).astype(np.float32)
 
         warped_rgb = cv2.remap(
             self.lin_rgb, map_x, map_y,
@@ -1867,7 +1987,7 @@ class CaptureGpuSession:
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=(0.0, 0.0, 0.0),
         )
-        warped_rgb = np.clip(warped_rgb, 0.0, 1.0).astype(np.float32)
+        warped_rgb = np.clip(warped_rgb, 0.0, 65000.0).astype(np.float32)
 
         warped_f = cv2.remap(
             self.feather, map_x, map_y,
@@ -2106,8 +2226,13 @@ class HardwareAccelerator:
     # Accelerated Operations (each with automatic CPU fallback)
     # -----------------------------------------------------------------------
 
-    def capture_session(self, lin_rgb: np.ndarray, feather: np.ndarray) -> CaptureGpuSession:
-        return CaptureGpuSession(self, lin_rgb, feather)
+    def capture_session(
+        self,
+        lin_rgb: np.ndarray,
+        feather: np.ndarray,
+        prefilter_ratio: float = 1.0,
+    ) -> CaptureGpuSession:
+        return CaptureGpuSession(self, lin_rgb, feather, prefilter_ratio=prefilter_ratio)
 
     def srgb_to_linear(self, arr: np.ndarray) -> np.ndarray:
         rt = self._get_active_opencl()
@@ -2405,20 +2530,36 @@ class HardwareAccelerator:
         opacity: float,
         shifts: Tuple[float, float, float] = (0.0, 0.0, 0.0),
         compute_u8: bool = True,
+        comp_weight: Optional[np.ndarray] = None,
+        layer_weight: float = 0.0,
+        stretch_bp: float = 0.0,
+        stretch_scale: float = 1.0,
+        stretch_beta: float = 0.0,
+        sky_pedestal: float = 0.0,
     ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
         """
-        Fused GPU source-over compositing + linear-to-sRGB uint8 tonemapping with CPU fallback.
+        Fused GPU source-over + SNR/integration-weighted compositing + optional global-stretch
+        uint8 tonemapping with exact CPU fallback.
+        If comp_weight (H, W) float32 is provided with layer_weight > 0, updates comp_weight in-place.
         Returns (new_comp_rgb, new_comp_cov, chunk_u8_or_None).
         """
         rt = self._get_active_opencl()
         h, w = comp_cov.shape[:2]
         n_px = h * w
+        use_snr = 1 if (comp_weight is not None and layer_weight > 1e-5) else 0
+        inv_scale = 1.0 / max(float(stretch_scale), 1e-6)
+        inv_asinh_beta = (1.0 / math.asinh(float(stretch_beta))) if stretch_beta > 1e-4 else 1.0
 
         if rt is not None and n_px >= 16384:
             bufs: List[Any] = []
             try:
                 c_rgb = np.ascontiguousarray(comp_rgb, dtype=np.float32)
                 c_cov = np.ascontiguousarray(comp_cov, dtype=np.float32)
+                c_wt = (
+                    np.ascontiguousarray(comp_weight, dtype=np.float32)
+                    if use_snr
+                    else np.zeros(1, dtype=np.float32)
+                )
                 w_rgb = np.ascontiguousarray(warped_rgb, dtype=np.float32)
                 w_f = np.ascontiguousarray(warped_f, dtype=np.float32)
                 sky_lin = _cpu_srgb_to_linear(SKY_BG_UINT8.astype(np.float32) / 255.0)
@@ -2428,6 +2569,7 @@ class HardwareAccelerator:
                     try:
                         b_crgb = rt.create_buffer_from_array(c_rgb, CL_MEM_READ_WRITE); bufs.append(b_crgb)
                         b_ccov = rt.create_buffer_from_array(c_cov, CL_MEM_READ_WRITE); bufs.append(b_ccov)
+                        b_cwt = rt.create_buffer_from_array(c_wt, CL_MEM_READ_WRITE); bufs.append(b_cwt)
                         b_wrgb = rt.create_buffer_from_array(w_rgb, CL_MEM_READ_ONLY); bufs.append(b_wrgb)
                         b_wf = rt.create_buffer_from_array(w_f, CL_MEM_READ_ONLY); bufs.append(b_wf)
                         b_u8 = rt.create_empty_buffer(
@@ -2438,10 +2580,17 @@ class HardwareAccelerator:
                             "composite_and_tonemap_chunk",
                             n_px,
                             lambda off: [
-                                b_crgb, b_ccov, b_wrgb, b_wf, b_u8,
+                                b_crgb, b_ccov, b_cwt, b_wrgb, b_wf, b_u8,
                                 int(n_px),
                                 float(opacity),
+                                float(layer_weight),
+                                int(use_snr),
                                 float(shifts[0]), float(shifts[1]), float(shifts[2]),
+                                float(stretch_bp),
+                                float(inv_scale),
+                                float(stretch_beta),
+                                float(inv_asinh_beta),
+                                float(sky_pedestal),
                                 float(sky_lin[0]), float(sky_lin[1]), float(sky_lin[2]),
                                 ctypes.c_ubyte(int(SKY_BG_UINT8[0])),
                                 ctypes.c_ubyte(int(SKY_BG_UINT8[1])),
@@ -2454,6 +2603,9 @@ class HardwareAccelerator:
                         out_cov = np.empty_like(c_cov)
                         rt.read_buffer(b_crgb, out_rgb)
                         rt.read_buffer(b_ccov, out_cov)
+                        if use_snr and comp_weight is not None:
+                            rt.read_buffer(b_cwt, c_wt)
+                            comp_weight[...] = c_wt
                         if compute_u8 and u8_out is not None:
                             rt.read_buffer(b_u8, u8_out)
                     finally:
@@ -2469,9 +2621,26 @@ class HardwareAccelerator:
         if any(abs(s) > 1e-8 for s in shifts):
             w_adj = warped_rgb.copy()
             for c in range(3):
-                w_adj[..., c] = np.clip(w_adj[..., c] + shifts[c], 0.0, 1.0)
-        prev_w = comp_cov * (1.0 - warped_f * opacity)
-        new_w = warped_f * (1.0 - comp_cov * (1.0 - opacity))
+                w_adj[..., c] = np.maximum(0.0, w_adj[..., c] + shifts[c])
+
+        a_layer = warped_f * float(opacity)
+        prev_w = comp_cov * (1.0 - a_layer)
+        new_w = warped_f * (1.0 - comp_cov * (1.0 - float(opacity)))
+
+        if use_snr and comp_weight is not None:
+            pw_acc = np.maximum(0.0, comp_weight.astype(np.float32))
+            snr_zone = (comp_cov > 1e-5) & (pw_acc > 1e-5) & (a_layer < 0.999) & (a_layer > 1e-5)
+            if np.any(snr_zone):
+                r_snr = float(layer_weight) / (float(layer_weight) + pw_acc)
+                wt = a_layer * r_snr
+                wb_ = (1.0 - a_layer) * (1.0 - r_snr)
+                a_eff = wt / np.maximum(wt + wb_, 1e-6)
+                ov = np.minimum(comp_cov, warped_f)
+                only_old = np.maximum(0.0, comp_cov - ov)
+                only_new = np.maximum(0.0, warped_f - ov)
+                prev_w = np.where(snr_zone, only_old + ov * (1.0 - a_eff), prev_w)
+                new_w = np.where(snr_zone, only_new + ov * a_eff, new_w)
+
         out_cov = np.clip(prev_w + new_w, 0.0, 1.0).astype(np.float32)
         safe_cov = np.where(out_cov > 1e-6, out_cov, 1.0)
         out_rgb = np.where(
@@ -2479,13 +2648,43 @@ class HardwareAccelerator:
             (comp_rgb * prev_w[..., None] + w_adj * new_w[..., None]) / safe_cov[..., None],
             0.0,
         ).astype(np.float32)
-        u8_out = _cpu_linear_to_chunk_u8(out_rgb, out_cov) if compute_u8 else None
+        if use_snr and comp_weight is not None:
+            pw_acc = np.maximum(0.0, comp_weight.astype(np.float32))
+            new_wt = np.where(
+                out_cov > 1e-6,
+                (pw_acc * prev_w + float(layer_weight) * new_w) / safe_cov,
+                0.0,
+            ).astype(np.float32)
+            comp_weight[...] = new_wt
+
+        u8_out = (
+            _cpu_linear_to_chunk_u8(
+                out_rgb,
+                out_cov,
+                stretch_bp=stretch_bp,
+                stretch_scale=stretch_scale,
+                stretch_beta=stretch_beta,
+                sky_pedestal=sky_pedestal,
+            )
+            if compute_u8
+            else None
+        )
         return out_rgb, out_cov, u8_out
 
-    def linear_to_chunk_u8(self, comp_rgb: np.ndarray, comp_cov: np.ndarray) -> np.ndarray:
+    def linear_to_chunk_u8(
+        self,
+        comp_rgb: np.ndarray,
+        comp_cov: np.ndarray,
+        stretch_bp: float = 0.0,
+        stretch_scale: float = 1.0,
+        stretch_beta: float = 0.0,
+        sky_pedestal: float = 0.0,
+    ) -> np.ndarray:
         rt = self._get_active_opencl()
         h, w = comp_cov.shape[:2]
         n_px = h * w
+        inv_scale = 1.0 / max(float(stretch_scale), 1e-6)
+        inv_asinh_beta = (1.0 / math.asinh(float(stretch_beta))) if stretch_beta > 1e-4 else 1.0
         if rt is not None and n_px >= 16384:
             bufs: List[Any] = []
             try:
@@ -2504,6 +2703,11 @@ class HardwareAccelerator:
                             lambda off: [
                                 b_rgb, b_cov, b_u8,
                                 int(n_px),
+                                float(stretch_bp),
+                                float(inv_scale),
+                                float(stretch_beta),
+                                float(inv_asinh_beta),
+                                float(sky_pedestal),
                                 float(sky_lin[0]), float(sky_lin[1]), float(sky_lin[2]),
                                 ctypes.c_ubyte(int(SKY_BG_UINT8[0])),
                                 ctypes.c_ubyte(int(SKY_BG_UINT8[1])),
@@ -2519,7 +2723,14 @@ class HardwareAccelerator:
                 return u8_out
             except Exception as exc:
                 self._record_runtime_fallback("linear_to_chunk_u8", exc)
-        return _cpu_linear_to_chunk_u8(comp_rgb, comp_cov)
+        return _cpu_linear_to_chunk_u8(
+            comp_rgb,
+            comp_cov,
+            stretch_bp=stretch_bp,
+            stretch_scale=stretch_scale,
+            stretch_beta=stretch_beta,
+            sky_pedestal=sky_pedestal,
+        )
 
     def compute_star_dog_and_grad(
         self,

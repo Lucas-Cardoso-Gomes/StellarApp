@@ -30,10 +30,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import android.os.SystemClock
 import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToLong
+
+/** Thrown when the camera/session is closed (surface destroyed, tab switch, disconnect) mid-capture. */
+class CameraClosedException(message: String) : IllegalStateException(message)
+
+/** Thrown when a single RAW frame does not arrive within exposure + safety margin. */
+class FrameTimeoutException(message: String) : IllegalStateException(message)
 
 data class RawFrameCaptureResult(
     val rawFilePath: String,
@@ -48,12 +56,20 @@ data class RawFrameCaptureResult(
     val whiteLevel: Float,
     val lensShadingMap: FloatArray?,
     val lensShadingCols: Int,
-    val lensShadingRows: Int
+    val lensShadingRows: Int,
+    /** Wall-clock (epoch ms) start of exposure, derived from SENSOR_TIMESTAMP when possible. */
+    val exposureStartWallMs: Long = 0L
 )
 
 class ManualCameraController(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val captureMutex = Mutex()
+    /** Serializes openCamera()/close() so selectCamera() and onSurfaceAvailable() cannot race. */
+    private val openMutex = Mutex()
+
+    @Volatile
+    var isOpen: Boolean = false
+        private set
 
     private val _liveFeedback = MutableStateFlow(LiveCameraFeedback())
     val liveFeedback: StateFlow<LiveCameraFeedback> = _liveFeedback.asStateFlow()
@@ -79,6 +95,8 @@ class ManualCameraController(context: Context) {
         var imageWidth: Int = 0
         var imageHeight: Int = 0
         var imageTimestamp: Long? = null
+        var requestWallMs: Long = 0L
+        var requestElapsedNs: Long = 0L
     }
 
     @Volatile
@@ -110,9 +128,11 @@ class ManualCameraController(context: Context) {
     suspend fun openCamera(
         caps: CameraCapabilitiesInfo,
         surfaceTexture: SurfaceTexture,
-        initialSettings: CaptureSettings
-    ) {
-        close()
+        initialSettings: CaptureSettings,
+        isStillValid: () -> Boolean = { true }
+    ) = openMutex.withLock {
+        closeInternal("Câmera reaberta")
+        if (!isStillValid()) return@withLock
         capabilities = caps
         currentSettings = initialSettings
 
@@ -177,6 +197,9 @@ class ManualCameraController(context: Context) {
                     camera.close()
                     if (cont.isActive) {
                         cont.resumeWithException(IllegalStateException("Câmera desconectada"))
+                    } else {
+                        failPending(CameraClosedException("Câmera desconectada pelo sistema durante a captura"))
+                        isOpen = false
                     }
                 }
 
@@ -184,6 +207,9 @@ class ManualCameraController(context: Context) {
                     camera.close()
                     if (cont.isActive) {
                         cont.resumeWithException(IllegalStateException("Erro ao abrir câmera: $error"))
+                    } else {
+                        failPending(CameraClosedException("Erro de hardware da câmera ($error) durante a captura"))
+                        isOpen = false
                     }
                 }
             }, handler)
@@ -209,6 +235,7 @@ class ManualCameraController(context: Context) {
             )
         }
         captureSession = session
+        isOpen = true
         updatePreview(initialSettings)
     }
 
@@ -249,11 +276,11 @@ class ManualCameraController(context: Context) {
 
     suspend fun captureSingleRawFrame(outputFile: File, settings: CaptureSettings): RawFrameCaptureResult =
         captureMutex.withLock {
-            val device = cameraDevice ?: throw IllegalStateException("Câmera não está aberta")
-            val session = captureSession ?: throw IllegalStateException("CaptureSession inativa")
-            val reader = imageReader ?: throw IllegalStateException("ImageReader inativo")
+            val device = cameraDevice ?: throw CameraClosedException("Câmera não está aberta")
+            val session = captureSession ?: throw CameraClosedException("CaptureSession inativa")
+            val reader = imageReader ?: throw CameraClosedException("ImageReader inativo")
             val caps = capabilities ?: throw IllegalStateException("Capacidades da câmera ausentes")
-            val handler = cameraHandler ?: throw IllegalStateException("Handler da câmera ausente")
+            val handler = cameraHandler ?: throw CameraClosedException("Handler da câmera ausente")
 
             // Drain any stale RAW image before queuing the next capture
             runCatching {
@@ -264,6 +291,8 @@ class ManualCameraController(context: Context) {
             }
 
             val pending = PendingRawFrame(outputFile.absolutePath)
+            pending.requestWallMs = System.currentTimeMillis()
+            pending.requestElapsedNs = SystemClock.elapsedRealtimeNanos()
             activeCapture = pending
 
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -273,6 +302,7 @@ class ManualCameraController(context: Context) {
                 applyManualControls(this, caps, settings, isPreview = false)
             }
 
+            try {
             session.capture(
                 builder.build(),
                 object : CameraCaptureSession.CaptureCallback() {
@@ -298,13 +328,35 @@ class ManualCameraController(context: Context) {
                 },
                 handler
             )
+            } catch (e: Exception) {
+                activeCapture = null
+                if (!isOpen) throw CameraClosedException("Sessão da câmera encerrada: ${e.message}")
+                throw IllegalStateException("Falha ao enfileirar captura RAW: ${e.message}", e)
+            }
 
             try {
-                pending.deferred.await()
+                // Hard upper bound: exposure (+ frame duration) + generous margin for RAW readout/HAL
+                val expNs = (settings.exposureSeconds.toDouble() * 1_000_000_000.0).roundToLong()
+                val timeoutMs = (expNs / 1_000_000L) * 2L + 15_000L
+                val res = withTimeoutOrNull(timeoutMs) { pending.deferred.await() }
+                res ?: run {
+                    pending.deferred.completeExceptionally(
+                        FrameTimeoutException("Frame RAW não chegou em ${timeoutMs / 1000}s")
+                    )
+                    throw FrameTimeoutException("Tempo esgotado aguardando frame RAW (${timeoutMs / 1000}s)")
+                }
             } finally {
                 if (activeCapture === pending) activeCapture = null
             }
         }
+
+    private fun failPending(error: Exception) {
+        val pending = activeCapture ?: return
+        activeCapture = null
+        if (!pending.deferred.isCompleted) {
+            pending.deferred.completeExceptionally(error)
+        }
+    }
 
     private fun tryCompletePending(pending: PendingRawFrame) {
         val result = pending.result
@@ -357,6 +409,20 @@ class ManualCameraController(context: Context) {
             val finalWidth = if (pending.imageWidth > 0) pending.imageWidth else (caps?.rawSize?.width ?: 0)
             val finalHeight = if (pending.imageHeight > 0) pending.imageHeight else (caps?.rawSize?.height ?: 0)
 
+            // Exposure start in wall-clock time: SENSOR_TIMESTAMP is the start of exposure. When the HAL
+            // reports REALTIME time base it shares SystemClock.elapsedRealtimeNanos(); otherwise fall
+            // back to the wall time at which the request was queued.
+            val startWallMs = if (caps?.timestampRealtime == true && ts > 0L) {
+                val ageNs = SystemClock.elapsedRealtimeNanos() - ts
+                if (ageNs in 0..(3_600L * 1_000_000_000L)) {
+                    System.currentTimeMillis() - ageNs / 1_000_000L
+                } else {
+                    pending.requestWallMs
+                }
+            } else {
+                pending.requestWallMs
+            }
+
             _liveFeedback.value = LiveCameraFeedback(
                 actualExposureNs = expNs,
                 actualIso = iso,
@@ -379,7 +445,8 @@ class ManualCameraController(context: Context) {
                     whiteLevel = whiteLevel,
                     lensShadingMap = shadingArr,
                     lensShadingCols = shadingCols,
-                    lensShadingRows = shadingRows
+                    lensShadingRows = shadingRows,
+                    exposureStartWallMs = startWallMs
                 )
             )
         }
@@ -517,8 +584,15 @@ class ManualCameraController(context: Context) {
         }
     }
 
-    fun close() {
+    /** Closes the camera. Any in-flight frame await is completed exceptionally (never hangs). */
+    fun close(reason: String = "Câmera fechada") {
+        closeInternal(reason)
+    }
+
+    private fun closeInternal(reason: String) {
         isSequenceActive = false
+        isOpen = false
+        failPending(CameraClosedException(reason))
         activeCapture = null
         try {
             captureSession?.close()

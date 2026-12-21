@@ -5,39 +5,79 @@ import android.content.Context
 import android.graphics.SurfaceTexture
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import com.astrostacker.astro.MosaicPlanMode
+import com.astrostacker.astro.MosaicPlanState
+import com.astrostacker.astro.SkyCoverageGrid
+import com.astrostacker.astro.SkyGuidanceEngine
+import com.astrostacker.astro.SkyGuidanceState
 import com.astrostacker.camera.CameraCapabilityChecker
 import com.astrostacker.camera.IntervalometerEngine
 import com.astrostacker.camera.ManualCameraController
 import com.astrostacker.data.model.AstroTelemetryPayload
 import com.astrostacker.data.model.CameraCapabilitiesInfo
+import com.astrostacker.data.model.CameraStops
 import com.astrostacker.data.model.CaptureSessionRecord
 import com.astrostacker.data.model.CaptureSettings
 import com.astrostacker.data.model.ConnectionTestResult
+import com.astrostacker.data.model.IncompleteSessionInfo
 import com.astrostacker.data.model.IntervalometerState
 import com.astrostacker.data.model.LiveCameraFeedback
 import com.astrostacker.data.model.LivePointingState
+import com.astrostacker.data.model.ServerCaptureInfo
 import com.astrostacker.data.model.StretchMode
 import com.astrostacker.data.model.SyncConfig
 import com.astrostacker.data.model.SyncStatus
+import com.astrostacker.data.model.TelemetryJson
 import com.astrostacker.nativebridge.NativeStackerBridge
+import com.astrostacker.network.CaptureUploadWorker
+import com.astrostacker.network.HttpConsentRequiredException
 import com.astrostacker.network.ObservatoryRepository
+import com.astrostacker.network.TofuCertificateMismatchException
+import com.astrostacker.sensors.AstronomyMath
 import com.astrostacker.sensors.CelestialTelemetryCollector
+import com.astrostacker.sensors.CompassCalibration
+import com.astrostacker.sensors.CompassCalibrationStore
+import com.astrostacker.storage.DarkLibraryManager
+import com.astrostacker.storage.DiskSpaceChecker
+import com.astrostacker.storage.DiskSpaceEstimate
 import com.astrostacker.storage.LocalPackageExporter
+import com.astrostacker.storage.MasterDarkRecord
+import com.astrostacker.storage.PersistedServerInfo
+import com.astrostacker.storage.PersistedSyncState
+import com.astrostacker.storage.SyncStateStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.Locale
+import kotlin.math.roundToLong
 
 enum class QuickCapturePreset(val label: String) {
-    MOON("Lua"),
+    MOSAIC("Mosaico"),
     URBAN_SKY("Céu Urbano"),
     MILKY_WAY("Via Láctea")
+}
+
+sealed class SecurityPrompt {
+    data class TofuMismatch(
+        val hostKey: String,
+        val expectedSha256: String,
+        val actualSha256: String
+    ) : SecurityPrompt()
+
+    data class HttpConsent(
+        val hostKey: String,
+        val httpUrl: String
+    ) : SecurityPrompt()
 }
 
 class AstroStackerViewModel(application: Application) : AndroidViewModel(application) {
@@ -45,11 +85,17 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     private val prefs = application.getSharedPreferences("astrostacker_prefs", Context.MODE_PRIVATE)
     private val capabilityChecker = CameraCapabilityChecker(application)
     private val cameraController = ManualCameraController(application)
-    private val telemetryCollector = CelestialTelemetryCollector(application)
-    private val intervalometer = IntervalometerEngine(application, cameraController, telemetryCollector)
-    private val observatoryRepo = ObservatoryRepository()
+    private val compassCalibrationStore = CompassCalibrationStore(application)
+    private val telemetryCollector = CelestialTelemetryCollector(application, compassCalibrationStore)
+    private val darkLibraryManager = DarkLibraryManager(application)
+    private val intervalometer = IntervalometerEngine(
+        application,
+        cameraController,
+        telemetryCollector,
+        darkLibraryManager
+    )
+    private val observatoryRepo = ObservatoryRepository(application)
     private val localExporter = LocalPackageExporter(application)
-    private val json = Json { ignoreUnknownKeys = true }
 
     private val _availableCameras = MutableStateFlow<List<CameraCapabilitiesInfo>>(emptyList())
     val availableCameras: StateFlow<List<CameraCapabilitiesInfo>> = _availableCameras.asStateFlow()
@@ -63,18 +109,28 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     private val _redNightVision = MutableStateFlow(false)
     val redNightVision: StateFlow<Boolean> = _redNightVision.asStateFlow()
 
+    private val _autoSaveGallery = MutableStateFlow(prefs.getBoolean("auto_save_gallery", false))
+    val autoSaveGallery: StateFlow<Boolean> = _autoSaveGallery.asStateFlow()
+
     val intervalometerState: StateFlow<IntervalometerState> = intervalometer.state
     val livePointing: StateFlow<LivePointingState> = telemetryCollector.liveState
     val liveCameraFeedback: StateFlow<LiveCameraFeedback> = cameraController.liveFeedback
+    val compassCalibration: StateFlow<CompassCalibration> = compassCalibrationStore.calibration
 
     private val _sessions = MutableStateFlow<List<CaptureSessionRecord>>(emptyList())
     val sessions: StateFlow<List<CaptureSessionRecord>> = _sessions.asStateFlow()
+
+    private val _incompleteSessions = MutableStateFlow<List<IncompleteSessionInfo>>(emptyList())
+    val incompleteSessions: StateFlow<List<IncompleteSessionInfo>> = _incompleteSessions.asStateFlow()
 
     private val _selectedSessionId = MutableStateFlow<String?>(null)
     val selectedSessionId: StateFlow<String?> = _selectedSessionId.asStateFlow()
 
     private val _isRestretching = MutableStateFlow(false)
     val isRestretching: StateFlow<Boolean> = _isRestretching.asStateFlow()
+
+    private val _isBatchUploading = MutableStateFlow(false)
+    val isBatchUploading: StateFlow<Boolean> = _isBatchUploading.asStateFlow()
 
     private val _syncConfig = MutableStateFlow(
         SyncConfig(
@@ -90,13 +146,43 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     private val _cameraError = MutableStateFlow<String?>(null)
     val cameraError: StateFlow<String?> = _cameraError.asStateFlow()
 
+    private val _securityPrompt = MutableStateFlow<SecurityPrompt?>(null)
+    val securityPrompt: StateFlow<SecurityPrompt?> = _securityPrompt.asStateFlow()
+
+    private val _pinnedCertFingerprint = MutableStateFlow<String?>(null)
+    val pinnedCertFingerprint: StateFlow<String?> = _pinnedCertFingerprint.asStateFlow()
+
+    private val _httpAllowedForHost = MutableStateFlow(false)
+    val httpAllowedForHost: StateFlow<Boolean> = _httpAllowedForHost.asStateFlow()
+
+    private val _darkLibrary = MutableStateFlow<List<MasterDarkRecord>>(emptyList())
+    val darkLibrary: StateFlow<List<MasterDarkRecord>> = _darkLibrary.asStateFlow()
+
+    private val _matchingMasterDark = MutableStateFlow<MasterDarkRecord?>(null)
+    val matchingMasterDark: StateFlow<MasterDarkRecord?> = _matchingMasterDark.asStateFlow()
+
+    private val _diskSpaceEstimate = MutableStateFlow<DiskSpaceEstimate?>(null)
+    val diskSpaceEstimate: StateFlow<DiskSpaceEstimate?> = _diskSpaceEstimate.asStateFlow()
+
+    private val _skyGuidance = MutableStateFlow(SkyGuidanceState())
+    val skyGuidance: StateFlow<SkyGuidanceState> = _skyGuidance.asStateFlow()
+
+    private val _mosaicPlan = MutableStateFlow(MosaicPlanState())
+    val mosaicPlan: StateFlow<MosaicPlanState> = _mosaicPlan.asStateFlow()
+
+    private var cachedCoverageGrid: SkyCoverageGrid? = null
     private var activeSessionJob: Job? = null
     private var lastSurfaceTexture: SurfaceTexture? = null
     private var initialSettingsCalibrated = false
+    private var pendingSecurityRetry: (() -> Unit)? = null
+    private val pollingJobs = mutableMapOf<String, Job>()
 
     init {
         refreshCapabilities()
+        refreshSecurityStateForCurrentHost()
+        refreshDarkLibrary()
         loadExistingSessions()
+        startGuidanceAndMosaicLoop()
     }
 
     fun refreshCapabilities() {
@@ -109,21 +195,28 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
             initialSettingsCalibrated = true
             clampSettingsForCamera(selected)
         }
+        recomputeMatchingDarkAndDisk()
     }
 
     fun selectCamera(cameraId: String) {
+        if (intervalometerState.value.phase.isBusy) return
         val chosen = _availableCameras.value.firstOrNull { it.cameraId == cameraId } ?: return
         if (_capabilities.value?.cameraId == chosen.cameraId) return
         _capabilities.value = chosen
         clampSettingsForCamera(chosen)
-        lastSurfaceTexture?.let { st ->
-            viewModelScope.launch {
-                try {
-                    _cameraError.value = null
-                    cameraController.openCamera(chosen, st, _settings.value)
-                } catch (e: Exception) {
-                    _cameraError.value = e.message ?: "Erro ao trocar câmera RAW"
-                }
+        recomputeMatchingDarkAndDisk()
+        val st = lastSurfaceTexture ?: return
+        viewModelScope.launch {
+            try {
+                _cameraError.value = null
+                cameraController.openCamera(
+                    caps = chosen,
+                    surfaceTexture = st,
+                    initialSettings = _settings.value,
+                    isStillValid = { lastSurfaceTexture === st && _capabilities.value?.cameraId == chosen.cameraId }
+                )
+            } catch (e: Exception) {
+                _cameraError.value = e.message ?: "Erro ao trocar câmera RAW"
             }
         }
     }
@@ -157,7 +250,12 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         viewModelScope.launch {
             try {
                 _cameraError.value = null
-                cameraController.openCamera(caps, surfaceTexture, _settings.value)
+                cameraController.openCamera(
+                    caps = caps,
+                    surfaceTexture = surfaceTexture,
+                    initialSettings = _settings.value,
+                    isStillValid = { lastSurfaceTexture === surfaceTexture }
+                )
             } catch (e: Exception) {
                 _cameraError.value = e.message ?: "Erro ao abrir câmera RAW"
             }
@@ -166,11 +264,18 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
 
     fun onSurfaceDestroyed() {
         lastSurfaceTexture = null
-        cameraController.close()
+        // Completes any pending RAW frame await with CameraClosedException so capture aborts cleanly
+        // and preserves already-captured RAW frames on disk.
+        cameraController.close("Superfície do visor destruída")
     }
 
     fun toggleRedNightVision() {
         _redNightVision.update { !it }
+    }
+
+    fun toggleAutoSaveGallery(enabled: Boolean) {
+        _autoSaveGallery.value = enabled
+        prefs.edit().putBoolean("auto_save_gallery", enabled).apply()
     }
 
     fun updateExposureSeconds(sec: Float) {
@@ -237,20 +342,50 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         val minIso = caps?.isoRange?.first ?: 50
         val maxIso = caps?.isoRange?.last ?: 6400
         val analogLimit = (caps?.maxAnalogIso ?: 1600).coerceIn(minIso, maxIso)
+        val stops = CameraStops.buildExposureStops(
+            caps?.exposureRangeNs ?: (500_000L..30_000_000_000L),
+            allowExtended = _settings.value.allowExtendedExposure
+        )
 
         updateSettings { cur ->
             when (preset) {
-                QuickCapturePreset.MOON -> cur.copy(
-                    exposureSeconds = (1f / 250f).coerceIn(minExp, maxExp),
-                    iso = minIso.coerceAtLeast(100).coerceIn(minIso, analogLimit),
-                    focusDistance = 0f,
-                    frameCount = 10,
-                    countdownSeconds = 3,
-                    stretchMode = StretchMode.NATURAL
-                )
+                QuickCapturePreset.MOSAIC -> {
+                    // NPF rule at Dec=0° (fallback 500-rule), capped by camera max and snapped to stop
+                    val npfRaw = if (caps != null) {
+                        AstronomyMath.computeNpfExposureSec(
+                            focalLengthMm = caps.focalLengthMm.toDouble(),
+                            aperture = caps.aperture.toDouble(),
+                            pixelPitchUm = caps.pixelPitchUm,
+                            decDeg = 0.0,
+                            focalLength35mmEquiv = caps.focalLength35mm()
+                        ).toFloat()
+                    } else {
+                        6.0f
+                    }
+                    val clampedExp = npfRaw.coerceIn(minExp, maxExp)
+                    val snappedExp = if (stops.isNotEmpty()) {
+                        stops[CameraStops.nearestIndex(stops, clampedExp)]
+                    } else {
+                        clampedExp
+                    }
+                    val targetIso = 800.coerceIn(minIso, analogLimit)
+                    val frames = if (snappedExp < 1.5f) {
+                        (18.0f / snappedExp).toInt().coerceIn(15, 60)
+                    } else {
+                        12
+                    }
+                    cur.copy(
+                        exposureSeconds = snappedExp,
+                        iso = targetIso,
+                        focusDistance = 0f,
+                        frameCount = frames,
+                        countdownSeconds = 3,
+                        stretchMode = StretchMode.ASTRO_SOFT
+                    )
+                }
+
                 QuickCapturePreset.URBAN_SKY -> {
                     val exp = 2.0f.coerceIn(minExp, maxExp)
-                    // If sensor shutter is capped short (e.g. 1/4s), compensate with more stacked frames
                     val frames = if (exp < 0.75f) {
                         (12.0f / exp).toInt().coerceIn(25, 80)
                     } else {
@@ -265,6 +400,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
                         stretchMode = StretchMode.ASTRO_SOFT
                     )
                 }
+
                 QuickCapturePreset.MILKY_WAY -> {
                     val exp = 8.0f.coerceIn(minExp, maxExp)
                     val frames = if (exp < 1.0f) {
@@ -288,9 +424,44 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     private fun updateSettings(transform: (CaptureSettings) -> CaptureSettings) {
         _settings.update(transform)
         cameraController.updatePreview(_settings.value)
+        recomputeMatchingDarkAndDisk()
     }
 
-    fun startCaptureSequence(onCompleted: (CaptureSessionRecord) -> Unit = {}) {
+    private fun recomputeMatchingDarkAndDisk() {
+        val caps = _capabilities.value ?: return
+        val s = _settings.value
+        val expNs = (s.exposureSeconds.toDouble() * 1_000_000_000.0).roundToLong()
+        _matchingMasterDark.value = darkLibraryManager.findMatchingMasterDark(
+            cameraId = caps.cameraId,
+            exposureNs = expNs,
+            iso = s.iso,
+            width = caps.rawSize.width,
+            height = caps.rawSize.height
+        )
+        _diskSpaceEstimate.value = DiskSpaceChecker.estimateForSession(
+            context = getApplication(),
+            frameCount = s.frameCount,
+            width = caps.rawSize.width,
+            height = caps.rawSize.height
+        )
+    }
+
+    fun refreshDarkLibrary() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _darkLibrary.value = darkLibraryManager.listMasterDarks()
+            recomputeMatchingDarkAndDisk()
+        }
+    }
+
+    fun deleteMasterDark(key: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            darkLibraryManager.deleteMasterDark(key)
+            _darkLibrary.value = darkLibraryManager.listMasterDarks()
+            recomputeMatchingDarkAndDisk()
+        }
+    }
+
+    fun startDarkCaptureSequence(darkFrameCount: Int = 9) {
         val caps = _capabilities.value ?: return
         if (!caps.isRawSupported) {
             _cameraError.value = "Este dispositivo não suporta captura RAW_SENSOR."
@@ -300,29 +471,68 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
 
         activeSessionJob = viewModelScope.launch {
             try {
+                _cameraError.value = null
+                intervalometer.runDarkSession(caps, _settings.value, darkFrameCount)
+                refreshDarkLibrary()
+                lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
+            } catch (e: Exception) {
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    _cameraError.value = e.message ?: "Erro ao capturar Master Dark"
+                }
+                lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
+            }
+        }
+    }
+
+    fun startCaptureSequence(
+        fromMosaicAutoTrigger: Boolean = false,
+        onCompleted: (CaptureSessionRecord) -> Unit = {}
+    ) {
+        val caps = _capabilities.value ?: return
+        if (!caps.isRawSupported) {
+            _cameraError.value = "Este dispositivo não suporta captura RAW_SENSOR."
+            return
+        }
+        if (activeSessionJob?.isActive == true) return
+
+        activeSessionJob = viewModelScope.launch {
+            try {
+                _cameraError.value = null
                 val rawRecord = intervalometer.runSession(caps, _settings.value)
-                // Automatically publish the stacked astro photo to the phone's Gallery (Pictures/AstroStacker)
-                val galleryRes = localExporter.publishToGallery(rawRecord)
-                val record = galleryRes.fold(
-                    onSuccess = { uri ->
-                        rawRecord.copy(
-                            galleryUri = uri,
-                            syncMessage = "Salvo na galeria (Pictures/${LocalPackageExporter.GALLERY_ALBUM_NAME})"
-                        )
-                    },
-                    onFailure = { rawRecord }
-                )
+                // Only auto-publish to Gallery if the user explicitly enabled the toggle
+                val record = if (_autoSaveGallery.value) {
+                    localExporter.publishToGallery(rawRecord).fold(
+                        onSuccess = { uri ->
+                            rawRecord.copy(
+                                galleryUri = uri,
+                                syncMessage = "Salvo na galeria (Pictures/${LocalPackageExporter.GALLERY_ALBUM_NAME})"
+                            )
+                        },
+                        onFailure = { rawRecord }
+                    )
+                } else {
+                    rawRecord
+                }
                 _sessions.update { listOf(record) + it }
                 _selectedSessionId.value = record.captureId
+                recomputeMatchingDarkAndDisk()
                 lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
-                onCompleted(record)
+
+                // If mosaic plan is active, mark current tile completed and advance
+                if (_mosaicPlan.value.active) {
+                    markCurrentMosaicTileCaptured(record.captureId)
+                } else if (!fromMosaicAutoTrigger) {
+                    onCompleted(record)
+                }
             } catch (_: Exception) {
+                loadIncompleteSessions()
                 lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
             }
         }
     }
 
     fun cancelCaptureSequence() {
+        intervalometer.requestNativeCancel()
         activeSessionJob?.cancel()
         activeSessionJob = null
     }
@@ -331,10 +541,6 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         _selectedSessionId.value = captureId
     }
 
-    /**
-     * Re-develops preview_stretched.jpg directly from the lossless 16-bit stacked_linear.tiff
-     * using the selected StretchMode and updates the Gallery copy if published.
-     */
     fun restretchSession(captureId: String, mode: StretchMode) {
         val session = _sessions.value.firstOrNull { it.captureId == captureId } ?: return
         if (_isRestretching.value) return
@@ -370,27 +576,104 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun updateSyncServer(host: String, portText: String) {
-        val port = portText.toIntOrNull()?.coerceIn(1, 65535) ?: _syncConfig.value.serverPort
-        val updated = SyncConfig(serverHost = host, serverPort = port)
+    // -------------------------------------------------------------------------
+    // Server config, TOFU TLS, explicit HTTP consent, upload, batch & polling
+    // -------------------------------------------------------------------------
+
+    fun updateSyncServer(host: String, port: Int) {
+        val safePort = port.coerceIn(1, 65535)
+        val updated = SyncConfig(serverHost = host.trim(), serverPort = safePort)
         _syncConfig.value = updated
         prefs.edit()
             .putString("server_host", updated.serverHost)
             .putInt("server_port", updated.serverPort)
             .apply()
+        refreshSecurityStateForCurrentHost()
+    }
+
+    private fun refreshSecurityStateForCurrentHost() {
+        val hostKey = _syncConfig.value.hostKey
+        _pinnedCertFingerprint.value = observatoryRepo.tofuStore.getPinnedFingerprint(hostKey)
+        _httpAllowedForHost.value = observatoryRepo.tofuStore.isHttpAllowed(hostKey)
+    }
+
+    fun setHttpAllowedForCurrentHost(allowed: Boolean) {
+        val hostKey = _syncConfig.value.hostKey
+        observatoryRepo.tofuStore.setHttpAllowed(hostKey, allowed)
+        refreshSecurityStateForCurrentHost()
+    }
+
+    fun clearPinnedCertificateForCurrentHost() {
+        val hostKey = _syncConfig.value.hostKey
+        observatoryRepo.tofuStore.clearPin(hostKey)
+        refreshSecurityStateForCurrentHost()
+        _connectionTest.value = ConnectionTestResult(
+            isTesting = false,
+            isReachable = null,
+            message = "Certificado salvo removido para $hostKey. Será fixado no próximo acesso (TOFU)."
+        )
+    }
+
+    fun dismissSecurityPrompt() {
+        _securityPrompt.value = null
+        pendingSecurityRetry = null
+    }
+
+    fun confirmTrustNewCertificate(hostKey: String, newSha256: String) {
+        observatoryRepo.tofuStore.pinFingerprint(hostKey, newSha256)
+        refreshSecurityStateForCurrentHost()
+        val retry = pendingSecurityRetry
+        _securityPrompt.value = null
+        pendingSecurityRetry = null
+        retry?.invoke()
+    }
+
+    fun confirmAllowHttpFallback(hostKey: String) {
+        observatoryRepo.tofuStore.setHttpAllowed(hostKey, true)
+        refreshSecurityStateForCurrentHost()
+        val retry = pendingSecurityRetry
+        _securityPrompt.value = null
+        pendingSecurityRetry = null
+        retry?.invoke()
+    }
+
+    private fun handleSecurityException(err: Throwable, retryAction: () -> Unit): Boolean {
+        return when (err) {
+            is TofuCertificateMismatchException -> {
+                pendingSecurityRetry = retryAction
+                _securityPrompt.value = SecurityPrompt.TofuMismatch(
+                    hostKey = err.hostKey,
+                    expectedSha256 = err.expectedSha256,
+                    actualSha256 = err.actualSha256
+                )
+                true
+            }
+            is HttpConsentRequiredException -> {
+                pendingSecurityRetry = retryAction
+                _securityPrompt.value = SecurityPrompt.HttpConsent(
+                    hostKey = err.hostKey,
+                    httpUrl = err.httpUrl
+                )
+                true
+            }
+            else -> false
+        }
     }
 
     fun testServerConnection() {
         val cfg = _syncConfig.value
         viewModelScope.launch {
-            _connectionTest.value = ConnectionTestResult(isTesting = true, message = "Testando ${cfg.baseUrl}...")
+            val targetUrl = observatoryRepo.effectiveBaseUrl(cfg)
+            _connectionTest.value = ConnectionTestResult(isTesting = true, message = "Testando $targetUrl...")
             val res = observatoryRepo.testConnection(cfg)
-            _connectionTest.value = res.fold(
-                onSuccess = {
-                    ConnectionTestResult(isTesting = false, isReachable = true, message = "Conectado ao Observatório")
+            refreshSecurityStateForCurrentHost()
+            res.fold(
+                onSuccess = { msg ->
+                    _connectionTest.value = ConnectionTestResult(isTesting = false, isReachable = true, message = msg)
                 },
                 onFailure = { err ->
-                    ConnectionTestResult(
+                    handleSecurityException(err) { testServerConnection() }
+                    _connectionTest.value = ConnectionTestResult(
                         isTesting = false,
                         isReachable = false,
                         message = err.message ?: "Sem resposta do servidor"
@@ -400,27 +683,455 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun uploadSession(captureId: String) {
+    fun uploadSession(captureId: String, forceReupload: Boolean = false) {
         val session = _sessions.value.firstOrNull { it.captureId == captureId } ?: return
         val cfg = _syncConfig.value
+        val targetServer = observatoryRepo.effectiveBaseUrl(cfg)
 
-        updateSession(captureId) { it.copy(syncStatus = SyncStatus.UPLOADING, syncMessage = "Enviando pacote RAW/TIFF...") }
+        if (!forceReupload && (session.syncStatus == SyncStatus.UPLOADED || session.syncStatus == SyncStatus.SOLVED)) {
+            val srvId = session.serverCaptureId ?: session.captureId
+            startPollingCaptureStatus(captureId, srvId)
+            return
+        }
+
+        updateSession(captureId) {
+            it.copy(syncStatus = SyncStatus.UPLOADING, syncMessage = "Enviando pacote RAW/TIFF...")
+        }
         viewModelScope.launch {
             val result = observatoryRepo.uploadSession(cfg, session)
+            refreshSecurityStateForCurrentHost()
             result.fold(
-                onSuccess = {
+                onSuccess = { accepted ->
+                    val dir = File(session.sessionDirPath)
+                    SyncStateStore.write(
+                        dir,
+                        PersistedSyncState(
+                            status = SyncStatus.UPLOADED.name,
+                            captureId = accepted.serverCaptureId,
+                            server = accepted.serverBaseUrl,
+                            lastError = null
+                        )
+                    )
                     updateSession(captureId) {
-                        it.copy(syncStatus = SyncStatus.UPLOADED, syncMessage = "Enviado para processamento WCS")
+                        it.copy(
+                            syncStatus = SyncStatus.UPLOADED,
+                            serverCaptureId = accepted.serverCaptureId,
+                            syncMessage = accepted.statusText
+                        )
                     }
+                    startPollingCaptureStatus(captureId, accepted.serverCaptureId)
                 },
                 onFailure = { err ->
-                    updateSession(captureId) {
-                        it.copy(syncStatus = SyncStatus.FAILED, syncMessage = err.message ?: "Erro no envio")
+                    val dir = File(session.sessionDirPath)
+                    if (handleSecurityException(err) { uploadSession(captureId, forceReupload) }) {
+                        SyncStateStore.write(
+                            dir,
+                            PersistedSyncState(
+                                status = SyncStatus.BLOCKED.name,
+                                server = targetServer,
+                                lastError = err.message
+                            )
+                        )
+                        updateSession(captureId) {
+                            it.copy(syncStatus = SyncStatus.BLOCKED, syncMessage = err.message)
+                        }
+                    } else {
+                        // Queue reliable WorkManager retry with exponential backoff
+                        SyncStateStore.write(
+                            dir,
+                            PersistedSyncState(
+                                status = SyncStatus.QUEUED.name,
+                                server = targetServer,
+                                lastError = err.message
+                            )
+                        )
+                        CaptureUploadWorker.enqueueUpload(getApplication(), session, cfg)
+                        observeUploadWorker(captureId, dir)
+                        updateSession(captureId) {
+                            it.copy(
+                                syncStatus = SyncStatus.QUEUED,
+                                syncMessage = "Na fila (retry automático): ${err.message ?: "sem conexão"}"
+                            )
+                        }
                     }
                 }
             )
         }
     }
+
+    /** Sends all pending sessions via POST /api/captures/upload-batch (fallback to single uploads). */
+    fun uploadAllPendingSessions() {
+        if (_isBatchUploading.value) return
+        val pending = _sessions.value.filter {
+            it.syncStatus == SyncStatus.LOCAL_ONLY ||
+                it.syncStatus == SyncStatus.FAILED ||
+                it.syncStatus == SyncStatus.QUEUED ||
+                it.syncStatus == SyncStatus.BLOCKED
+        }
+        if (pending.isEmpty()) return
+        val cfg = _syncConfig.value
+        val targetServer = observatoryRepo.effectiveBaseUrl(cfg)
+
+        viewModelScope.launch {
+            _isBatchUploading.value = true
+            pending.forEach { s ->
+                updateSession(s.captureId) {
+                    it.copy(syncStatus = SyncStatus.UPLOADING, syncMessage = "Enviando lote...")
+                }
+            }
+            try {
+                val res = observatoryRepo.uploadBatch(cfg, pending)
+                refreshSecurityStateForCurrentHost()
+                res.fold(
+                    onSuccess = { resultsMap ->
+                        for (s in pending) {
+                            val itemRes = resultsMap[s.captureId]
+                            val dir = File(s.sessionDirPath)
+                            if (itemRes != null && itemRes.isSuccess) {
+                                val acc = itemRes.getOrThrow()
+                                SyncStateStore.write(
+                                    dir,
+                                    PersistedSyncState(
+                                        status = SyncStatus.UPLOADED.name,
+                                        captureId = acc.serverCaptureId,
+                                        server = acc.serverBaseUrl
+                                    )
+                                )
+                                updateSession(s.captureId) {
+                                    it.copy(
+                                        syncStatus = SyncStatus.UPLOADED,
+                                        serverCaptureId = acc.serverCaptureId,
+                                        syncMessage = acc.statusText
+                                    )
+                                }
+                                startPollingCaptureStatus(s.captureId, acc.serverCaptureId)
+                            } else {
+                                val errMsg = itemRes?.exceptionOrNull()?.message ?: "Erro no envio em lote"
+                                SyncStateStore.write(
+                                    dir,
+                                    PersistedSyncState(
+                                        status = SyncStatus.QUEUED.name,
+                                        server = targetServer,
+                                        lastError = errMsg
+                                    )
+                                )
+                                CaptureUploadWorker.enqueueUpload(getApplication(), s, cfg)
+                                observeUploadWorker(s.captureId, dir)
+                                updateSession(s.captureId) {
+                                    it.copy(syncStatus = SyncStatus.QUEUED, syncMessage = "Na fila: $errMsg")
+                                }
+                            }
+                        }
+                    },
+                    onFailure = { err ->
+                        val isSecurity = handleSecurityException(err) { uploadAllPendingSessions() }
+                        val nextStatus = if (isSecurity) SyncStatus.BLOCKED else SyncStatus.QUEUED
+                        for (s in pending) {
+                            val dir = File(s.sessionDirPath)
+                            SyncStateStore.write(
+                                dir,
+                                PersistedSyncState(
+                                    status = nextStatus.name,
+                                    server = targetServer,
+                                    lastError = err.message
+                                )
+                            )
+                            if (!isSecurity) {
+                                CaptureUploadWorker.enqueueUpload(getApplication(), s, cfg)
+                                observeUploadWorker(s.captureId, dir)
+                            }
+                            updateSession(s.captureId) {
+                                it.copy(syncStatus = nextStatus, syncMessage = err.message ?: "Erro no lote")
+                            }
+                        }
+                    }
+                )
+            } finally {
+                _isBatchUploading.value = false
+            }
+        }
+    }
+
+    private fun observeUploadWorker(captureId: String, sessionDir: File) {
+        val wm = WorkManager.getInstance(getApplication())
+        viewModelScope.launch {
+            wm.getWorkInfosForUniqueWorkFlow(CaptureUploadWorker.uniqueWorkName(captureId))
+                .collect { infos ->
+                    val info = infos.firstOrNull() ?: return@collect
+                    when (info.state) {
+                        WorkInfo.State.SUCCEEDED -> {
+                            val persisted = SyncStateStore.read(sessionDir)
+                            val srvId = persisted?.captureId ?: captureId
+                            updateSession(captureId) {
+                                it.copy(
+                                    syncStatus = SyncStatus.UPLOADED,
+                                    serverCaptureId = srvId,
+                                    syncMessage = "Enviado em segundo plano — aguardando plate-solve"
+                                )
+                            }
+                            startPollingCaptureStatus(captureId, srvId)
+                        }
+                        WorkInfo.State.FAILED -> {
+                            val persisted = SyncStateStore.read(sessionDir)
+                            val st = persisted?.syncStatusEnum() ?: SyncStatus.FAILED
+                            updateSession(captureId) {
+                                it.copy(syncStatus = st, syncMessage = persisted?.lastError ?: "Falha no envio")
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+        }
+    }
+
+    /** Polls GET /api/captures/{id} until COMPLETED or FAILED, updates quality metrics & compass calibration. */
+    fun startPollingCaptureStatus(localCaptureId: String, serverCaptureId: String) {
+        if (pollingJobs[localCaptureId]?.isActive == true) return
+        pollingJobs[localCaptureId] = viewModelScope.launch {
+            val cfg = _syncConfig.value
+            val maxAttempts = 180 // ~12 minutes
+            for (attempt in 0 until maxAttempts) {
+                if (!isActive) break
+                val res = observatoryRepo.fetchCaptureStatus(cfg, serverCaptureId)
+                val info = res.getOrNull()
+                if (info != null) {
+                    val statusUpper = info.status?.uppercase(Locale.US) ?: ""
+                    val session = _sessions.value.firstOrNull { it.captureId == localCaptureId } ?: break
+                    val dir = File(session.sessionDirPath)
+
+                    when (statusUpper) {
+                        "COMPLETED" -> {
+                            var calApplied = session.calibrationApplied
+                            if (!calApplied && info.solvedRaDeg != null && info.solvedDecDeg != null) {
+                                calApplied = compassCalibrationStore.recordFromPlateSolve(
+                                    captureId = serverCaptureId,
+                                    solvedRaDeg = info.solvedRaDeg,
+                                    solvedDecDeg = info.solvedDecDeg,
+                                    solvedRotationDeg = info.solvedRotationDeg,
+                                    telemetry = session.telemetry
+                                )
+                            }
+                            val qualitySummary = buildQualityBadge(info)
+                            SyncStateStore.write(
+                                dir,
+                                PersistedSyncState(
+                                    status = SyncStatus.SOLVED.name,
+                                    captureId = serverCaptureId,
+                                    server = observatoryRepo.effectiveBaseUrl(cfg),
+                                    serverInfo = PersistedServerInfo.fromModel(info),
+                                    calibrationApplied = calApplied
+                                )
+                            )
+                            updateSession(localCaptureId) {
+                                it.copy(
+                                    syncStatus = SyncStatus.SOLVED,
+                                    serverCaptureId = serverCaptureId,
+                                    serverInfo = info,
+                                    calibrationApplied = calApplied,
+                                    syncMessage = qualitySummary
+                                )
+                            }
+                            break
+                        }
+
+                        "FAILED", "ERROR" -> {
+                            val errMsg = info.errorMessage ?: "Plate-solve falhou no servidor"
+                            SyncStateStore.write(
+                                dir,
+                                PersistedSyncState(
+                                    status = SyncStatus.SOLVE_FAILED.name,
+                                    captureId = serverCaptureId,
+                                    server = observatoryRepo.effectiveBaseUrl(cfg),
+                                    lastError = errMsg,
+                                    serverInfo = PersistedServerInfo.fromModel(info)
+                                )
+                            )
+                            updateSession(localCaptureId) {
+                                it.copy(
+                                    syncStatus = SyncStatus.SOLVE_FAILED,
+                                    serverCaptureId = serverCaptureId,
+                                    serverInfo = info,
+                                    syncMessage = errMsg
+                                )
+                            }
+                            break
+                        }
+
+                        else -> {
+                            val label = statusUpper.ifBlank { "PROCESSANDO" }
+                            updateSession(localCaptureId) {
+                                it.copy(
+                                    syncStatus = SyncStatus.UPLOADED,
+                                    serverCaptureId = serverCaptureId,
+                                    serverInfo = info,
+                                    syncMessage = "Servidor: $label…"
+                                )
+                            }
+                        }
+                    }
+                }
+                delay(4000L)
+            }
+            pollingJobs.remove(localCaptureId)
+        }
+    }
+
+    private fun buildQualityBadge(info: ServerCaptureInfo): String {
+        val parts = mutableListOf("Plate-solve OK")
+        info.qualityScore?.let { parts.add(String.format(Locale.US, "Q=%.0f", it)) }
+        info.limitingMag?.let { parts.add(String.format(Locale.US, "Vlim %.1f", it)) }
+        info.fwhmArcsec?.let { parts.add(String.format(Locale.US, "FWHM %.1f\"", it)) }
+        return parts.joinToString(" • ")
+    }
+
+    fun resetCompassCalibration() {
+        compassCalibrationStore.reset()
+    }
+
+    // -------------------------------------------------------------------------
+    // Guided Capture (uncovered sky) & Automatic Mosaic Planner
+    // -------------------------------------------------------------------------
+
+    fun toggleGuidedCapture(enabled: Boolean) {
+        if (!enabled) {
+            _skyGuidance.value = SkyGuidanceState(enabled = false)
+            return
+        }
+        _skyGuidance.update { it.copy(enabled = true, error = null) }
+        refreshCoverageGrid()
+    }
+
+    fun refreshCoverageGrid() {
+        val cfg = _syncConfig.value
+        viewModelScope.launch {
+            _skyGuidance.update { it.copy(enabled = true, isLoading = true, error = null) }
+            val res = observatoryRepo.fetchCoverageGrid(cfg)
+            refreshSecurityStateForCurrentHost()
+            res.fold(
+                onSuccess = { grid ->
+                    cachedCoverageGrid = grid
+                    updateGuidanceSnapshot()
+                },
+                onFailure = { err ->
+                    handleSecurityException(err) { refreshCoverageGrid() }
+                    _skyGuidance.update {
+                        it.copy(
+                            isLoading = false,
+                            error = err.message ?: "Não foi possível obter cobertura do servidor"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun startMosaicPlan(mode: MosaicPlanMode) {
+        val caps = _capabilities.value
+        val fovH = caps?.let {
+            CelestialTelemetryCollector.computeFovDeg(it.sensorWidthMm.toDouble(), it.focalLengthMm.toDouble())
+        } ?: 45.0
+        val fovV = caps?.let {
+            CelestialTelemetryCollector.computeFovDeg(it.sensorHeightMm.toDouble(), it.focalLengthMm.toDouble())
+        } ?: 34.0
+        val plan = SkyGuidanceEngine.generateMosaicPlan(
+            mode = mode,
+            pointing = livePointing.value,
+            fovHDeg = fovH,
+            fovVDeg = fovV,
+            grid = cachedCoverageGrid
+        )
+        _mosaicPlan.value = plan
+    }
+
+    fun stopMosaicPlan() {
+        _mosaicPlan.value = MosaicPlanState()
+    }
+
+    fun toggleMosaicAutoTrigger(enabled: Boolean) {
+        _mosaicPlan.update { it.copy(autoTriggerEnabled = enabled, steadyHoldSec = 0f) }
+    }
+
+    fun skipCurrentMosaicTile() {
+        _mosaicPlan.update { plan ->
+            if (!plan.active || plan.tiles.isEmpty()) return@update plan
+            val nextIdx = (plan.currentTileIndex + 1 until plan.tiles.size).firstOrNull { !plan.tiles[it].captured }
+                ?: plan.tiles.indexOfFirst { !it.captured }.takeIf { it >= 0 }
+                ?: plan.currentTileIndex
+            plan.copy(currentTileIndex = nextIdx, steadyHoldSec = 0f)
+        }
+    }
+
+    private fun markCurrentMosaicTileCaptured(captureId: String) {
+        _mosaicPlan.update { plan ->
+            if (!plan.active) return@update plan
+            val idx = plan.currentTileIndex
+            val updatedTiles = plan.tiles.mapIndexed { i, tile ->
+                if (i == idx) tile.copy(captured = true, captureId = captureId) else tile
+            }
+            val nextIdx = (idx + 1 until updatedTiles.size).firstOrNull { !updatedTiles[it].captured }
+                ?: updatedTiles.indexOfFirst { !it.captured }
+            if (nextIdx < 0) {
+                plan.copy(tiles = updatedTiles, steadyHoldSec = 0f, autoTriggerEnabled = false)
+            } else {
+                plan.copy(tiles = updatedTiles, currentTileIndex = nextIdx, steadyHoldSec = 0f)
+            }
+        }
+    }
+
+    private fun startGuidanceAndMosaicLoop() {
+        viewModelScope.launch {
+            var tick = 0
+            while (isActive) {
+                delay(200L)
+                tick++
+
+                // Update uncovered sky guidance at ~2 Hz when active
+                if (_skyGuidance.value.enabled && cachedCoverageGrid != null && tick % 2 == 0) {
+                    updateGuidanceSnapshot()
+                }
+
+                // Mosaic auto-trigger check (5 Hz): requires pointing within tolerance & gyro steady for ~2s
+                val plan = _mosaicPlan.value
+                if (plan.active && plan.autoTriggerEnabled && !intervalometerState.value.phase.isBusy) {
+                    val tile = plan.currentTile
+                    if (tile != null && !tile.captured && lastSurfaceTexture != null) {
+                        val pointing = livePointing.value
+                        val errDeg = SkyGuidanceEngine.errorToTileDeg(pointing, tile)
+                        if (errDeg <= plan.toleranceDeg && pointing.isSteady) {
+                            val nextHold = (plan.steadyHoldSec + 0.2f).coerceAtMost(2.0f)
+                            _mosaicPlan.value = plan.copy(steadyHoldSec = nextHold)
+                            if (nextHold >= 2.0f) {
+                                _mosaicPlan.value = plan.copy(steadyHoldSec = 0f)
+                                startCaptureSequence(fromMosaicAutoTrigger = true)
+                            }
+                        } else if (plan.steadyHoldSec > 0f) {
+                            _mosaicPlan.value = plan.copy(steadyHoldSec = 0f)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateGuidanceSnapshot() {
+        val caps = _capabilities.value
+        val fovH = caps?.let {
+            CelestialTelemetryCollector.computeFovDeg(it.sensorWidthMm.toDouble(), it.focalLengthMm.toDouble())
+        } ?: 45.0
+        val fovV = caps?.let {
+            CelestialTelemetryCollector.computeFovDeg(it.sensorHeightMm.toDouble(), it.focalLengthMm.toDouble())
+        } ?: 34.0
+        _skyGuidance.value = SkyGuidanceEngine.computeGuidance(
+            grid = cachedCoverageGrid,
+            pointing = livePointing.value,
+            fovH = fovH,
+            fovV = fovV
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Local Export / Gallery / Delete / Load Sessions
+    // -------------------------------------------------------------------------
 
     fun exportSessionLocally(captureId: String) {
         val session = _sessions.value.firstOrNull { it.captureId == captureId } ?: return
@@ -466,17 +1177,14 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     fun deleteSession(captureId: String) {
         val session = _sessions.value.firstOrNull { it.captureId == captureId } ?: return
         if (session.syncStatus == SyncStatus.UPLOADING) return
+        pollingJobs.remove(captureId)?.cancel()
 
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 localExporter.deleteFromGallery(session)
-
                 val sessionDir = File(session.sessionDirPath)
                 if (sessionDir.exists()) {
                     sessionDir.deleteRecursively()
-                }
-                listOf(session.tiffPath, session.previewJpgPath, session.telemetryJsonPath).forEach { p ->
-                    runCatching { File(p).takeIf { it.exists() }?.delete() }
                 }
             }
 
@@ -485,6 +1193,16 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
             if (_selectedSessionId.value == captureId) {
                 _selectedSessionId.value = remaining.firstOrNull()?.captureId
             }
+            recomputeMatchingDarkAndDisk()
+        }
+    }
+
+    fun deleteIncompleteSession(captureId: String) {
+        val target = _incompleteSessions.value.firstOrNull { it.captureId == captureId } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            File(target.sessionDirPath).deleteRecursively()
+            loadIncompleteSessions()
+            recomputeMatchingDarkAndDisk()
         }
     }
 
@@ -507,25 +1225,48 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
                     val telFile = File(dir, "telemetry.json")
                     if (!tiff.exists() || !jpg.exists() || !telFile.exists()) return@mapNotNull null
                     runCatching {
-                        val tel = json.decodeFromString<AstroTelemetryPayload>(telFile.readText())
-                        val baseRecord = CaptureSessionRecord(
+                        val tel = TelemetryJson.reader.decodeFromString<AstroTelemetryPayload>(telFile.readText())
+                        // Do NOT auto-publish to gallery at startup — only read existing gallery marker!
+                        val galleryUri = if (localExporter.hasGalleryMarker(dir)) {
+                            localExporter.readTrackedGalleryUri(dir)?.takeIf { localExporter.isGalleryEntryPresent(it) }
+                        } else {
+                            null
+                        }
+                        val persistedSync = SyncStateStore.read(dir)
+                        val syncStatus = persistedSync?.syncStatusEnum() ?: SyncStatus.LOCAL_ONLY
+                        val srvInfo = persistedSync?.serverInfo?.toModel()
+                        val syncMsg = when (syncStatus) {
+                            SyncStatus.SOLVED -> srvInfo?.let { buildQualityBadge(it) } ?: "Plate-solve concluído"
+                            SyncStatus.UPLOADED -> "Enviado — aguardando plate-solve"
+                            SyncStatus.QUEUED -> persistedSync?.lastError ?: "Na fila de envio"
+                            SyncStatus.FAILED, SyncStatus.SOLVE_FAILED, SyncStatus.BLOCKED -> persistedSync?.lastError
+                            else -> null
+                        }
+                        val starCount = tel.stackInfo.starCount
+                        val fwhm = tel.stackInfo.fwhmPx
+                        val qWarn = when {
+                            starCount != null && starCount < 5 -> "Poucas estrelas ($starCount) — verifique nuvens/exposição."
+                            fwhm != null && fwhm > 6.5 -> String.format(Locale.US, "FWHM alto (%.1f px) — verifique o foco.", fwhm)
+                            else -> null
+                        }
+                        CaptureSessionRecord(
                             captureId = tel.captureId,
                             sessionDirPath = dir.absolutePath,
                             tiffPath = tiff.absolutePath,
                             previewJpgPath = jpg.absolutePath,
                             telemetryJsonPath = telFile.absolutePath,
                             telemetry = tel,
-                            alignedFrames = tel.stackInfo.frameCount,
-                            skippedFrames = 0,
-                            previewVersion = jpg.lastModified()
+                            alignedFrames = tel.stackInfo.framesAligned ?: tel.stackInfo.frameCount,
+                            skippedFrames = tel.stackInfo.framesSkipped ?: 0,
+                            syncStatus = syncStatus,
+                            syncMessage = syncMsg,
+                            galleryUri = galleryUri,
+                            previewVersion = jpg.lastModified(),
+                            serverCaptureId = persistedSync?.captureId,
+                            serverInfo = srvInfo,
+                            qualityWarning = qWarn,
+                            calibrationApplied = persistedSync?.calibrationApplied == true
                         )
-                        val galleryUri = if (localExporter.hasGalleryMarker(dir)) {
-                            val tracked = localExporter.readTrackedGalleryUri(dir)
-                            tracked?.takeIf { localExporter.isGalleryEntryPresent(it) }
-                        } else {
-                            localExporter.publishToGallery(baseRecord).getOrNull()
-                        }
-                        baseRecord.copy(galleryUri = galleryUri)
                     }.getOrNull()
                 } ?: emptyList()
 
@@ -533,12 +1274,51 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
             if (_selectedSessionId.value == null) {
                 _selectedSessionId.value = loaded.firstOrNull()?.captureId
             }
+
+            // Resume status polling for any already-uploaded captures
+            loaded.filter { it.syncStatus == SyncStatus.UPLOADED }.forEach { s ->
+                startPollingCaptureStatus(s.captureId, s.serverCaptureId ?: s.captureId)
+            }
+
+            loadIncompleteSessions()
+        }
+    }
+
+    private fun loadIncompleteSessions() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val root = File(getApplication<Application>().filesDir, "sessions")
+            if (!root.exists()) {
+                _incompleteSessions.value = emptyList()
+                return@launch
+            }
+            val list = root.listFiles()
+                ?.filter { it.isDirectory }
+                ?.mapNotNull { dir ->
+                    val tiff = File(dir, "stacked_linear.tiff")
+                    val rawDir = File(dir, "raw")
+                    if (tiff.exists() || !rawDir.exists()) return@mapNotNull null
+                    val rawCount = rawDir.listFiles { f -> f.name.endsWith(".raw16") }?.size ?: 0
+                    if (rawCount <= 0) return@mapNotNull null
+                    val marker = File(dir, "incomplete.txt")
+                    val reason = runCatching {
+                        if (marker.exists()) marker.readText().substringAfter('|', "Sessão interrompida")
+                        else "RAWs preservados"
+                    }.getOrDefault("RAWs preservados")
+                    IncompleteSessionInfo(
+                        captureId = dir.name,
+                        sessionDirPath = dir.absolutePath,
+                        frameCount = rawCount,
+                        reason = reason
+                    )
+                } ?: emptyList()
+            _incompleteSessions.value = list
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        pollingJobs.values.forEach { it.cancel() }
         stopSensors()
-        cameraController.close()
+        cameraController.close("ViewModel encerrado")
     }
 }

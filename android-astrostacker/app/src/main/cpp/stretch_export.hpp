@@ -19,7 +19,7 @@ bool exportLinearTiff16(const cv::Mat& linearBgr32f, const std::string& tiffPath
 
 /**
  * Renders a calibrated linear CV_32FC3 BGR image into a display JPEG using either:
- *   - Clean photographic filmic curve + sRGB gamma (for well-exposed/Moon/daylight or NATURAL mode)
+ *   - Clean photographic filmic curve + sRGB gamma (for well-exposed/twilight/daylight or NATURAL mode)
  *   - Smooth gradient neutralization + noise-floor-capped Lupton (2004) color-preserving Asinh
  *     stretch + luminance-masked shadow chroma denoise (for dark astro skies).
  *

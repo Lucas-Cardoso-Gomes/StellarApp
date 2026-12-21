@@ -32,6 +32,14 @@ _XMP_ISO_RE = re.compile(
     r"""exif:ISOSpeedRatings[^>]*>(?:\s*<rdf:Seq>\s*<rdf:li>)?\s*(\d+)""",
     re.IGNORECASE,
 )
+_XMP_FL35_RE = re.compile(
+    r"""exif:FocalLengthIn35mmFilm\s*(?:=\s*["']([^"']+)["']|>\s*([^<\s]+)\s*<)""",
+    re.IGNORECASE,
+)
+_XMP_FL_RE = re.compile(
+    r"""exif:FocalLength\s*(?:=\s*["']([^"']+)["']|>\s*([^<\s]+)\s*<)""",
+    re.IGNORECASE,
+)
 _TEXT_EXPOSURE_RE = re.compile(
     r"""\b(?:EXPTIME|EXPOSURE|ExposureTime)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?(?:\s*/\s*[0-9]+(?:\.[0-9]+)?)?)""",
     re.IGNORECASE,
@@ -147,6 +155,8 @@ def extract_image_metadata(image_path: str | Path) -> Dict[str, Any]:
         "exposure_source": None,
         "iso": None,
         "device_model": None,
+        "focal_length_mm": None,
+        "focal_length_35mm_equiv": None,
     }
     if not path.exists():
         return result
@@ -157,6 +167,8 @@ def extract_image_metadata(image_path: str | Path) -> Dict[str, Any]:
     iso: Optional[int] = None
     make: Optional[str] = None
     model: Optional[str] = None
+    focal_length_mm: Optional[float] = None
+    focal_length_35mm_equiv: Optional[float] = None
     xmp_chunks: list[str] = []
     text_chunks: list[str] = []
 
@@ -193,6 +205,16 @@ def extract_image_metadata(image_path: str | Path) -> Dict[str, Any]:
                 )
                 iso = _to_iso(raw_iso)
 
+                raw_fl = sub.get(37386) if 37386 in sub else exif.get(37386)
+                v_fl = _to_float(raw_fl)
+                if v_fl is not None and 0.5 <= v_fl <= 10000.0:
+                    focal_length_mm = float(v_fl)
+
+                raw_fl35 = sub.get(41989) if 41989 in sub else exif.get(41989)
+                v_fl35 = _to_float(raw_fl35)
+                if v_fl35 is not None and 4.0 <= v_fl35 <= 10000.0:
+                    focal_length_35mm_equiv = float(v_fl35)
+
             for key, val in (im.info or {}).items():
                 lk = str(key).lower()
                 if lk in ("xmp", "xml:com.adobe.xmp"):
@@ -226,6 +248,14 @@ def extract_image_metadata(image_path: str | Path) -> Dict[str, Any]:
                             shutter_apex = tv
                     if iso is None:
                         iso = _to_iso(ev.get("ISOSpeedRatings") or ev.get(34855) or ev.get("ISOSpeed"))
+                    if focal_length_mm is None:
+                        v_fl = _to_float(ev.get("FocalLength") or ev.get(37386))
+                        if v_fl is not None and 0.5 <= v_fl <= 10000.0:
+                            focal_length_mm = float(v_fl)
+                    if focal_length_35mm_equiv is None:
+                        v_fl35 = _to_float(ev.get("FocalLengthIn35mmFilm") or ev.get(41989))
+                        if v_fl35 is not None and 4.0 <= v_fl35 <= 10000.0:
+                            focal_length_35mm_equiv = float(v_fl35)
                 if "XMP" in tags and not xmp_chunks:
                     xv = tags["XMP"].value
                     xmp_chunks.append(xv.decode("utf-8", "ignore") if isinstance(xv, (bytes, bytearray)) else str(xv))
@@ -253,6 +283,18 @@ def extract_image_metadata(image_path: str | Path) -> Dict[str, Any]:
             m_iso = _XMP_ISO_RE.search(xmp_all)
             if m_iso:
                 iso = _to_iso(m_iso.group(1))
+        if focal_length_35mm_equiv is None:
+            m_fl35 = _XMP_FL35_RE.search(xmp_all)
+            if m_fl35:
+                v_fl35 = _to_float(m_fl35.group(1) or m_fl35.group(2))
+                if v_fl35 is not None and 4.0 <= v_fl35 <= 10000.0:
+                    focal_length_35mm_equiv = float(v_fl35)
+        if focal_length_mm is None:
+            m_fl = _XMP_FL_RE.search(xmp_all)
+            if m_fl:
+                v_fl = _to_float(m_fl.group(1) or m_fl.group(2))
+                if v_fl is not None and 0.5 <= v_fl <= 10000.0:
+                    focal_length_mm = float(v_fl)
 
     if exposure_sec is None and text_chunks:
         for txt in text_chunks:
@@ -269,4 +311,6 @@ def extract_image_metadata(image_path: str | Path) -> Dict[str, Any]:
         result["exposure_source"] = exposure_source or "EXIF"
     result["iso"] = iso
     result["device_model"] = _format_device(make, model)
+    result["focal_length_mm"] = round(focal_length_mm, 3) if focal_length_mm is not None else None
+    result["focal_length_35mm_equiv"] = round(focal_length_35mm_equiv, 2) if focal_length_35mm_equiv is not None else None
     return result

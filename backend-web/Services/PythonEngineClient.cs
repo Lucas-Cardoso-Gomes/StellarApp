@@ -1,23 +1,39 @@
+using System.Globalization;
 using System.Net.Http.Json;
 using System.Text.Json;
 using AstroObservatory.Models;
 
 namespace AstroObservatory.Services;
 
+public sealed record ProxyJsonResponse(int StatusCode, string Body, string ContentType);
+
 public class PythonEngineClient
 {
     public const string ExpectedServiceId = "astro-observatory-engine";
+    public const string FastClientName = "PythonEngineFast";
+    public const string LongClientName = "PythonEngineLong";
 
-    private readonly HttpClient _http;
+    private readonly IHttpClientFactory _httpFactory;
+    private readonly VersionTracker _versions;
     private readonly ILogger<PythonEngineClient> _logger;
+    private readonly string _baseUrl;
 
-    public PythonEngineClient(HttpClient http, ILogger<PythonEngineClient> logger)
+    public PythonEngineClient(
+        IHttpClientFactory httpFactory,
+        VersionTracker versions,
+        ILogger<PythonEngineClient> logger)
     {
-        _http = http;
+        _httpFactory = httpFactory;
+        _versions = versions;
         _logger = logger;
+        var client = _httpFactory.CreateClient(FastClientName);
+        _baseUrl = client.BaseAddress?.ToString().TrimEnd('/') ?? "http://127.0.0.1:8011";
     }
 
-    public string BaseUrl => _http.BaseAddress?.ToString().TrimEnd('/') ?? "http://127.0.0.1:8011";
+    public string BaseUrl => _baseUrl;
+
+    private HttpClient FastHttp => _httpFactory.CreateClient(FastClientName);
+    private HttpClient LongHttp => _httpFactory.CreateClient(LongClientName);
 
     private static HardwareStatusDto? ParseHardwareStatus(JsonElement el)
     {
@@ -90,26 +106,19 @@ public class PythonEngineClient
         };
     }
 
-    public async Task<bool> IsHealthyAsync(CancellationToken ct = default)
-    {
-        var (online, _, _, _) = await GetEngineStatusAsync(ct);
-        return online;
-    }
-
-    public async Task<(bool Online, bool Busy, string? ActiveJob, int QueueSize)> GetEngineStatusAsync(CancellationToken ct = default)
-    {
-        var (online, busy, activeJob, queueSize, _, _) = await GetEngineStatusWithHardwareAsync(ct);
-        return (online, busy, activeJob, queueSize);
-    }
-
-    public async Task<(bool Online, bool Busy, string? ActiveJob, int QueueSize, HardwareStatusDto? Hardware, ReprocessStatusDto? ReprocessStatus)> GetEngineStatusWithHardwareAsync(CancellationToken ct = default)
+    /// <summary>Short-timeout (3s) health & status query to the Python engine.</summary>
+    public async Task<(bool Online, bool Busy, string? ActiveJob, int QueueSize, HardwareStatusDto? Hardware, ReprocessStatusDto? ReprocessStatus)>
+        GetEngineStatusWithHardwareAsync(CancellationToken ct = default)
     {
         try
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
-            using var resp = await _http.GetAsync("/health", timeoutCts.Token);
-            if (!resp.IsSuccessStatusCode) return (false, false, null, 0, null, null);
+            using var resp = await FastHttp.GetAsync("/health", ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                _versions.UpdateEngineStatus(false, false);
+                return (false, false, null, 0, null, null);
+            }
+
             var raw = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(raw);
             var root = doc.RootElement;
@@ -120,8 +129,10 @@ public class PythonEngineClient
                 _logger.LogWarning(
                     "Unexpected service responding on {BaseUrl}/health (expected {ExpectedServiceId})",
                     BaseUrl, ExpectedServiceId);
+                _versions.UpdateEngineStatus(false, false);
                 return (false, false, null, 0, null, null);
             }
+
             var activeJob = root.TryGetProperty("active_job", out var aj) && aj.ValueKind == JsonValueKind.String
                 ? aj.GetString()
                 : null;
@@ -134,10 +145,14 @@ public class PythonEngineClient
             ReprocessStatusDto? rep = root.TryGetProperty("reprocess_status", out var repProp)
                 ? ParseReprocessStatus(repProp)
                 : null;
-            return (true, !string.IsNullOrEmpty(activeJob) || queueSize > 0, activeJob, queueSize, hw, rep);
+
+            bool busy = !string.IsNullOrEmpty(activeJob) || queueSize > 0;
+            _versions.UpdateEngineStatus(true, busy);
+            return (true, busy, activeJob, queueSize, hw, rep);
         }
         catch
         {
+            _versions.UpdateEngineStatus(false, false);
             return (false, false, null, 0, null, null);
         }
     }
@@ -146,7 +161,7 @@ public class PythonEngineClient
     {
         try
         {
-            using var resp = await _http.GetAsync("/hardware/status", ct);
+            using var resp = await FastHttp.GetAsync("/hardware/status", ct);
             if (!resp.IsSuccessStatusCode) return null;
             var raw = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(raw);
@@ -163,9 +178,11 @@ public class PythonEngineClient
     {
         try
         {
-            using var resp = await _http.PutAsJsonAsync("/hardware/mode", new { mode }, ct);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(15));
+            using var resp = await LongHttp.PutAsJsonAsync("/hardware/mode", new { mode }, cts.Token);
             if (!resp.IsSuccessStatusCode) return null;
-            var raw = await resp.Content.ReadAsStringAsync(ct);
+            var raw = await resp.Content.ReadAsStringAsync(cts.Token);
             using var doc = JsonDocument.Parse(raw);
             return ParseHardwareStatus(doc.RootElement);
         }
@@ -180,7 +197,7 @@ public class PythonEngineClient
     {
         try
         {
-            using var resp = await _http.GetAsync("/captures/pixel-hashes", ct);
+            using var resp = await LongHttp.GetAsync("/captures/pixel-hashes", ct);
             if (!resp.IsSuccessStatusCode) return null;
             var raw = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(raw);
@@ -208,7 +225,7 @@ public class PythonEngineClient
     {
         try
         {
-            using var resp = await _http.GetAsync("/captures/overlaps", ct);
+            using var resp = await LongHttp.GetAsync("/captures/overlaps", ct);
             if (!resp.IsSuccessStatusCode) return null;
             var raw = await resp.Content.ReadAsStringAsync(ct);
             return JsonSerializer.Deserialize<JsonElement>(raw);
@@ -224,8 +241,15 @@ public class PythonEngineClient
     {
         try
         {
-            using var resp = await _http.PostAsync($"/process/{Uri.EscapeDataString(captureId)}", null, ct);
-            return resp.IsSuccessStatusCode;
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
+            using var resp = await LongHttp.PostAsync($"/process/{Uri.EscapeDataString(captureId)}", null, cts.Token);
+            if (resp.IsSuccessStatusCode)
+            {
+                _versions.UpdateEngineStatus(true, true);
+                return true;
+            }
+            return false;
         }
         catch (Exception ex)
         {
@@ -234,19 +258,16 @@ public class PythonEngineClient
         }
     }
 
-    public async Task<bool> TriggerMosaicReprocessAsync(CancellationToken ct = default)
-    {
-        var (ok, _, _, _, _) = await TriggerMosaicReprocessDetailedAsync(ct);
-        return ok;
-    }
-
-    public async Task<(bool Ok, int JobId, int QueueSize, int RecoveredPending, ReprocessStatusDto? ReprocessStatus)> TriggerMosaicReprocessDetailedAsync(CancellationToken ct = default)
+    public async Task<(bool Ok, int JobId, int QueueSize, int RecoveredPending, ReprocessStatusDto? ReprocessStatus)>
+        TriggerMosaicReprocessDetailedAsync(CancellationToken ct = default)
     {
         try
         {
-            using var resp = await _http.PostAsync("/mosaic/reprocess", null, ct);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(15));
+            using var resp = await LongHttp.PostAsync("/mosaic/reprocess", null, cts.Token);
             if (!resp.IsSuccessStatusCode) return (false, 0, 0, 0, null);
-            var raw = await resp.Content.ReadAsStringAsync(ct);
+            var raw = await resp.Content.ReadAsStringAsync(cts.Token);
             using var doc = JsonDocument.Parse(raw);
             var root = doc.RootElement;
             int jobId = root.TryGetProperty("job_id", out var jp) && jp.TryGetInt32(out var jv) ? jv : 0;
@@ -255,6 +276,7 @@ public class PythonEngineClient
             ReprocessStatusDto? rep = root.TryGetProperty("reprocess_status", out var rsp)
                 ? ParseReprocessStatus(rsp)
                 : null;
+            _versions.UpdateEngineStatus(true, true);
             return (true, jobId, queueSize, recovered, rep);
         }
         catch (Exception ex)
@@ -264,26 +286,19 @@ public class PythonEngineClient
         }
     }
 
-    public async Task<bool> RetryFailedCapturesAsync(CancellationToken ct = default)
-    {
-        try
-        {
-            using var resp = await _http.PostAsync("/captures/retry-failed", null, ct);
-            return resp.IsSuccessStatusCode;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to trigger retry-failed on Python engine");
-            return false;
-        }
-    }
-
     public async Task<bool> ProcessPendingCapturesAsync(CancellationToken ct = default)
     {
         try
         {
-            using var resp = await _http.PostAsync("/captures/process-pending", null, ct);
-            return resp.IsSuccessStatusCode;
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
+            using var resp = await LongHttp.PostAsync("/captures/process-pending", null, cts.Token);
+            if (resp.IsSuccessStatusCode)
+            {
+                _versions.UpdateEngineStatus(true, true);
+                return true;
+            }
+            return false;
         }
         catch (Exception ex)
         {
@@ -292,35 +307,85 @@ public class PythonEngineClient
         }
     }
 
-    public async Task<bool> EnqueuePlanetaryCaptureAsync(
-        string captureId,
-        string bodyId,
-        string filePath,
-        string? capturedAtUtc,
-        string? telescopeOptics,
-        double? observerLat = null,
-        double? observerLon = null,
-        CancellationToken ct = default)
+    // ---- Contract §4 proxy calls ----
+
+    public async Task<ProxyJsonResponse?> GetAnnotationsAsync(string captureId, double magLimit, CancellationToken ct = default)
+    {
+        var url = $"/captures/{Uri.EscapeDataString(captureId)}/annotations?mag_limit={magLimit.ToString("0.##", CultureInfo.InvariantCulture)}";
+        return await ProxyGetAsync(LongHttp, url, ct);
+    }
+
+    public async Task<(int StatusCode, string? Path, string? ErrorBody)> RequestFitsExportAsync(string captureId, CancellationToken ct = default)
     {
         try
         {
-            var payload = new
+            using var resp = await LongHttp.GetAsync($"/captures/{Uri.EscapeDataString(captureId)}/fits", ct);
+            var raw = await resp.Content.ReadAsStringAsync(ct);
+            if (!resp.IsSuccessStatusCode)
             {
-                capture_id = captureId,
-                body_id = bodyId,
-                file_path = filePath,
-                captured_at_utc = capturedAtUtc,
-                telescope_optics = telescopeOptics,
-                observer_lat = observerLat,
-                observer_lon = observerLon
-            };
-            using var resp = await _http.PostAsJsonAsync("/api/planetary/process", payload, ct);
-            return resp.IsSuccessStatusCode;
+                return ((int)resp.StatusCode, null, raw);
+            }
+
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String)
+            {
+                return ((int)resp.StatusCode, p.GetString(), null);
+            }
+            return (StatusCodes.Status502BadGateway, null, null);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to enqueue planetary capture {CaptureId} ({BodyId}) to Python engine", captureId, bodyId);
-            return false;
+            _logger.LogWarning(ex, "Failed to request FITS export for capture {CaptureId}", captureId);
+            return (StatusCodes.Status503ServiceUnavailable, null, null);
+        }
+    }
+
+    public async Task<ProxyJsonResponse?> GetTransientsAsync(string idA, string idB, CancellationToken ct = default)
+    {
+        var url = $"/transients?a={Uri.EscapeDataString(idA)}&b={Uri.EscapeDataString(idB)}";
+        return await ProxyGetAsync(LongHttp, url, ct);
+    }
+
+    public async Task<ProxyJsonResponse?> TriggerHipsExportAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(15));
+            using var resp = await LongHttp.PostAsync("/mosaic/export-hips", null, cts.Token);
+            var body = await resp.Content.ReadAsStringAsync(cts.Token);
+            var contentType = resp.Content.Headers.ContentType?.ToString() ?? "application/json; charset=utf-8";
+            if (resp.IsSuccessStatusCode)
+            {
+                _versions.UpdateEngineStatus(true, true);
+            }
+            return new ProxyJsonResponse((int)resp.StatusCode, body, contentType);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to trigger HiPS export on Python engine");
+            return null;
+        }
+    }
+
+    public async Task<ProxyJsonResponse?> GetHipsExportStatusAsync(CancellationToken ct = default)
+    {
+        return await ProxyGetAsync(FastHttp, "/mosaic/export-hips/status", ct);
+    }
+
+    private async Task<ProxyJsonResponse?> ProxyGetAsync(HttpClient client, string relativeUrl, CancellationToken ct)
+    {
+        try
+        {
+            using var resp = await client.GetAsync(relativeUrl, ct);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            var contentType = resp.Content.Headers.ContentType?.ToString() ?? "application/json; charset=utf-8";
+            return new ProxyJsonResponse((int)resp.StatusCode, body, contentType);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to proxy GET {Url} to Python engine", relativeUrl);
+            return null;
         }
     }
 }

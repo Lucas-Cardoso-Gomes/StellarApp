@@ -6,13 +6,16 @@ namespace AstroObservatory.Services;
 public class PendingCaptureRecoveryService : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly VersionTracker _versions;
     private readonly ILogger<PendingCaptureRecoveryService> _logger;
 
     public PendingCaptureRecoveryService(
         IServiceScopeFactory scopeFactory,
+        VersionTracker versions,
         ILogger<PendingCaptureRecoveryService> logger)
     {
         _scopeFactory = scopeFactory;
+        _versions = versions;
         _logger = logger;
     }
 
@@ -40,11 +43,11 @@ public class PendingCaptureRecoveryService : BackgroundService
                       || c.Status == "GENERATING_TILES",
                     stoppingToken);
 
-                if (hasUnfinished)
+                if (hasUnfinished || _versions.EngineBusy)
                 {
                     var pyClient = scope.ServiceProvider.GetRequiredService<PythonEngineClient>();
-                    var (online, busy, _, _) = await pyClient.GetEngineStatusAsync(stoppingToken);
-                    if (online && !busy)
+                    var (online, busy, _, _, _, _) = await pyClient.GetEngineStatusWithHardwareAsync(stoppingToken);
+                    if (hasUnfinished && online && !busy)
                     {
                         var ok = await pyClient.ProcessPendingCapturesAsync(stoppingToken);
                         if (ok)

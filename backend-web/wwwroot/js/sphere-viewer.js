@@ -146,6 +146,7 @@
       this.onCursorMove = opts.onCursorMove || null;
       this.onClickSky = opts.onClickSky || null;
       this.onViewChange = opts.onViewChange || null;
+      this.onRenderOverlays = opts.onRenderOverlays || null;
       this.getOverlayData = opts.getOverlayData || (() => ({}));
 
       // Camera state
@@ -158,12 +159,15 @@
 
       // Mosaic tile tracking
       this.mosaicVersion = 0;
+      this.tileVersionQuery = "";
       this.cacheEpoch = 0;
       this.activeChunkSet = null; // Set<"cx,cy"> or null before first load
       this.tileCache = new Map(); // key -> { tex, state, lastUsed }
       this.loadQueue = [];
       this.inFlight = 0;
       this.frameCounter = 0;
+      this.contextLost = false;
+      this.dpr = 1;
 
       // Interaction & animation state
       this.dragging = false;
@@ -304,8 +308,9 @@
       if (!force && ver === this.mosaicVersion && this.tileCache.size > 0) return;
       this.mosaicVersion = ver;
       this.cacheEpoch++;
+      this.tileVersionQuery = force ? `${ver}_${this.cacheEpoch}` : String(ver);
       this.loadQueue = [];
-      if (this.gl) {
+      if (this.gl && !this.contextLost) {
         for (const entry of this.tileCache.values()) {
           if (entry.tex) {
             try {
@@ -331,6 +336,11 @@
     }
 
     flyTo(raDeg, decDeg, skyFovDeg, durationMs = 520) {
+      if (window.SkyUtil?.prefersReducedMotion?.() || durationMs <= 0) {
+        this.setView(raDeg, decDeg, skyFovDeg);
+        if (this.onViewChange) this.onViewChange(this.getViewState());
+        return;
+      }
       const startRa = this.raDeg;
       const targetRa = normRaDeg(raDeg);
       let deltaRa = ((targetRa - startRa + 540.0) % 360.0) - 180.0;
@@ -415,13 +425,22 @@
         this.glCanvas.width = cw;
         this.glCanvas.height = ch;
       }
-      if (this.overlayCanvas.width !== w || this.overlayCanvas.height !== h) {
-        this.overlayCanvas.width = w;
-        this.overlayCanvas.height = h;
+      if (this.overlayCanvas.width !== cw || this.overlayCanvas.height !== ch) {
+        this.overlayCanvas.width = cw;
+        this.overlayCanvas.height = ch;
+        this.overlayCanvas.style.width = `${w}px`;
+        this.overlayCanvas.style.height = `${h}px`;
       }
+      this.dpr = dpr;
       this.cssWidth = w;
       this.cssHeight = h;
       this.requestRender();
+    }
+
+    renderNowForExport() {
+      const cam = this._getCameraBasis();
+      this._renderWebGL(cam);
+      this._renderOverlays(cam);
     }
 
     _getCameraBasis() {
@@ -623,7 +642,7 @@
     }
 
     _pumpTileLoads() {
-      if (!this.gl) return;
+      if (!this.gl || this.contextLost) return;
       while (this.inFlight < MAX_CONCURRENT_LOADS && this.loadQueue.length > 0) {
         const entry = this.loadQueue.shift();
         if (!entry || entry.state !== "queued") continue;
@@ -634,15 +653,18 @@
         this.inFlight++;
         const verAtStart = this.mosaicVersion;
         const epochAtStart = this.cacheEpoch;
+        const qVer = this.tileVersionQuery || (verAtStart ? String(verAtStart) : "");
         const img = new Image();
         img.crossOrigin = "anonymous";
+        img.decoding = "async";
         img.onload = () => {
           this.inFlight = Math.max(0, this.inFlight - 1);
           if (
             verAtStart !== this.mosaicVersion ||
             epochAtStart !== this.cacheEpoch ||
             this.tileCache.get(entry.key) !== entry ||
-            !this.gl
+            !this.gl ||
+            this.contextLost
           ) {
             this._pumpTileLoads();
             return;
@@ -666,7 +688,8 @@
           entry.state = "error";
           this._pumpTileLoads();
         };
-        img.src = `/mosaic_tiles/sky_mosaic_files/${entry.level}/${entry.tx}_${entry.ty}.jpg?v=${verAtStart}_${epochAtStart}`;
+        const suffix = qVer ? `?v=${encodeURIComponent(qVer)}` : "";
+        img.src = `/mosaic_tiles/sky_mosaic_files/${entry.level}/${entry.tx}_${entry.ty}.jpg${suffix}`;
       }
     }
 
@@ -692,7 +715,7 @@
 
     _renderWebGL(cam) {
       const gl = this.gl;
-      if (!gl) return;
+      if (!gl || this.contextLost) return;
 
       gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height);
       if (this.nightMode) {
@@ -806,7 +829,21 @@
       const ctx = this.overlayCtx;
       const w = cam.w;
       const h = cam.h;
+      const dpr = this.dpr || 1;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
+
+      const proj = {
+        w,
+        h,
+        fovDeg: this.getApproxSkyFovDeg(),
+        mode: "sphere",
+        subMode: this.subMode,
+        wrapsRa: false,
+        nightMode: this.nightMode,
+        project: (ra, dec) => this.projectRaDec(ra, dec, cam),
+        unproject: (sx, sy) => this.screenToRaDec(sx, sy),
+      };
 
       // Software fallback base disc if WebGL is unavailable
       const globeRadiusPx = cam.isGlobe
@@ -867,6 +904,10 @@
       const constColor = this.nightMode ? "rgba(255, 75, 75, 0.48)" : "rgba(129, 140, 248, 0.52)";
       const dsoColor = this.nightMode ? "rgba(255, 95, 95, 0.88)" : "rgba(250, 204, 21, 0.88)";
       const footColor = this.nightMode ? "rgba(255, 55, 55, 0.78)" : "rgba(56, 189, 248, 0.80)";
+
+      if (this.onRenderOverlays) {
+        this.onRenderOverlays(ctx, proj, "under");
+      }
 
       // 1. Spherical RA/Dec Grid
       if (showGrid) {
@@ -1098,6 +1139,10 @@
         ctx.setLineDash([]);
         ctx.restore();
       }
+
+      if (this.onRenderOverlays) {
+        this.onRenderOverlays(ctx, proj, "over");
+      }
     }
 
     _tick() {
@@ -1237,7 +1282,23 @@
         { passive: false }
       );
 
-      // Touch drag + pinch zoom
+      // Touch drag + pinch zoom + tap-to-inspect
+      el.addEventListener("webglcontextlost", (e) => {
+        e.preventDefault();
+        this.contextLost = true;
+        this.loadQueue = [];
+        this.tileCache.clear();
+        this.gl = null;
+      });
+      el.addEventListener("webglcontextrestored", () => {
+        this.contextLost = false;
+        this.cacheEpoch++;
+        this.tileCache.clear();
+        this._initWebGL();
+        this.resize();
+        this.requestRender();
+      });
+
       el.addEventListener(
         "touchstart",
         (e) => {
@@ -1252,6 +1313,7 @@
             this.downPtrY = this.lastPtrY;
           } else if (e.touches.length === 2) {
             this.dragging = false;
+            this.dragMoved = true;
             this.pinchStartDist = Math.hypot(
               e.touches[1].clientX - e.touches[0].clientX,
               e.touches[1].clientY - e.touches[0].clientY
@@ -1272,7 +1334,9 @@
             const dy = e.touches[0].clientY - this.lastPtrY;
             this.lastPtrX = e.touches[0].clientX;
             this.lastPtrY = e.touches[0].clientY;
-            this.dragMoved = true;
+            if (Math.hypot(e.touches[0].clientX - this.downPtrX, e.touches[0].clientY - this.downPtrY) > 8) {
+              this.dragMoved = true;
+            }
             this._applyDragDelta(dx, dy);
           } else if (e.touches.length === 2 && this.pinchStartDist) {
             e.preventDefault();
@@ -1287,9 +1351,20 @@
         { passive: false }
       );
 
-      el.addEventListener("touchend", () => {
+      el.addEventListener("touchend", (e) => {
+        const wasTap = this.dragging && !this.dragMoved && e.changedTouches && e.changedTouches.length === 1;
         this.dragging = false;
         this.pinchStartDist = null;
+        if (wasTap && this.onClickSky) {
+          const t = e.changedTouches[0];
+          const rect = el.getBoundingClientRect();
+          const sky = this.screenToRaDec(t.clientX - rect.left, t.clientY - rect.top);
+          if (sky) {
+            this.onClickSky(sky, { shiftKey: false, ctrlKey: false });
+          }
+        } else if (this.onViewChange) {
+          this.onViewChange(this.getViewState());
+        }
       });
 
       window.addEventListener("resize", () => {

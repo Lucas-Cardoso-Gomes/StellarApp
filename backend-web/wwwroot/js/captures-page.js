@@ -291,6 +291,7 @@
       this.onOpenLightbox = typeof options.onOpenLightbox === "function" ? options.onOpenLightbox : () => {};
       this.onOpenLayerConfig = typeof options.onOpenLayerConfig === "function" ? options.onOpenLayerConfig : () => {};
       this.onOpenDuplicates = typeof options.onOpenDuplicates === "function" ? options.onOpenDuplicates : () => {};
+      this.onOpenOverlapsComparator = typeof options.onOpenOverlapsComparator === "function" ? options.onOpenOverlapsComparator : () => {};
       this.onOpenUploadModal = typeof options.onOpenUploadModal === "function" ? options.onOpenUploadModal : () => {};
       this.onOpenBatchModal = typeof options.onOpenBatchModal === "function" ? options.onOpenBatchModal : () => {};
       this.onDeleteCapture = typeof options.onDeleteCapture === "function" ? options.onDeleteCapture : async () => {};
@@ -316,6 +317,12 @@
       this.confirmDeleteTimers = new Map();
       this.expandedWcsIds = new Set();
       this._fieldMatchCache = new Map();
+      this._nodeCache = new Map();
+      this._lastRenderedViewMode = null;
+      this._dirty = true;
+      this.pageSize = 36;
+      this.currentPage = 1;
+      this.showAll = false;
       this.isRefreshing = false;
       this.isRetrying = false;
       this._mounted = false;
@@ -324,13 +331,14 @@
 
       if (this.containerEl) {
         this._mountSkeleton();
-        this._renderAll();
       }
     }
 
     setActive(isActive) {
-      this.isActive = Boolean(isActive);
-      if (this.isActive && this._mounted) {
+      const next = Boolean(isActive);
+      this.isActive = next;
+      if (this.isActive && this._mounted && this._dirty) {
+        this._dirty = false;
         this._renderAll();
       }
     }
@@ -379,7 +387,11 @@
       if (!this.containerEl) return;
       if (!this._mounted) this._mountSkeleton();
 
+      this._dirty = true;
+      if (!this.isActive) return;
+
       const prevScrollTop = this.containerEl.scrollTop;
+      this._dirty = false;
       this._renderAll();
       if (this.containerEl.scrollTop !== prevScrollTop) {
         this.containerEl.scrollTop = prevScrollTop;
@@ -594,6 +606,7 @@
 
       this._refs.searchInput.addEventListener("input", (evt) => {
         this.searchQuery = evt.target.value || "";
+        this.currentPage = 1;
         this._syncSearchClearButton();
         this._renderResultsOnly();
       });
@@ -605,6 +618,7 @@
 
       this._refs.sortSelect.addEventListener("change", (evt) => {
         this.sortBy = evt.target.value || "captured";
+        this.currentPage = 1;
         this._renderResultsOnly();
       });
 
@@ -625,6 +639,7 @@
 
     _applySearchFilter(text) {
       this.searchQuery = text || "";
+      this.currentPage = 1;
       if (this._refs.searchInput) {
         this._refs.searchInput.value = this.searchQuery;
       }
@@ -737,6 +752,38 @@
           headerActions.appendChild(retryBtn);
         }
       }
+
+      const cmpOverlapsBtn = document.createElement("button");
+      cmpOverlapsBtn.type = "button";
+      cmpOverlapsBtn.className = "cp-btn";
+      cmpOverlapsBtn.title = "Comparar qualquer par sobreposto (Cortina / Blink / Transientes)";
+      cmpOverlapsBtn.textContent = "⇄ Comparar Sobreposições";
+      cmpOverlapsBtn.addEventListener("click", () => this.onOpenOverlapsComparator());
+      headerActions.appendChild(cmpOverlapsBtn);
+
+      const csvLink = document.createElement("a");
+      csvLink.className = "cp-btn";
+      csvLink.href = "/api/export/captures.csv";
+      csvLink.download = "capturas.csv";
+      csvLink.title = "Exportar tabela de capturas em CSV";
+      csvLink.textContent = "⬇ CSV";
+      headerActions.appendChild(csvLink);
+
+      const jsonLink = document.createElement("a");
+      jsonLink.className = "cp-btn";
+      jsonLink.href = "/api/export/captures.json";
+      jsonLink.download = "capturas.json";
+      jsonLink.title = "Exportar capturas em JSON";
+      jsonLink.textContent = "⬇ JSON";
+      headerActions.appendChild(jsonLink);
+
+      const kmlLink = document.createElement("a");
+      kmlLink.className = "cp-btn";
+      kmlLink.href = "/api/export/footprints.kml";
+      kmlLink.download = "footprints.kml";
+      kmlLink.title = "Exportar footprints em KML";
+      kmlLink.textContent = "⬇ KML";
+      headerActions.appendChild(kmlLink);
 
       const refreshBtn = document.createElement("button");
       refreshBtn.type = "button";
@@ -970,6 +1017,7 @@
         btn.addEventListener("click", () => {
           if (this.solveFilter === opt.key) return;
           this.solveFilter = opt.key;
+          this.currentPage = 1;
           this._renderToolbarState();
           this._renderResultsOnly();
         });
@@ -994,6 +1042,7 @@
           btn.addEventListener("click", () => {
             if (this.statusFilter === opt.key) return;
             this.statusFilter = opt.key;
+            this.currentPage = 1;
             this._renderToolbarState();
             this._renderResultsOnly();
           });
@@ -1189,6 +1238,52 @@
       return { scopedTotal: scoped.length, items: filtered };
     }
 
+    _itemSignature(cap) {
+      return [
+        this.viewMode,
+        this.isAdmin ? 1 : 0,
+        cap.captureId,
+        cap.status,
+        cap.isVisible === false ? 0 : 1,
+        cap.layerOrder ?? 0,
+        cap.opacity ?? 1,
+        cap.featherPct ?? 8,
+        cap.captureId === this.selectedCaptureId ? 1 : 0,
+        this.deletingCaptureIds.has(cap.captureId) ? 1 : 0,
+        this.confirmDeleteTimers.has(cap.captureId) ? 1 : 0,
+        this.expandedWcsIds.has(cap.captureId) ? 1 : 0,
+        cap.matchedStars ?? "",
+        cap.rmsErrorArcsec ?? "",
+        cap.totalIntegrationSec ?? "",
+        cap.qualityScore ?? "",
+        cap.limitingMag ?? "",
+        cap.fwhmArcsec ?? "",
+        cap.skyBrightnessMagArcsec2 ?? "",
+        cap.previewFileName ?? "",
+        cap.errorMessage ?? "",
+        (this.catalog?.objects?.length || 0),
+      ].join("|");
+    }
+
+    _buildQualityRowHtml(cap) {
+      const chips = [];
+      if (cap.qualityScore != null && Number.isFinite(Number(cap.qualityScore))) {
+        const q = Number(cap.qualityScore);
+        const cls = q >= 75 ? "q-good" : q >= 45 ? "q-mid" : "q-low";
+        chips.push(`<span class="cp-q-badge ${cls}">Qual. ${Math.round(q)}/100</span>`);
+      }
+      if (cap.limitingMag != null && Number.isFinite(Number(cap.limitingMag))) {
+        chips.push(`<span class="cp-q-badge">Mag lim. ${Number(cap.limitingMag).toFixed(1)}</span>`);
+      }
+      if (cap.fwhmArcsec != null && Number.isFinite(Number(cap.fwhmArcsec))) {
+        chips.push(`<span class="cp-q-badge">FWHM ${Number(cap.fwhmArcsec).toFixed(1)}"</span>`);
+      }
+      if (cap.skyBrightnessMagArcsec2 != null && Number.isFinite(Number(cap.skyBrightnessMagArcsec2))) {
+        chips.push(`<span class="cp-q-badge">Céu ${Number(cap.skyBrightnessMagArcsec2).toFixed(1)} m/″²</span>`);
+      }
+      return chips.length ? `<div class="cp-quality-row">${chips.join("")}</div>` : "";
+    }
+
     _renderResultsOnly() {
       const { resultsMeta, content } = this._refs;
       const { scopedTotal, items } = this._getFilteredAndSortedCaptures();
@@ -1197,12 +1292,25 @@
         this.solveFilter !== "ALL" ||
         (this.isAdmin && this.statusFilter !== "ALL");
 
+      const totalPages = this.showAll ? 1 : Math.max(1, Math.ceil(items.length / this.pageSize));
+      if (this.currentPage > totalPages) this.currentPage = totalPages;
+      const pageItems =
+        this.showAll || items.length <= this.pageSize
+          ? items
+          : items.slice((this.currentPage - 1) * this.pageSize, this.currentPage * this.pageSize);
+
       resultsMeta.innerHTML = "";
       const countText = document.createElement("span");
-      countText.textContent =
+      const baseCount =
         items.length === scopedTotal
-          ? `Exibindo ${items.length} ${items.length === 1 ? "captura" : "capturas"}`
-          : `Exibindo ${items.length} de ${scopedTotal} capturas`;
+          ? `Exibindo ${pageItems.length} de ${items.length} ${items.length === 1 ? "captura" : "capturas"}`
+          : `Exibindo ${pageItems.length} de ${items.length} filtradas (${scopedTotal} no total)`;
+      countText.textContent =
+        pageItems.length === items.length
+          ? (items.length === scopedTotal
+              ? `Exibindo ${items.length} ${items.length === 1 ? "captura" : "capturas"}`
+              : `Exibindo ${items.length} de ${scopedTotal} capturas`)
+          : baseCount;
       resultsMeta.appendChild(countText);
 
       if (hasActiveFilters) {
@@ -1219,9 +1327,10 @@
         resultsMeta.appendChild(clearFiltersBtn);
       }
 
-      content.innerHTML = "";
-
       if (scopedTotal === 0) {
+        this._nodeCache.clear();
+        this._lastRenderedViewMode = null;
+        content.innerHTML = "";
         const empty = document.createElement("div");
         empty.className = "cp-empty";
         empty.innerHTML = `
@@ -1238,6 +1347,9 @@
       }
 
       if (items.length === 0) {
+        this._nodeCache.clear();
+        this._lastRenderedViewMode = null;
+        content.innerHTML = "";
         const empty = document.createElement("div");
         empty.className = "cp-empty";
         empty.innerHTML = `
@@ -1260,13 +1372,121 @@
         return;
       }
 
-      if (this.viewMode === "table") {
-        content.appendChild(this._buildTableView(items));
-      } else if (this.viewMode === "list") {
-        content.appendChild(this._buildDetailedListView(items));
-      } else {
-        content.appendChild(this._buildGridView(items));
+      const modeKey = `${this.viewMode}:${this.isAdmin ? 1 : 0}`;
+      if (this._lastRenderedViewMode !== modeKey) {
+        this._nodeCache.clear();
+        this._lastRenderedViewMode = modeKey;
+        content.innerHTML = "";
       }
+
+      if (this.viewMode === "table") {
+        this._reconcileTableView(content, pageItems);
+      } else if (this.viewMode === "list") {
+        this._reconcileContainerView(content, "cp-sheet-list", pageItems, (cap) => this._buildSheetItem(cap));
+      } else {
+        this._reconcileContainerView(content, "cp-grid", pageItems, (cap) => this._buildGridCard(cap));
+      }
+
+      this._renderPagination(content, items.length, totalPages);
+    }
+
+    _reconcileContainerView(content, className, items, factory) {
+      let host = content.querySelector(`:scope > .${className}`);
+      if (!host) {
+        content.innerHTML = "";
+        host = document.createElement("div");
+        host.className = className;
+        content.appendChild(host);
+      }
+      const nextIds = new Set();
+      let cursor = host.firstChild;
+      for (const cap of items) {
+        const id = cap.captureId;
+        nextIds.add(id);
+        const sig = this._itemSignature(cap);
+        let entry = this._nodeCache.get(id);
+        if (!entry || entry.sig !== sig) {
+          const el = factory(cap);
+          el.dataset.captureId = id;
+          if (entry && entry.el && entry.el.parentNode === host) {
+            host.replaceChild(el, entry.el);
+          }
+          entry = { sig, el };
+          this._nodeCache.set(id, entry);
+        }
+        const el = entry.el;
+        if (el !== cursor) {
+          host.insertBefore(el, cursor);
+        } else {
+          cursor = cursor.nextSibling;
+        }
+      }
+      while (cursor) {
+        const next = cursor.nextSibling;
+        host.removeChild(cursor);
+        cursor = next;
+      }
+      for (const id of Array.from(this._nodeCache.keys())) {
+        if (!nextIds.has(id)) this._nodeCache.delete(id);
+      }
+    }
+
+    _renderPagination(content, totalCount, totalPages) {
+      const existing = content.querySelector(":scope > .cp-pagination");
+      if (existing) existing.remove();
+      if (totalCount <= this.pageSize) return;
+
+      const nav = document.createElement("nav");
+      nav.className = "cp-pagination";
+      nav.setAttribute("aria-label", "Paginação de capturas");
+
+      if (!this.showAll) {
+        const prevBtn = document.createElement("button");
+        prevBtn.type = "button";
+        prevBtn.className = "cp-btn cp-btn-sm";
+        prevBtn.textContent = "← Anterior";
+        prevBtn.disabled = this.currentPage <= 1;
+        prevBtn.addEventListener("click", () => {
+          if (this.currentPage > 1) {
+            this.currentPage--;
+            this._renderResultsOnly();
+            this.containerEl.scrollTop = 0;
+          }
+        });
+        nav.appendChild(prevBtn);
+
+        const info = document.createElement("span");
+        info.className = "cp-page-info";
+        info.textContent = `Página ${this.currentPage} de ${totalPages} (${totalCount} capturas)`;
+        nav.appendChild(info);
+
+        const nextBtn = document.createElement("button");
+        nextBtn.type = "button";
+        nextBtn.className = "cp-btn cp-btn-sm";
+        nextBtn.textContent = "Próxima →";
+        nextBtn.disabled = this.currentPage >= totalPages;
+        nextBtn.addEventListener("click", () => {
+          if (this.currentPage < totalPages) {
+            this.currentPage++;
+            this._renderResultsOnly();
+            this.containerEl.scrollTop = 0;
+          }
+        });
+        nav.appendChild(nextBtn);
+      }
+
+      const toggleAll = document.createElement("button");
+      toggleAll.type = "button";
+      toggleAll.className = "cp-btn cp-btn-sm";
+      toggleAll.textContent = this.showAll ? `Paginar (${this.pageSize}/pág)` : `Mostrar todas (${totalCount})`;
+      toggleAll.addEventListener("click", () => {
+        this.showAll = !this.showAll;
+        this.currentPage = 1;
+        this._renderResultsOnly();
+      });
+      nav.appendChild(toggleAll);
+
+      content.appendChild(nav);
     }
 
     _buildCaptureVm(cap) {
@@ -1760,7 +1980,7 @@
       media.title = "Clique para ampliar imagem";
       media.innerHTML = `
         <div class="cp-thumb-fallback"><span>✦</span><span>Sem preview</span></div>
-        <img class="cp-card-thumb" src="${vm.thumbUrl}" alt="${escapeHtml(vm.displayName)}" loading="lazy" />
+        <img class="cp-card-thumb" src="${vm.thumbUrl}" alt="${escapeHtml(vm.displayName)}" loading="lazy" decoding="async" />
         <div class="cp-media-top-left">${solveChipHtml}</div>
         <div class="cp-media-top-right">${statusChipHtml}</div>
         ${vm.fovShort !== "--" ? `<div class="cp-media-bottom-left"><span class="cp-chip cp-chip-fov">FOV ${escapeHtml(vm.fovShort)}</span>${vm.areaText ? `<span class="cp-chip cp-chip-fov">${escapeHtml(vm.areaText)}</span>` : ""}</div>` : ""}
@@ -1774,351 +1994,392 @@
       return media;
     }
 
-    _buildGridView(items) {
-      const grid = document.createElement("div");
-      grid.className = "cp-grid";
+    _buildGridCard(cap) {
+      const vm = this._buildCaptureVm(cap);
+      const card = document.createElement("article");
+      card.className =
+        "cp-card" +
+        (cap.captureId === this.selectedCaptureId ? " is-selected" : "") +
+        (this.isAdmin && cap.isVisible === false ? " is-hidden-layer" : "");
 
-      for (const cap of items) {
-        const vm = this._buildCaptureVm(cap);
-        const card = document.createElement("article");
-        card.className =
-          "cp-card" +
-          (cap.captureId === this.selectedCaptureId ? " is-selected" : "") +
-          (this.isAdmin && cap.isVisible === false ? " is-hidden-layer" : "");
+      card.appendChild(this._buildMediaEl(cap, vm));
 
-        card.appendChild(this._buildMediaEl(cap, vm));
+      const body = document.createElement("div");
+      body.className = "cp-card-body";
 
-        const body = document.createElement("div");
-        body.className = "cp-card-body";
+      const titleRow = document.createElement("div");
+      titleRow.className = "cp-card-title-row";
+      titleRow.appendChild(this._buildTitleWithCopyIdEl(cap, vm));
+      body.appendChild(titleRow);
 
-        const titleRow = document.createElement("div");
-        titleRow.className = "cp-card-title-row";
-        titleRow.appendChild(this._buildTitleWithCopyIdEl(cap, vm));
-        body.appendChild(titleRow);
-
-        const adminLayersHtml = this._buildAdminLayerChipsHtml(cap);
-        if (adminLayersHtml) {
-          const layerWrap = document.createElement("div");
-          layerWrap.innerHTML = adminLayersHtml;
-          body.appendChild(layerWrap.firstElementChild);
-        }
-
-        if (this.isAdmin && cap.status === "FAILED") {
-          const errBanner = document.createElement("div");
-          errBanner.className = "cp-error-banner";
-          errBanner.textContent = cap.errorMessage || "Falha no processamento astrométrico.";
-          body.appendChild(errBanner);
-        }
-
-        const sectionsWrap = document.createElement("div");
-        sectionsWrap.style.display = "flex";
-        sectionsWrap.style.flexDirection = "column";
-        sectionsWrap.style.gap = "8px";
-        sectionsWrap.innerHTML =
-          this._buildSectionFileHtml(cap, vm) +
-          this._buildSectionOpticsHtml(cap, vm) +
-          this._buildSectionWcsHtml(cap, vm);
-        body.appendChild(sectionsWrap);
-
-        const fieldChips = this._buildFieldChipsEl(vm);
-        if (fieldChips) body.appendChild(fieldChips);
-
-        const wcsDrawer = this._buildWcsDrawerEl(cap, vm);
-        if (wcsDrawer) body.appendChild(wcsDrawer);
-
-        card.appendChild(body);
-
-        const actionsEl = document.createElement("div");
-        actionsEl.className = "cp-card-actions";
-        this._populateCaptureActions(actionsEl, cap);
-        card.appendChild(actionsEl);
-
-        grid.appendChild(card);
+      const qHtml = this._buildQualityRowHtml(cap);
+      if (qHtml) {
+        const qWrap = document.createElement("div");
+        qWrap.innerHTML = qHtml;
+        body.appendChild(qWrap.firstElementChild);
       }
 
-      return grid;
-    }
-
-    _buildDetailedListView(items) {
-      const list = document.createElement("div");
-      list.className = "cp-sheet-list";
-
-      for (const cap of items) {
-        const vm = this._buildCaptureVm(cap);
-        const sheet = document.createElement("article");
-        sheet.className =
-          "cp-sheet" +
-          (cap.captureId === this.selectedCaptureId ? " is-selected" : "") +
-          (this.isAdmin && cap.isVisible === false ? " is-hidden-layer" : "");
-
-        const aside = document.createElement("div");
-        aside.className = "cp-sheet-aside";
-        aside.appendChild(this._buildMediaEl(cap, vm));
-
-        const asideActions = document.createElement("div");
-        asideActions.className = "cp-sheet-aside-actions";
-        this._populateCaptureActions(asideActions, cap);
-        aside.appendChild(asideActions);
-
-        const main = document.createElement("div");
-        main.className = "cp-sheet-main";
-
-        const header = document.createElement("div");
-        header.className = "cp-sheet-header";
-        header.appendChild(this._buildTitleWithCopyIdEl(cap, vm));
-        const adminLayersHtml = this._buildAdminLayerChipsHtml(cap);
-        if (adminLayersHtml) {
-          const layerWrap = document.createElement("div");
-          layerWrap.innerHTML = adminLayersHtml;
-          header.appendChild(layerWrap.firstElementChild);
-        }
-        main.appendChild(header);
-
-        if (this.isAdmin && cap.status === "FAILED") {
-          const errBanner = document.createElement("div");
-          errBanner.className = "cp-error-banner";
-          errBanner.textContent = cap.errorMessage || "Falha no processamento astrométrico.";
-          main.appendChild(errBanner);
-        }
-
-        const sections = document.createElement("div");
-        sections.className = "cp-sheet-sections";
-        sections.innerHTML =
-          this._buildSectionFileHtml(cap, vm) +
-          this._buildSectionOpticsHtml(cap, vm) +
-          this._buildSectionWcsHtml(cap, vm);
-        main.appendChild(sections);
-
-        const fieldChips = this._buildFieldChipsEl(vm);
-        if (fieldChips) main.appendChild(fieldChips);
-
-        const wcsDrawer = this._buildWcsDrawerEl(cap, vm);
-        if (wcsDrawer) main.appendChild(wcsDrawer);
-
-        sheet.appendChild(aside);
-        sheet.appendChild(main);
-        list.appendChild(sheet);
+      const adminLayersHtml = this._buildAdminLayerChipsHtml(cap);
+      if (adminLayersHtml) {
+        const layerWrap = document.createElement("div");
+        layerWrap.innerHTML = adminLayersHtml;
+        body.appendChild(layerWrap.firstElementChild);
       }
 
-      return list;
+      if (this.isAdmin && cap.status === "FAILED") {
+        const errBanner = document.createElement("div");
+        errBanner.className = "cp-error-banner";
+        errBanner.textContent = cap.errorMessage || "Falha no processamento astrométrico.";
+        body.appendChild(errBanner);
+      }
+
+      const sectionsWrap = document.createElement("div");
+      sectionsWrap.style.display = "flex";
+      sectionsWrap.style.flexDirection = "column";
+      sectionsWrap.style.gap = "8px";
+      sectionsWrap.innerHTML =
+        this._buildSectionFileHtml(cap, vm) +
+        this._buildSectionOpticsHtml(cap, vm) +
+        this._buildSectionWcsHtml(cap, vm);
+      body.appendChild(sectionsWrap);
+
+      const fieldChips = this._buildFieldChipsEl(vm);
+      if (fieldChips) body.appendChild(fieldChips);
+
+      const wcsDrawer = this._buildWcsDrawerEl(cap, vm);
+      if (wcsDrawer) body.appendChild(wcsDrawer);
+
+      card.appendChild(body);
+
+      const actionsEl = document.createElement("div");
+      actionsEl.className = "cp-card-actions";
+      this._populateCaptureActions(actionsEl, cap);
+      card.appendChild(actionsEl);
+      return card;
     }
 
-    _buildTableView(items) {
-      const wrap = document.createElement("div");
-      wrap.className = "cp-table-wrap";
+    _buildSheetItem(cap) {
+      const vm = this._buildCaptureVm(cap);
+      const sheet = document.createElement("article");
+      sheet.className =
+        "cp-sheet" +
+        (cap.captureId === this.selectedCaptureId ? " is-selected" : "") +
+        (this.isAdmin && cap.isVisible === false ? " is-hidden-layer" : "");
 
-      const table = document.createElement("table");
-      table.className = "cp-table";
+      const aside = document.createElement("div");
+      aside.className = "cp-sheet-aside";
+      aside.appendChild(this._buildMediaEl(cap, vm));
 
-      table.innerHTML = this.isAdmin
-        ? `
-          <thead>
-            <tr>
-              <th>Preview</th>
-              <th>Captura &amp; Data</th>
-              <th>Status</th>
-              <th>Camada</th>
-              <th>Formato / Res.</th>
-              <th>Exposição &amp; Óptica</th>
-              <th>RA / Dec (J2000)</th>
-              <th>FOV / Escala / Área</th>
-              <th>Estrelas / RMS / WCS</th>
-              <th>No Campo</th>
-              <th>Ações</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        `
-        : `
-          <thead>
-            <tr>
-              <th>Preview</th>
-              <th>Captura &amp; Data</th>
-              <th>Formato / Res.</th>
-              <th>Exposição &amp; Óptica</th>
-              <th>RA / Dec (J2000)</th>
-              <th>FOV / Escala / Área</th>
-              <th>Estrelas / RMS / WCS</th>
-              <th>No Campo</th>
-              <th>Ações</th>
-            </tr>
-          </thead>
-          <tbody></tbody>
-        `;
+      const asideActions = document.createElement("div");
+      asideActions.className = "cp-sheet-aside-actions";
+      this._populateCaptureActions(asideActions, cap);
+      aside.appendChild(asideActions);
 
-      const tbody = table.querySelector("tbody");
+      const main = document.createElement("div");
+      main.className = "cp-sheet-main";
+
+      const header = document.createElement("div");
+      header.className = "cp-sheet-header";
+      header.appendChild(this._buildTitleWithCopyIdEl(cap, vm));
+      const adminLayersHtml = this._buildAdminLayerChipsHtml(cap);
+      if (adminLayersHtml) {
+        const layerWrap = document.createElement("div");
+        layerWrap.innerHTML = adminLayersHtml;
+        header.appendChild(layerWrap.firstElementChild);
+      }
+      main.appendChild(header);
+
+      const qHtml = this._buildQualityRowHtml(cap);
+      if (qHtml) {
+        const qWrap = document.createElement("div");
+        qWrap.innerHTML = qHtml;
+        main.appendChild(qWrap.firstElementChild);
+      }
+
+      if (this.isAdmin && cap.status === "FAILED") {
+        const errBanner = document.createElement("div");
+        errBanner.className = "cp-error-banner";
+        errBanner.textContent = cap.errorMessage || "Falha no processamento astrométrico.";
+        main.appendChild(errBanner);
+      }
+
+      const sections = document.createElement("div");
+      sections.className = "cp-sheet-sections";
+      sections.innerHTML =
+        this._buildSectionFileHtml(cap, vm) +
+        this._buildSectionOpticsHtml(cap, vm) +
+        this._buildSectionWcsHtml(cap, vm);
+      main.appendChild(sections);
+
+      const fieldChips = this._buildFieldChipsEl(vm);
+      if (fieldChips) main.appendChild(fieldChips);
+
+      const wcsDrawer = this._buildWcsDrawerEl(cap, vm);
+      if (wcsDrawer) main.appendChild(wcsDrawer);
+
+      sheet.appendChild(aside);
+      sheet.appendChild(main);
+      return sheet;
+    }
+
+    _reconcileTableView(content, items) {
+      let wrap = content.querySelector(":scope > .cp-table-wrap");
+      if (!wrap) {
+        content.innerHTML = "";
+        wrap = document.createElement("div");
+        wrap.className = "cp-table-wrap";
+        const table = document.createElement("table");
+        table.className = "cp-table";
+        table.innerHTML = this.isAdmin
+          ? `
+            <thead>
+              <tr>
+                <th>Preview</th>
+                <th>Captura &amp; Data</th>
+                <th>Status</th>
+                <th>Camada</th>
+                <th>Formato / Res.</th>
+                <th>Exposição &amp; Óptica</th>
+                <th>RA / Dec (J2000)</th>
+                <th>FOV / Escala / Área</th>
+                <th>Estrelas / RMS / WCS</th>
+                <th>No Campo</th>
+                <th>Ações</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          `
+          : `
+            <thead>
+              <tr>
+                <th>Preview</th>
+                <th>Captura &amp; Data</th>
+                <th>Formato / Res.</th>
+                <th>Exposição &amp; Óptica</th>
+                <th>RA / Dec (J2000)</th>
+                <th>FOV / Escala / Área</th>
+                <th>Estrelas / RMS / WCS</th>
+                <th>No Campo</th>
+                <th>Ações</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          `;
+        wrap.appendChild(table);
+        content.appendChild(wrap);
+      }
+
+      const tbody = wrap.querySelector("tbody");
       const colSpan = this.isAdmin ? 11 : 9;
+      const nextIds = new Set();
+      let cursor = tbody.firstChild;
 
       for (const cap of items) {
-        const vm = this._buildCaptureVm(cap);
-        const tr = document.createElement("tr");
-        if (cap.captureId === this.selectedCaptureId) tr.classList.add("is-selected");
-        if (this.isAdmin && cap.isVisible === false) tr.classList.add("is-hidden-layer");
-
-        const solveBadge =
-          vm.solveKind === "BLIND"
-            ? `<span class="cp-chip cp-chip-blind">BLIND</span>`
-            : vm.solveKind === "GUIDED"
-              ? `<span class="cp-chip cp-chip-guided">GUIDED</span>`
-              : "";
-
-        const captureCellHtml = `
-          <div class="cp-tbl-name-col">
-            <span class="cp-tbl-name" title="${escapeHtml(vm.displayName)}">${escapeHtml(vm.displayName)}</span>
-            <div class="cp-tbl-sub">
-              ${solveBadge}
-              <span>${escapeHtml(vm.shortId)}</span>
-              <span class="cp-source-chip ${vm.dateSourceClass}">${escapeHtml(vm.dateSourceLbl)}</span>
-            </div>
-            <div class="cp-tbl-subline">${escapeHtml(vm.capturedText)}</div>
-            ${this.isAdmin && cap.status === "FAILED" ? `<div class="cp-tbl-err" title="${escapeHtml(cap.errorMessage || "Falha.")}">${escapeHtml(cap.errorMessage || "Falha.")}</div>` : ""}
-          </div>
-        `;
-
-        const formatCellHtml = `
-          <div class="cp-tbl-mono">${escapeHtml(vm.formatBits)}</div>
-          <div class="cp-tbl-subline">${escapeHtml(vm.resText)}${vm.mpText ? ` (${escapeHtml(vm.mpText)})` : ""}</div>
-          <div class="cp-tbl-subline">${escapeHtml(vm.sizeText)}</div>
-        `;
-
-        const opticsLine = [vm.apertureText, vm.focalText].filter((x) => x !== "--").join(" • ") || "--";
-        const opticsCellHtml = `
-          <div class="cp-tbl-mono">${escapeHtml(vm.expText)} ${vm.expBreakdown ? `(${escapeHtml(vm.expBreakdown)})` : ""}</div>
-          <div class="cp-tbl-subline">${escapeHtml(vm.isoText)} • ${escapeHtml(opticsLine)}</div>
-          <div class="cp-tbl-subline" title="${escapeHtml(vm.deviceText)}">${escapeHtml(vm.deviceText)}</div>
-        `;
-
-        const coordsCellHtml = vm.hasCoords
-          ? `
-            <div class="cp-tbl-mono">${escapeHtml(vm.raHms)}</div>
-            <div class="cp-tbl-subline">${escapeHtml(vm.decDms)}</div>
-            <div class="cp-tbl-subline">${escapeHtml(vm.hemisphere)}</div>
-          `
-          : `<span class="cp-tbl-subline">--</span>`;
-
-        const fovCellHtml = vm.hasCoords
-          ? `
-            <div class="cp-tbl-mono">${escapeHtml(vm.fovShort)}</div>
-            <div class="cp-tbl-subline">${escapeHtml(vm.scaleText)} • PA ${escapeHtml(vm.rotText)}</div>
-            <div class="cp-tbl-subline">${escapeHtml(vm.areaText || "--")}</div>
-          `
-          : `<span class="cp-tbl-subline">--</span>`;
-
-        const wcsCellHtml = vm.hasCoords
-          ? `
-            <div class="cp-tbl-mono">${escapeHtml(vm.starsText)} • RMS ${escapeHtml(vm.rmsArcText)}</div>
-            <div class="cp-tbl-subline">${escapeHtml(vm.rmsPxText)} • ${escapeHtml(vm.projText)}</div>
-            <div class="cp-tbl-subline">CRPIX ${escapeHtml(vm.crpixText)}</div>
-          `
-          : `<span class="cp-tbl-subline">--</span>`;
-
-        if (this.isAdmin) {
-          const layerHtml =
-            cap.status === "COMPLETED"
-              ? `
-                <div class="cp-tbl-mono">#${escapeHtml(Number(cap.layerOrder ?? 0))} • ${escapeHtml(Math.round(Number(cap.opacity ?? 1) * 100))}%</div>
-                <div class="cp-tbl-subline">Feather ${escapeHtml(Number(cap.featherPct ?? 8).toFixed(0))}%</div>
-                <div class="cp-tbl-subline" style="color:${cap.isVisible === false ? "var(--warn)" : "var(--ok)"};">${cap.isVisible === false ? "Oculta" : "Visível"}</div>
-              `
-              : `<span class="cp-tbl-subline">--</span>`;
-
-          tr.innerHTML = `
-            <td><img class="cp-tbl-thumb" src="${vm.thumbUrl}" alt="${escapeHtml(vm.displayName)}" loading="lazy" /></td>
-            <td>${captureCellHtml}</td>
-            <td><span class="cp-status-badge cp-status-${escapeHtml(cap.status)}">${escapeHtml(cap.status)}</span></td>
-            <td>${layerHtml}</td>
-            <td>${formatCellHtml}</td>
-            <td>${opticsCellHtml}</td>
-            <td>${coordsCellHtml}</td>
-            <td>${fovCellHtml}</td>
-            <td>${wcsCellHtml}</td>
-            <td class="cp-tbl-field-cell"></td>
-            <td><div class="cp-tbl-actions"></div></td>
-          `;
-        } else {
-          tr.innerHTML = `
-            <td><img class="cp-tbl-thumb" src="${vm.thumbUrl}" alt="${escapeHtml(vm.displayName)}" loading="lazy" /></td>
-            <td>${captureCellHtml}</td>
-            <td>${formatCellHtml}</td>
-            <td>${opticsCellHtml}</td>
-            <td>${coordsCellHtml}</td>
-            <td>${fovCellHtml}</td>
-            <td>${wcsCellHtml}</td>
-            <td class="cp-tbl-field-cell"></td>
-            <td><div class="cp-tbl-actions"></div></td>
-          `;
-        }
-
-        const thumbEl = tr.querySelector(".cp-tbl-thumb");
-        thumbEl.addEventListener("error", () => {
-          thumbEl.style.visibility = "hidden";
-        });
-        thumbEl.addEventListener("click", () => this.onOpenLightbox(cap));
-
-        // Field chips cell
-        const fieldCell = tr.querySelector(".cp-tbl-field-cell");
-        const { constellationsInField, objectsInField } = vm.fieldMatches;
-        if (!constellationsInField.length && !objectsInField.length) {
-          fieldCell.innerHTML = `<span class="cp-tbl-subline">--</span>`;
-        } else {
-          const chipsWrap = document.createElement("div");
-          chipsWrap.className = "cp-field-tags";
-          for (const conName of constellationsInField.slice(0, 3)) {
-            const cBtn = document.createElement("button");
-            cBtn.type = "button";
-            cBtn.className = "cp-sky-chip is-const";
-            cBtn.textContent = `✦ ${conName}`;
-            cBtn.addEventListener("click", () => this._applySearchFilter(conName));
-            chipsWrap.appendChild(cBtn);
-          }
-          for (const obj of objectsInField.slice(0, 4)) {
-            const oBtn = document.createElement("button");
-            oBtn.type = "button";
-            oBtn.className = "cp-sky-chip is-dso";
-            oBtn.title = `${obj.id} — ${obj.name}`;
-            oBtn.textContent = obj.id;
-            oBtn.addEventListener("click", () => this._applySearchFilter(obj.id || obj.name));
-            chipsWrap.appendChild(oBtn);
-          }
-          fieldCell.appendChild(chipsWrap);
-        }
-
-        const actionsEl = tr.querySelector(".cp-tbl-actions");
-        this._populateCaptureActions(actionsEl, cap);
-
-        // Optional inline expandable WCS matrix row in Table view
-        let wcsRow = null;
-        if (vm.hasWcsDrawer) {
-          const isOpen = this.expandedWcsIds.has(cap.captureId);
-          const wcsBtn = document.createElement("button");
-          wcsBtn.type = "button";
-          wcsBtn.className = "cp-btn cp-btn-xs" + (isOpen ? " is-open" : "");
-          wcsBtn.title = "Exibir Matriz CD e limites do footprint";
-          wcsBtn.textContent = isOpen ? "▴ WCS" : "▾ WCS";
-
-          wcsRow = document.createElement("tr");
-          wcsRow.className = "cp-tbl-wcs-row" + (isOpen ? "" : " hidden");
-          wcsRow.innerHTML = `<td colspan="${colSpan}"><div class="cp-wcs-drawer">${this._buildWcsMatrixInnerHtml(cap, vm)}</div></td>`;
-
-          wcsBtn.addEventListener("click", () => {
-            const nextOpen = !this.expandedWcsIds.has(cap.captureId);
-            if (nextOpen) {
-              this.expandedWcsIds.add(cap.captureId);
-            } else {
-              this.expandedWcsIds.delete(cap.captureId);
+        const id = cap.captureId;
+        nextIds.add(id);
+        const sig = this._itemSignature(cap);
+        let entry = this._nodeCache.get(id);
+        if (!entry || entry.sig !== sig) {
+          const { tr, wcsRow } = this._buildTableRowPair(cap, colSpan);
+          if (entry && entry.el && entry.el.parentNode === tbody) {
+            tbody.replaceChild(tr, entry.el);
+            if (entry.wcsRow && entry.wcsRow.parentNode === tbody) {
+              if (wcsRow) tbody.replaceChild(wcsRow, entry.wcsRow);
+              else tbody.removeChild(entry.wcsRow);
+            } else if (wcsRow) {
+              tbody.insertBefore(wcsRow, tr.nextSibling);
             }
-            wcsBtn.textContent = nextOpen ? "▴ WCS" : "▾ WCS";
-            wcsRow.classList.toggle("hidden", !nextOpen);
-          });
-          actionsEl.appendChild(wcsBtn);
+          }
+          entry = { sig, el: tr, wcsRow };
+          this._nodeCache.set(id, entry);
         }
-
-        tbody.appendChild(tr);
-        if (wcsRow) tbody.appendChild(wcsRow);
+        if (entry.el !== cursor) {
+          tbody.insertBefore(entry.el, cursor);
+        } else {
+          cursor = cursor.nextSibling;
+        }
+        if (entry.wcsRow) {
+          if (entry.wcsRow !== cursor) {
+            tbody.insertBefore(entry.wcsRow, cursor);
+          } else {
+            cursor = cursor.nextSibling;
+          }
+        }
       }
 
-      wrap.appendChild(table);
-      return wrap;
+      while (cursor) {
+        const next = cursor.nextSibling;
+        tbody.removeChild(cursor);
+        cursor = next;
+      }
+      for (const id of Array.from(this._nodeCache.keys())) {
+        if (!nextIds.has(id)) this._nodeCache.delete(id);
+      }
+    }
+
+    _buildTableRowPair(cap, colSpan) {
+      const vm = this._buildCaptureVm(cap);
+      const tr = document.createElement("tr");
+      if (cap.captureId === this.selectedCaptureId) tr.classList.add("is-selected");
+      if (this.isAdmin && cap.isVisible === false) tr.classList.add("is-hidden-layer");
+
+      const solveBadge =
+        vm.solveKind === "BLIND"
+          ? `<span class="cp-chip cp-chip-blind">BLIND</span>`
+          : vm.solveKind === "GUIDED"
+            ? `<span class="cp-chip cp-chip-guided">GUIDED</span>`
+            : "";
+
+      const captureCellHtml = `
+        <div class="cp-tbl-name-col">
+          <span class="cp-tbl-name" title="${escapeHtml(vm.displayName)}">${escapeHtml(vm.displayName)}</span>
+          <div class="cp-tbl-sub">
+            ${solveBadge}
+            <span>${escapeHtml(vm.shortId)}</span>
+            <span class="cp-source-chip ${vm.dateSourceClass}">${escapeHtml(vm.dateSourceLbl)}</span>
+          </div>
+          <div class="cp-tbl-subline">${escapeHtml(vm.capturedText)}</div>
+          ${this.isAdmin && cap.status === "FAILED" ? `<div class="cp-tbl-err" title="${escapeHtml(cap.errorMessage || "Falha.")}">${escapeHtml(cap.errorMessage || "Falha.")}</div>` : ""}
+        </div>
+      `;
+
+      const formatCellHtml = `
+        <div class="cp-tbl-mono">${escapeHtml(vm.formatBits)}</div>
+        <div class="cp-tbl-subline">${escapeHtml(vm.resText)}${vm.mpText ? ` (${escapeHtml(vm.mpText)})` : ""}</div>
+        <div class="cp-tbl-subline">${escapeHtml(vm.sizeText)}</div>
+      `;
+
+      const opticsLine = [vm.apertureText, vm.focalText].filter((x) => x !== "--").join(" • ") || "--";
+      const opticsCellHtml = `
+        <div class="cp-tbl-mono">${escapeHtml(vm.expText)} ${vm.expBreakdown ? `(${escapeHtml(vm.expBreakdown)})` : ""}</div>
+        <div class="cp-tbl-subline">${escapeHtml(vm.isoText)} • ${escapeHtml(opticsLine)}</div>
+        <div class="cp-tbl-subline" title="${escapeHtml(vm.deviceText)}">${escapeHtml(vm.deviceText)}</div>
+      `;
+
+      const coordsCellHtml = vm.hasCoords
+        ? `
+          <div class="cp-tbl-mono">${escapeHtml(vm.raHms)}</div>
+          <div class="cp-tbl-subline">${escapeHtml(vm.decDms)}</div>
+          <div class="cp-tbl-subline">${escapeHtml(vm.hemisphere)}</div>
+        `
+        : `<span class="cp-tbl-subline">--</span>`;
+
+      const fovCellHtml = vm.hasCoords
+        ? `
+          <div class="cp-tbl-mono">${escapeHtml(vm.fovShort)}</div>
+          <div class="cp-tbl-subline">${escapeHtml(vm.scaleText)} • PA ${escapeHtml(vm.rotText)}</div>
+          <div class="cp-tbl-subline">${escapeHtml(vm.areaText || "--")}</div>
+        `
+        : `<span class="cp-tbl-subline">--</span>`;
+
+      const wcsCellHtml = vm.hasCoords
+        ? `
+          <div class="cp-tbl-mono">${escapeHtml(vm.starsText)} • RMS ${escapeHtml(vm.rmsArcText)}</div>
+          <div class="cp-tbl-subline">${escapeHtml(vm.rmsPxText)} • ${escapeHtml(vm.projText)}</div>
+          <div class="cp-tbl-subline">CRPIX ${escapeHtml(vm.crpixText)}</div>
+        `
+        : `<span class="cp-tbl-subline">--</span>`;
+
+      if (this.isAdmin) {
+        const layerHtml =
+          cap.status === "COMPLETED"
+            ? `
+              <div class="cp-tbl-mono">#${escapeHtml(Number(cap.layerOrder ?? 0))} • ${escapeHtml(Math.round(Number(cap.opacity ?? 1) * 100))}%</div>
+              <div class="cp-tbl-subline">Feather ${escapeHtml(Number(cap.featherPct ?? 8).toFixed(0))}%</div>
+              <div class="cp-tbl-subline" style="color:${cap.isVisible === false ? "var(--warn)" : "var(--ok)"};">${cap.isVisible === false ? "Oculta" : "Visível"}</div>
+            `
+            : `<span class="cp-tbl-subline">--</span>`;
+
+        tr.innerHTML = `
+          <td><img class="cp-tbl-thumb" src="${vm.thumbUrl}" alt="${escapeHtml(vm.displayName)}" loading="lazy" decoding="async" /></td>
+          <td>${captureCellHtml}</td>
+          <td><span class="cp-status-badge cp-status-${escapeHtml(cap.status)}">${escapeHtml(cap.status)}</span></td>
+          <td>${layerHtml}</td>
+          <td>${formatCellHtml}</td>
+          <td>${opticsCellHtml}</td>
+          <td>${coordsCellHtml}</td>
+          <td>${fovCellHtml}</td>
+          <td>${wcsCellHtml}</td>
+          <td class="cp-tbl-field-cell"></td>
+          <td><div class="cp-tbl-actions"></div></td>
+        `;
+      } else {
+        tr.innerHTML = `
+          <td><img class="cp-tbl-thumb" src="${vm.thumbUrl}" alt="${escapeHtml(vm.displayName)}" loading="lazy" decoding="async" /></td>
+          <td>${captureCellHtml}</td>
+          <td>${formatCellHtml}</td>
+          <td>${opticsCellHtml}</td>
+          <td>${coordsCellHtml}</td>
+          <td>${fovCellHtml}</td>
+          <td>${wcsCellHtml}</td>
+          <td class="cp-tbl-field-cell"></td>
+          <td><div class="cp-tbl-actions"></div></td>
+        `;
+      }
+
+      const thumbEl = tr.querySelector(".cp-tbl-thumb");
+      thumbEl.addEventListener("error", () => {
+        thumbEl.style.visibility = "hidden";
+      });
+      thumbEl.addEventListener("click", () => this.onOpenLightbox(cap));
+
+      const fieldCell = tr.querySelector(".cp-tbl-field-cell");
+      const { constellationsInField, objectsInField } = vm.fieldMatches;
+      if (!constellationsInField.length && !objectsInField.length) {
+        fieldCell.innerHTML = `<span class="cp-tbl-subline">--</span>`;
+      } else {
+        const chipsWrap = document.createElement("div");
+        chipsWrap.className = "cp-field-tags";
+        for (const conName of constellationsInField.slice(0, 3)) {
+          const cBtn = document.createElement("button");
+          cBtn.type = "button";
+          cBtn.className = "cp-sky-chip is-const";
+          cBtn.textContent = `✦ ${conName}`;
+          cBtn.addEventListener("click", () => this._applySearchFilter(conName));
+          chipsWrap.appendChild(cBtn);
+        }
+        for (const obj of objectsInField.slice(0, 4)) {
+          const oBtn = document.createElement("button");
+          oBtn.type = "button";
+          oBtn.className = "cp-sky-chip is-dso";
+          oBtn.title = `${obj.id} — ${obj.name}`;
+          oBtn.textContent = obj.id;
+          oBtn.addEventListener("click", () => this._applySearchFilter(obj.id || obj.name));
+          chipsWrap.appendChild(oBtn);
+        }
+        fieldCell.appendChild(chipsWrap);
+      }
+
+      const actionsEl = tr.querySelector(".cp-tbl-actions");
+      this._populateCaptureActions(actionsEl, cap);
+
+      let wcsRow = null;
+      if (vm.hasWcsDrawer) {
+        const isOpen = this.expandedWcsIds.has(cap.captureId);
+        const wcsBtn = document.createElement("button");
+        wcsBtn.type = "button";
+        wcsBtn.className = "cp-btn cp-btn-xs" + (isOpen ? " is-open" : "");
+        wcsBtn.title = "Exibir Matriz CD e limites do footprint";
+        wcsBtn.textContent = isOpen ? "▴ WCS" : "▾ WCS";
+
+        wcsRow = document.createElement("tr");
+        wcsRow.className = "cp-tbl-wcs-row" + (isOpen ? "" : " hidden");
+        wcsRow.innerHTML = `<td colspan="${colSpan}"><div class="cp-wcs-drawer">${this._buildWcsMatrixInnerHtml(cap, vm)}</div></td>`;
+
+        wcsBtn.addEventListener("click", () => {
+          const nextOpen = !this.expandedWcsIds.has(cap.captureId);
+          if (nextOpen) {
+            this.expandedWcsIds.add(cap.captureId);
+          } else {
+            this.expandedWcsIds.delete(cap.captureId);
+          }
+          wcsBtn.textContent = nextOpen ? "▴ WCS" : "▾ WCS";
+          wcsRow.classList.toggle("hidden", !nextOpen);
+        });
+        actionsEl.appendChild(wcsBtn);
+      }
+
+      return { tr, wcsRow };
     }
 
     _populateCaptureActions(actionsEl, cap) {

@@ -1,6 +1,7 @@
 """
 Incremental DeepZoom (.dzi + pyramid JPEG tiles) generator for OpenSeadragon.
-Updates only tiles intersecting dirty mosaic chunks and their ancestor pyramid nodes.
+Builds ALL pyramid levels (14 down to 0) directly from lossless raw uint8 chunk buffers
+(never re-decoding child JPEGs, eliminating generational compression artifacts).
 """
 
 from __future__ import annotations
@@ -11,8 +12,10 @@ import os
 from pathlib import Path
 import shutil
 import time
-from typing import Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+import cv2
+import numpy as np
 from PIL import Image
 
 import config
@@ -23,6 +26,7 @@ FILES_DIR = config.MOSAIC_TILES_DIR / "sky_mosaic_files"
 BLANK_TILE_PATH = config.MOSAIC_TILES_DIR / "blank_tile.jpg"
 
 SKY_BG_RGB = (5, 7, 12)
+SKY_BG_ARR = np.array(SKY_BG_RGB, dtype=np.uint8)
 
 
 def ensure_dzi_manifest() -> Path:
@@ -89,27 +93,26 @@ def _save_jpeg_atomic(img: Image.Image, path: Path, quality: int = 95, subsampli
                 pass
 
 
+def _save_arr_jpeg_atomic(arr_rgb: np.ndarray, path: Path, quality: int = 95, subsampling: int = 0) -> None:
+    _save_jpeg_atomic(Image.fromarray(arr_rgb, mode="RGB"), path, quality=quality, subsampling=subsampling)
+
+
 def _tile_path(level: int, tx: int, ty: int, files_dir: Optional[Path] = None) -> Path:
     base = files_dir or FILES_DIR
     return base / str(level) / f"{tx}_{ty}.jpg"
 
 
-def _load_tile_or_blank(
-    level: int,
-    tx: int,
-    ty: int,
-    target_w: int,
-    target_h: int,
-    files_dir: Optional[Path] = None,
-) -> Image.Image:
-    p = _tile_path(level, tx, ty, files_dir=files_dir)
-    if p.exists():
-        with Image.open(p) as im:
-            rgb = im.convert("RGB")
-            if rgb.size != (target_w, target_h):
-                rgb = rgb.crop((0, 0, target_w, target_h))
-            return rgb
-    return Image.new("RGB", (target_w, target_h), SKY_BG_RGB)
+def _load_lossless_chunk_rgb(chunk_png: Path) -> Optional[np.ndarray]:
+    if not chunk_png.exists():
+        return None
+    with Image.open(chunk_png) as im:
+        return np.asarray(im.convert("RGB"), dtype=np.uint8)
+
+
+def _downsample_rgb(arr_rgb: np.ndarray, out_w: int, out_h: int) -> np.ndarray:
+    if arr_rgb.shape[1] == out_w and arr_rgb.shape[0] == out_h:
+        return arr_rgb
+    return cv2.resize(arr_rgb, (out_w, out_h), interpolation=cv2.INTER_AREA)
 
 
 def update_tiles_for_chunks(
@@ -118,9 +121,12 @@ def update_tiles_for_chunks(
     files_dir: Optional[Path] = None,
 ) -> int:
     """
-    Regenerates level-14 tiles from dirty stretched chunks, then propagates
-    upward to level 0 updating only parent tiles of modified tiles.
-    Returns count of written tile files.
+    Regenerates DeepZoom pyramid levels 14 -> 0 from lossless stretched chunk PNGs:
+      - Levels 14, 13, 12 map strictly inside single chunks (4x4, 2x2, 1x1 tiles per chunk),
+        so all three levels are built directly from each chunk's raw lossless uint8 buffer.
+      - Levels 11 -> 0 are built bottom-up strictly from in-memory raw uint8 buffers
+        (reading any non-dirty sibling chunk from its lossless stretched PNG, never decoding JPEGs).
+    Returns count of written JPEG tile files.
     """
     if files_dir is None:
         ensure_dzi_manifest()
@@ -136,46 +142,114 @@ def update_tiles_for_chunks(
     out_files_dir = files_dir or FILES_DIR
 
     ts = config.TILE_SIZE
-    tiles_per_chunk = config.CHUNK_SIZE // ts  # 4
-    max_lvl = config.DZI_MAX_LEVEL
-    lvl_dir = out_files_dir / str(max_lvl)
-    lvl_dir.mkdir(parents=True, exist_ok=True)
+    max_lvl = config.DZI_MAX_LEVEL  # 14
+    # Number of pyramid levels per chunk before 1 tile == 1 chunk: log2(1024/256) = 2 -> lvl 14, 13, 12
+    chunk_tile_levels = int(round(math.log2(config.CHUNK_SIZE // ts)))
+    l_chunk_root = max_lvl - chunk_tile_levels  # 12
 
-    dirty_tiles: Set[Tuple[int, int]] = set()
-    written = 0
+    for lvl in range(l_chunk_root, max_lvl + 1):
+        (out_files_dir / str(lvl)).mkdir(parents=True, exist_ok=True)
+
     max_workers = hw_accel.get_accelerator().get_recommended_cpu_workers()
+    l_root_buffers: Dict[Tuple[int, int], np.ndarray] = {}
+    written = 0
 
-    def _slice_chunk(coord: Tuple[int, int]) -> List[Tuple[int, int]]:
+    def _process_chunk_pyramid(coord: Tuple[int, int]) -> Tuple[Tuple[int, int], Optional[np.ndarray], int]:
         cx, cy = coord
-        chunk_png = src_chunks_dir / f"stretched_{cx}_{cy}.png"
-        if not chunk_png.exists():
-            return []
-        local_tiles: List[Tuple[int, int]] = []
-        with Image.open(chunk_png) as chunk_img:
-            rgb_chunk = chunk_img.convert("RGB")
-            for ly in range(tiles_per_chunk):
-                for lx in range(tiles_per_chunk):
-                    tx = cx * tiles_per_chunk + lx
-                    ty = cy * tiles_per_chunk + ly
-                    box = (lx * ts, ly * ts, (lx + 1) * ts, (ly + 1) * ts)
-                    tile = rgb_chunk.crop(box)
-                    _save_jpeg_atomic(tile, _tile_path(max_lvl, tx, ty, files_dir=out_files_dir), quality=95, subsampling=0)
-                    local_tiles.append((tx, ty))
-        return local_tiles
+        chunk_arr = _load_lossless_chunk_rgb(src_chunks_dir / f"stretched_{cx}_{cy}.png")
+        if chunk_arr is None:
+            return coord, None, 0
+
+        local_written = 0
+        cur = chunk_arr  # 1024x1024x3 at max_lvl (14)
+        for step in range(chunk_tile_levels + 1):
+            lvl = max_lvl - step
+            tiles_per_side = (config.CHUNK_SIZE // ts) >> step  # 4, 2, 1
+            if step > 0:
+                target_side = tiles_per_side * ts
+                cur = _downsample_rgb(cur, target_side, target_side)
+
+            for ly in range(tiles_per_side):
+                for lx in range(tiles_per_side):
+                    tx = cx * tiles_per_side + lx
+                    ty = cy * tiles_per_side + ly
+                    tile_arr = cur[ly * ts : (ly + 1) * ts, lx * ts : (lx + 1) * ts]
+                    _save_arr_jpeg_atomic(tile_arr, _tile_path(lvl, tx, ty, files_dir=out_files_dir), quality=95, subsampling=0)
+                    local_written += 1
+
+        # cur is now the lossless 256x256 raw buffer for level l_chunk_root (12)
+        return coord, cur, local_written
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         if len(chunks) <= 1:
-            for coord in chunks:
-                tlist = _slice_chunk(coord)
-                dirty_tiles.update(tlist)
-                written += len(tlist)
+            results = [_process_chunk_pyramid(c) for c in chunks]
         else:
-            for tlist in pool.map(_slice_chunk, chunks):
-                dirty_tiles.update(tlist)
-                written += len(tlist)
+            results = list(pool.map(_process_chunk_pyramid, chunks))
 
-        # Propagate bottom-up to level 0 (parallel within each level)
-        for level in range(max_lvl - 1, -1, -1):
+        for coord, root_buf, cnt in results:
+            written += cnt
+            if root_buf is not None:
+                l_root_buffers[coord] = root_buf
+
+        if not l_root_buffers:
+            return written
+
+        # Build levels (l_chunk_root - 1) down to 0 strictly from lossless raw uint8 buffers
+        # For any non-dirty sibling at l_chunk_root, read its lossless stretched PNG directly (never a JPEG!).
+        child_buffers: Dict[Tuple[int, int], np.ndarray] = l_root_buffers
+        dirty_tiles: Set[Tuple[int, int]] = set(l_root_buffers.keys())
+
+        def _get_lossless_child(
+            child_lvl: int,
+            ctx: int,
+            cty: int,
+            cw: int,
+            ch: int,
+            buf_map: Dict[Tuple[int, int], np.ndarray],
+        ) -> np.ndarray:
+            existing = buf_map.get((ctx, cty))
+            if existing is not None:
+                return existing[:ch, :cw]
+            # For siblings at l_chunk_root (level 12), load lossless chunk PNG directly if present
+            if child_lvl == l_chunk_root:
+                sib_arr = _load_lossless_chunk_rgb(src_chunks_dir / f"stretched_{ctx}_{cty}.png")
+                if sib_arr is not None:
+                    sib_256 = _downsample_rgb(sib_arr, ts, ts)
+                    return sib_256[:ch, :cw]
+            else:
+                # Reconstruct non-dirty sibling above l_chunk_root directly from its underlying lossless chunks
+                factor = 1 << (l_chunk_root - child_lvl)
+                cx0, cy0 = ctx * factor, cty * factor
+                any_chunk = False
+                for scy in range(cy0, cy0 + factor):
+                    for scx in range(cx0, cx0 + factor):
+                        if (src_chunks_dir / f"stretched_{scx}_{scy}.png").exists():
+                            any_chunk = True
+                            break
+                    if any_chunk:
+                        break
+                if any_chunk:
+                    sub_sz = max(1, ts // factor)
+                    comp = np.empty((factor * sub_sz, factor * sub_sz, 3), dtype=np.uint8)
+                    comp[...] = SKY_BG_ARR
+                    for dy_c in range(factor):
+                        for dx_c in range(factor):
+                            scx, scy = cx0 + dx_c, cy0 + dy_c
+                            s_arr = _load_lossless_chunk_rgb(src_chunks_dir / f"stretched_{scx}_{scy}.png")
+                            if s_arr is not None:
+                                comp[
+                                    dy_c * sub_sz : (dy_c + 1) * sub_sz,
+                                    dx_c * sub_sz : (dx_c + 1) * sub_sz,
+                                ] = _downsample_rgb(s_arr, sub_sz, sub_sz)
+                    if comp.shape[1] != cw or comp.shape[0] != ch:
+                        comp = _downsample_rgb(comp, cw, ch)
+                    return comp[:ch, :cw]
+
+            blank = np.empty((ch, cw, 3), dtype=np.uint8)
+            blank[...] = SKY_BG_ARR
+            return blank
+
+        for level in range(l_chunk_root - 1, -1, -1):
             parent_dir = out_files_dir / str(level)
             parent_dir.mkdir(parents=True, exist_ok=True)
             child_w, child_h = _level_dimensions(level + 1)
@@ -183,24 +257,34 @@ def update_tiles_for_chunks(
 
             parent_dirty: Set[Tuple[int, int]] = {(tx // 2, ty // 2) for (tx, ty) in dirty_tiles}
             sorted_parents = sorted(parent_dirty)
+            next_buffers: Dict[Tuple[int, int], np.ndarray] = {}
 
-            def _build_parent(coord: Tuple[int, int], _lvl: int = level, _cw: int = child_w, _ch: int = child_h, _pw: int = par_w, _ph: int = par_h) -> int:
+            def _build_parent(
+                coord: Tuple[int, int],
+                _lvl: int = level,
+                _cw: int = child_w,
+                _ch: int = child_h,
+                _pw: int = par_w,
+                _ph: int = par_h,
+                _cbufs: Dict[Tuple[int, int], np.ndarray] = child_buffers,
+            ) -> Tuple[Tuple[int, int], Optional[np.ndarray], int]:
                 ptx, pty = coord
                 tile_x0 = ptx * ts
                 tile_y0 = pty * ts
                 out_w = min(ts, _pw - tile_x0)
                 out_h = min(ts, _ph - tile_y0)
                 if out_w <= 0 or out_h <= 0:
-                    return 0
+                    return coord, None, 0
 
                 child_x0 = ptx * 2 * ts
                 child_y0 = pty * 2 * ts
                 comp_w = min(ts * 2, _cw - child_x0)
                 comp_h = min(ts * 2, _ch - child_y0)
                 if comp_w <= 0 or comp_h <= 0:
-                    return 0
+                    return coord, None, 0
 
-                canvas = Image.new("RGB", (comp_w, comp_h), SKY_BG_RGB)
+                canvas = np.empty((comp_h, comp_w, 3), dtype=np.uint8)
+                canvas[...] = SKY_BG_ARR
                 for dy in (0, 1):
                     for dx in (0, 1):
                         ctx = ptx * 2 + dx
@@ -211,19 +295,24 @@ def update_tiles_for_chunks(
                         ch = min(ts, comp_h - cy_off)
                         if cw <= 0 or ch <= 0:
                             continue
-                        sub_img = _load_tile_or_blank(_lvl + 1, ctx, cty, cw, ch, files_dir=out_files_dir)
-                        canvas.paste(sub_img, (cx_off, cy_off))
+                        sub_arr = _get_lossless_child(_lvl + 1, ctx, cty, cw, ch, _cbufs)
+                        canvas[cy_off : cy_off + ch, cx_off : cx_off + cw] = sub_arr
 
-                down = canvas.resize((out_w, out_h), Image.Resampling.LANCZOS)
-                _save_jpeg_atomic(down, _tile_path(_lvl, ptx, pty, files_dir=out_files_dir), quality=95, subsampling=0)
-                return 1
+                down = _downsample_rgb(canvas, out_w, out_h)
+                _save_arr_jpeg_atomic(down, _tile_path(_lvl, ptx, pty, files_dir=out_files_dir), quality=95, subsampling=0)
+                return coord, down, 1
 
             if len(sorted_parents) <= 2:
-                for coord in sorted_parents:
-                    written += _build_parent(coord)
+                par_res = [_build_parent(c) for c in sorted_parents]
             else:
-                written += sum(pool.map(_build_parent, sorted_parents))
+                par_res = list(pool.map(_build_parent, sorted_parents))
 
+            for coord, buf, cnt in par_res:
+                written += cnt
+                if buf is not None:
+                    next_buffers[coord] = buf
+
+            child_buffers = next_buffers
             dirty_tiles = parent_dirty
 
     return written

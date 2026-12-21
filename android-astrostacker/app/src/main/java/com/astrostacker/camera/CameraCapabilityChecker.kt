@@ -154,6 +154,9 @@ class CameraCapabilityChecker(context: Context) {
                 ?.let { it.lower..it.upper }
 
             val colorCal = computeDaylightColorCalibration(chars)
+            val pixelArray = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            val tsSource = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+                ?: CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN
 
             return CameraCapabilitiesInfo(
                 cameraId = cameraId,
@@ -184,7 +187,10 @@ class CameraCapabilityChecker(context: Context) {
                 lowestFpsRange = lowestFps,
                 daylightWbGains = colorCal.wbGains,
                 cameraToLinearSrgbMatrix = colorCal.wbCameraToLinearSrgb,
-                hasColorCalibration = colorCal.valid
+                hasColorCalibration = colorCal.valid,
+                pixelArrayWidth = pixelArray?.width ?: 0,
+                pixelArrayHeight = pixelArray?.height ?: 0,
+                timestampRealtime = tsSource == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
             )
     }
 
