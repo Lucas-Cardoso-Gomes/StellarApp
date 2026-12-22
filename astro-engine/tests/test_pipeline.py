@@ -468,7 +468,7 @@ def run_live_server_integration(
 
     try:
         with httpx.Client(timeout=30.0) as client:
-            # Wait for both servers
+            # Wait for both servers to start listening
             for _ in range(40):
                 try:
                     r1 = client.get(f"{py_url}/health")
@@ -477,14 +477,32 @@ def run_live_server_integration(
                         r1.status_code == 200
                         and r1.json().get("service") == "astro-observatory-engine"
                         and r2.status_code == 200
-                        and r2.json().get("pythonEngineOnline")
                     ):
                         break
                 except Exception:
                     pass
                 time.sleep(0.5)
             else:
-                raise RuntimeError("Servers did not become healthy in time")
+                raise RuntimeError("Servers did not start in time")
+
+            # Contract §2: setup admin password on loopback (>= 10 chars) to acquire admin session cookie
+            r_setup = client.post(
+                f"{cs_url}/api/auth/setup",
+                json={"password": "StellarTestPassword2026!"},
+            )
+            assert r_setup.status_code in (200, 201, 204), f"Admin setup failed: {r_setup.status_code} {r_setup.text}"
+
+            # Now poll /api/health with admin session cookie until pythonEngineOnline is True
+            for _ in range(30):
+                try:
+                    r2 = client.get(f"{cs_url}/api/health")
+                    if r2.status_code == 200 and r2.json().get("pythonEngineOnline"):
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("C# backend did not report pythonEngineOnline=True in time")
 
             # Upload 1: Orion with telemetry.json (Guided)
             with orion_tiff.open("rb") as ft, orion_jpg.open("rb") as fj:

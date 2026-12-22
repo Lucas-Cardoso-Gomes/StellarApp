@@ -37,6 +37,7 @@ body {
   color: var(--text);
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
   height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -81,40 +82,6 @@ body {
   font-weight: 700;
   letter-spacing: 0.3px;
   white-space: nowrap;
-}
-
-.module-switcher {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-}
-
-.module-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--muted);
-  text-decoration: none;
-  white-space: nowrap;
-  transition: background 0.16s ease, color 0.16s ease;
-}
-
-.module-pill:hover {
-  color: var(--text);
-  background: rgba(56, 189, 248, 0.1);
-}
-
-.module-pill.active {
-  color: #04101c;
-  background: var(--accent);
 }
 
 .subtitle {
@@ -772,109 +739,6 @@ body.night-mode .toast {
   border-left: 2px solid var(--warn);
 }
 
-.captures-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.captures-header h2 {
-  font-size: 14px;
-}
-
-.captures-list {
-  flex: 1;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-right: 4px;
-}
-
-.capture-item {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px;
-  display: grid;
-  grid-template-columns: 64px 1fr;
-  gap: 10px;
-}
-
-.capture-item.selected {
-  border-color: var(--accent);
-}
-
-.capture-thumb {
-  width: 64px;
-  height: 64px;
-  border-radius: 6px;
-  object-fit: cover;
-  background: #000;
-  border: 1px solid var(--border);
-}
-
-.capture-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.capture-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 6px;
-}
-
-.capture-id {
-  font-family: Consolas, monospace;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.status-badge {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 4px;
-  text-transform: uppercase;
-}
-
-.status-COMPLETED { background: rgba(34, 197, 94, 0.2); color: var(--ok); }
-.status-FAILED { background: rgba(239, 68, 68, 0.2); color: var(--err); }
-.status-PENDING, .status-SOLVING_WCS, .status-BLENDING_MOSAIC, .status-GENERATING_TILES {
-  background: rgba(245, 158, 11, 0.2); color: var(--warn);
-}
-
-.capture-coords {
-  font-family: Consolas, monospace;
-  font-size: 11px;
-}
-
-.capture-detail {
-  font-size: 11px;
-  color: var(--muted);
-}
-
-.capture-actions {
-  display: flex;
-  gap: 6px;
-  margin-top: 2px;
-  flex-wrap: wrap;
-}
-
-.captures-header-actions {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-}
-
-.clickable {
-  cursor: pointer;
-}
-
 .btn-warn {
   border-color: rgba(245, 158, 11, 0.45);
   color: var(--warn);
@@ -1249,23 +1113,6 @@ body.night-mode .sphere-container {
   font-size: 11px;
 }
 
-/* Sidebar capture layer badges */
-.layer-badge-chip {
-  font-size: 10px;
-  font-family: Consolas, monospace;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(56, 189, 248, 0.14);
-  color: var(--accent);
-  border: 1px solid rgba(56, 189, 248, 0.28);
-}
-
-.layer-badge-hidden {
-  background: rgba(148, 163, 184, 0.14);
-  color: var(--muted);
-  border-color: rgba(148, 163, 184, 0.3);
-}
-
 /* --- Photo Layers & Overlap Configuration Modal --- */
 .photo-config-modal {
   width: min(96vw, 1220px);
@@ -1344,10 +1191,9 @@ body.night-mode .sphere-container {
   border-radius: 6px;
   padding: 6px 8px;
   font-size: 12px;
-  outline: none;
 }
 
-.overlap-filter-select:focus {
+.overlap-filter-select:focus-visible {
   border-color: var(--accent);
 }
 
@@ -1986,10 +1832,15 @@ body.night-mode .sky-search-card {
   flex: 1;
   background: transparent;
   border: none;
-  outline: none;
   color: var(--text);
   font-size: 14px;
   min-width: 0;
+}
+
+.sky-search-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 .sky-search-input::placeholder {
@@ -2131,12 +1982,11 @@ body.night-mode .sky-search-item.active {
   background: var(--surface-2);
   color: var(--text);
   font-size: 13px;
-  outline: none;
 }
 
-.modal-form input[type="password"]:focus,
-.modal-form input[type="text"]:focus,
-.sys-security-form input[type="password"]:focus {
+.modal-form input[type="password"]:focus-visible,
+.modal-form input[type="text"]:focus-visible,
+.sys-security-form input[type="password"]:focus-visible {
   border-color: var(--accent);
 }
 
@@ -2399,6 +2249,7 @@ body.night-mode .sys-card {
   flex-direction: column;
   gap: 7px;
   max-height: calc(100vh - 180px);
+  max-height: calc(100dvh - 180px);
 }
 
 .fp-pick-coords {

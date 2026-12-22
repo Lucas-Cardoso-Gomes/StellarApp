@@ -170,6 +170,7 @@
     constructor(opts) {
       this.getCaptures = opts.getCaptures;
       this.onLocateOnMap = opts.onLocateOnMap || null;
+      this.onComparePair = opts.onComparePair || null;
       this.onApplied = opts.onApplied || null;
       this.onOverlapCountUpdate = opts.onOverlapCountUpdate || null;
 
@@ -184,6 +185,7 @@
       this.previewLoading = document.getElementById("overlapPreviewLoading");
       this.controlsContainer = document.getElementById("overlapLayerControls");
       this.statusEl = document.getElementById("photoConfigStatus");
+      this.btnComparePair = document.getElementById("btnCompareOverlapPair");
       this.btnSwapPair = document.getElementById("btnSwapOverlapPair");
       this.btnMarkResolved = document.getElementById("btnMarkOverlapResolved");
       this.btnLocateOverlap = document.getElementById("btnLocateOverlap");
@@ -255,6 +257,19 @@
         this.previewZoom = 1.0;
         this._prepareAndRenderPreview();
       });
+
+      if (this.btnComparePair) {
+        this.btnComparePair.addEventListener("click", () => {
+          if (!this.selection || this.selection.captureIds.length < 2 || !this.onComparePair) return;
+          const sorted = this._sortByTopFirst(this.selection.captureIds);
+          const capA = this.capturesById.get(sorted[0]);
+          const capB = this.capturesById.get(sorted[1]);
+          if (capA && capB) {
+            this.close();
+            this.onComparePair(capA, capB);
+          }
+        });
+      }
 
       this.btnSwapPair.addEventListener("click", () => {
         if (!this.selection || this.selection.captureIds.length < 2) return;
@@ -1193,6 +1208,7 @@
       container.innerHTML = "";
 
       if (!this.selection || !this.selection.captureIds.length) {
+        if (this.btnComparePair) this.btnComparePair.classList.add("hidden");
         this.btnSwapPair.classList.add("hidden");
         if (this.btnMarkResolved) this.btnMarkResolved.classList.add("hidden");
         this.btnLocateOverlap.classList.add("hidden");
@@ -1200,6 +1216,7 @@
       }
 
       const sortedIds = this._sortByTopFirst(this.selection.captureIds);
+      if (this.btnComparePair) this.btnComparePair.classList.toggle("hidden", sortedIds.length < 2 || !this.onComparePair);
       this.btnSwapPair.classList.toggle("hidden", sortedIds.length < 2);
       if (this.btnMarkResolved) {
         const selKeys = this._pairKeysInSelection(this.selection);

@@ -1,11 +1,15 @@
 package com.astrostacker.ui.screens
 
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import android.view.View
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -33,31 +38,50 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size as ComposeSize
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.astrostacker.astro.MosaicPlanMode
+import com.astrostacker.astro.MosaicPlanState
+import com.astrostacker.astro.SkyGuidanceEngine
+import com.astrostacker.astro.SkyGuidanceState
 import com.astrostacker.data.model.CameraCapabilitiesInfo
 import com.astrostacker.data.model.CameraStops
 import com.astrostacker.data.model.CaptureSettings
+import com.astrostacker.data.model.IncompleteSessionInfo
 import com.astrostacker.data.model.IntervalometerPhase
 import com.astrostacker.data.model.IntervalometerState
 import com.astrostacker.data.model.LiveCameraFeedback
 import com.astrostacker.data.model.LivePointingState
 import com.astrostacker.data.model.StretchMode
+import com.astrostacker.sensors.AstronomyMath
 import com.astrostacker.sensors.CelestialTelemetryCollector
+import com.astrostacker.sensors.CompassCalibration
+import com.astrostacker.storage.DiskSpaceEstimate
+import com.astrostacker.storage.MasterDarkRecord
 import com.astrostacker.ui.viewmodel.QuickCapturePreset
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @Composable
 fun CaptureScreen(
@@ -68,6 +92,14 @@ fun CaptureScreen(
     pointing: LivePointingState,
     liveFeedback: LiveCameraFeedback,
     cameraError: String?,
+    redNightVision: Boolean,
+    matchingMasterDark: MasterDarkRecord?,
+    darkCount: Int,
+    diskSpaceEstimate: DiskSpaceEstimate?,
+    skyGuidance: SkyGuidanceState,
+    mosaicPlan: MosaicPlanState,
+    compassCalibration: CompassCalibration,
+    incompleteSessions: List<IncompleteSessionInfo>,
     onSelectCamera: (String) -> Unit,
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: () -> Unit,
@@ -83,11 +115,48 @@ fun CaptureScreen(
     onStretchModeChange: (StretchMode) -> Unit,
     onApplyPreset: (QuickCapturePreset) -> Unit,
     onStartCapture: () -> Unit,
-    onCancelCapture: () -> Unit
+    onStartDarkCapture: () -> Unit,
+    onCancelCapture: () -> Unit,
+    onToggleGuidance: (Boolean) -> Unit,
+    onRefreshCoverage: () -> Unit,
+    onStartMosaic: (MosaicPlanMode) -> Unit,
+    onStopMosaic: () -> Unit,
+    onToggleMosaicAuto: (Boolean) -> Unit,
+    onSkipMosaicTile: () -> Unit,
+    onDeleteIncomplete: (String) -> Unit
 ) {
-    val isBusy = intervalState.phase == IntervalometerPhase.COUNTDOWN ||
-        intervalState.phase == IntervalometerPhase.CAPTURING ||
-        intervalState.phase == IntervalometerPhase.STACKING
+    val isBusy = intervalState.phase.isBusy
+    var showDarkDialog by remember { mutableStateOf(false) }
+
+    if (showDarkDialog) {
+        AlertDialog(
+            onDismissRequest = { showDarkDialog = false },
+            title = { Text("Capturar Master Dark (9×)") },
+            text = {
+                Text(
+                    "Cubra completamente a lente traseira (ex.: sobre uma superfície escura ou pano preto) " +
+                        "sem deixar luz entrar.\n\n" +
+                        "Serão capturados 9 frames em ${CameraStops.formatExposure(settings.exposureSeconds)} @ ISO ${settings.iso} " +
+                        "para gerar o Master Dark mediano desta câmera e subtrair ruído térmico e pixels quentes automaticamente."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDarkDialog = false
+                        onStartDarkCapture()
+                    }
+                ) {
+                    Text("Iniciar Darks", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDarkDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
 
     val fovH = capabilities?.let {
         CelestialTelemetryCollector.computeFovDeg(it.sensorWidthMm.toDouble(), it.focalLengthMm.toDouble())
@@ -110,6 +179,22 @@ fun CaptureScreen(
     val isoStopIdx = CameraStops.nearestIsoIndex(isoStops, settings.iso)
     val maxAnalogIso = capabilities?.maxAnalogIso ?: 1600
     val isAboveAnalogIso = settings.iso > maxAnalogIso
+    val guideColor = if (redNightVision) Color(0xFFFF3333) else Color(0xFF22C55E)
+
+    // Red-only hardware layer Paint for scotopic night vision on TextureView
+    val redNightPaint = remember {
+        Paint().apply {
+            val cm = ColorMatrix(
+                floatArrayOf(
+                    0.35f, 0.50f, 0.15f, 0f, 0f,
+                    0f, 0f, 0f, 0f, 0f,
+                    0f, 0f, 0f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+            colorFilter = ColorMatrixColorFilter(cm)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -143,7 +228,44 @@ fun CaptureScreen(
             }
         }
 
-        // Viewfinder + Focus Assist Crosshair + Live Telemetry HUD
+        // Compass figure-8 calibration prompt when magnetometer accuracy is low
+        if (pointing.needsCompassCalibration) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.16f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Bússola com baixa precisão — movimente o celular em formato de 8 no ar para calibrar o magnetômetro.",
+                    color = MaterialTheme.colorScheme.error,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+            }
+        }
+
+        // Disk space warning banner
+        if (diskSpaceEstimate?.warningMessage != null) {
+            val isBlocking = !diskSpaceEstimate.hasEnoughToStart
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isBlocking) {
+                        MaterialTheme.colorScheme.error.copy(alpha = 0.2f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = diskSpaceEstimate.warningMessage,
+                    color = if (isBlocking) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+            }
+        }
+
+        // Viewfinder + Focus Reticle + Guided Sky / Mosaic HUD + Red Night Filter
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -158,6 +280,9 @@ fun CaptureScreen(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     TextureView(ctx).apply {
+                        if (redNightVision) {
+                            setLayerType(View.LAYER_TYPE_HARDWARE, redNightPaint)
+                        }
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                                 configurePreviewTransform(this@apply, w, h, previewSize, sensorOrientation)
@@ -178,24 +303,104 @@ fun CaptureScreen(
                     if (tv.width > 0 && tv.height > 0) {
                         configurePreviewTransform(tv, tv.width, tv.height, previewSize, sensorOrientation)
                     }
+                    // Apply/remove true red-channel-only hardware filter for scotopic night vision
+                    if (redNightVision) {
+                        tv.setLayerType(View.LAYER_TYPE_HARDWARE, redNightPaint)
+                        tv.alpha = 0.78f
+                    } else {
+                        tv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        tv.alpha = 1.0f
+                    }
                 }
             )
 
-            // Focus reticle overlay
-            val reticleColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+            // Additional subtle red tint scrim in night mode
+            if (redNightVision) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x33660000))
+                )
+            }
+
+            // Focus reticle + FOV box + Guided Capture / Mosaic Target Direction Arrow
+            val reticleColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+            val activeMosaicTile = if (mosaicPlan.active) mosaicPlan.currentTile else null
+
+            val targetDeltaAz: Double?
+            val targetDeltaAlt: Double?
+            val targetErrorDeg: Double?
+            if (activeMosaicTile != null) {
+                targetDeltaAz = AstronomyMath.wrapSigned180(activeMosaicTile.targetAzDeg - pointing.azimuthTrueDeg)
+                targetDeltaAlt = activeMosaicTile.targetAltDeg - pointing.altitudeDeg
+                targetErrorDeg = SkyGuidanceEngine.errorToTileDeg(pointing, activeMosaicTile)
+            } else if (skyGuidance.enabled && skyGuidance.targetAzDeg != null && skyGuidance.targetAltDeg != null) {
+                targetDeltaAz = skyGuidance.deltaAzDeg
+                targetDeltaAlt = skyGuidance.deltaAltDeg
+                targetErrorDeg = skyGuidance.angularDistDeg
+            } else {
+                targetDeltaAz = null
+                targetDeltaAlt = null
+                targetErrorDeg = null
+            }
+
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val cx = size.width / 2f
                 val cy = size.height / 2f
+                // FOV framing box
+                val boxW = size.width * 0.76f
+                val boxH = size.height * 0.76f
+                drawRect(
+                    color = reticleColor.copy(alpha = 0.28f),
+                    topLeft = Offset(cx - boxW / 2f, cy - boxH / 2f),
+                    size = ComposeSize(boxW, boxH),
+                    style = Stroke(1.5f)
+                )
+                // Central focus reticle
                 drawCircle(
                     color = reticleColor,
                     radius = 28f,
                     center = Offset(cx, cy),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(2f)
+                    style = Stroke(2f)
                 )
                 drawLine(reticleColor, Offset(cx - 42f, cy), Offset(cx - 14f, cy), strokeWidth = 2f)
                 drawLine(reticleColor, Offset(cx + 14f, cy), Offset(cx + 42f, cy), strokeWidth = 2f)
                 drawLine(reticleColor, Offset(cx, cy - 42f), Offset(cx, cy - 14f), strokeWidth = 2f)
                 drawLine(reticleColor, Offset(cx, cy + 14f), Offset(cx, cy + 42f), strokeWidth = 2f)
+
+                // Direction arrow toward target (Mosaic tile or nearest uncovered sky region)
+                if (targetDeltaAz != null && targetDeltaAlt != null && targetErrorDeg != null) {
+                    val onTarget = targetErrorDeg <= (if (activeMosaicTile != null) mosaicPlan.toleranceDeg.toDouble() else 4.0)
+                    val arrowColor = if (onTarget) guideColor else Color(0xFFF59E0B)
+                    if (onTarget) {
+                        drawCircle(
+                            color = guideColor,
+                            radius = 38f,
+                            center = Offset(cx, cy),
+                            style = Stroke(3.5f)
+                        )
+                    } else {
+                        // Screen X = +deltaAz (right), Screen Y = -deltaAlt (up)
+                        val angle = atan2(-targetDeltaAlt, targetDeltaAz).toFloat()
+                        val rStart = 52f
+                        val rTip = 105f
+                        val sx = cx + cos(angle) * rStart
+                        val sy = cy + sin(angle) * rStart
+                        val tx = cx + cos(angle) * rTip
+                        val ty = cy + sin(angle) * rTip
+                        drawLine(arrowColor, Offset(sx, sy), Offset(tx, ty), strokeWidth = 4f)
+                        val headLen = 18f
+                        val leftAng = angle + 2.55f
+                        val rightAng = angle - 2.55f
+                        val path = Path().apply {
+                            moveTo(tx, ty)
+                            lineTo(tx + cos(leftAng) * headLen, ty + sin(leftAng) * headLen)
+                            lineTo(tx + cos(rightAng) * headLen, ty + sin(rightAng) * headLen)
+                            close()
+                        }
+                        drawPath(path, color = arrowColor)
+                    }
+                }
             }
 
             // Telemetry + Real Camera2 Feedback HUD top-left
@@ -203,7 +408,7 @@ fun CaptureScreen(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(8.dp)
-                    .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(6.dp))
                     .padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
                 Text(
@@ -216,13 +421,20 @@ fun CaptureScreen(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp
                 )
+                val gpsLabel = when {
+                    pointing.waitingForGps -> "Aguardando GPS..."
+                    pointing.hasGpsFix -> pointing.gpsAccuracyM?.let {
+                        String.format(Locale.US, "GPS OK (±%.0fm)", it)
+                    } ?: "GPS OK"
+                    else -> "Aguardando GPS..."
+                }
                 Text(
                     text = String.format(
                         Locale.US,
-                        "FOV %.1f°×%.1f° | ACC %d | GPS %s",
-                        fovH, fovV, pointing.sensorAccuracy, if (pointing.hasGpsFix) "OK" else "..."
+                        "FOV %.1f°×%.1f° | ACC %d | %s",
+                        fovH, fovV, pointing.sensorAccuracy, gpsLabel
                     ),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (pointing.hasGpsFix) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp
                 )
@@ -232,6 +444,7 @@ fun CaptureScreen(
                         if (capabilities?.hasColorCalibration == true) add("D65")
                         if (liveFeedback.hasLensShadingMap) add("LSC")
                         if (liveFeedback.hasDynamicBlackLevel) add("DBL")
+                        if (matchingMasterDark != null) add("DARK")
                     }.joinToString("·")
                     Text(
                         text = "LIVE: $liveExp • ISO ${liveFeedback.actualIso}" +
@@ -240,6 +453,94 @@ fun CaptureScreen(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp
                     )
+                }
+                if (compassCalibration.sampleCount > 0) {
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "CAL BÚSSOLA: ΔAz %+.1f° ΔAlt %+.1f° (%d)",
+                            compassCalibration.azOffsetDeg, compassCalibration.altOffsetDeg, compassCalibration.sampleCount
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp
+                    )
+                }
+            }
+
+            // Guided Capture / Active Mosaic Target HUD top-right
+            if (activeMosaicTile != null || skyGuidance.enabled) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .background(Color.Black.copy(alpha = 0.76f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.End
+                ) {
+                    if (activeMosaicTile != null) {
+                        val err = targetErrorDeg ?: 0.0
+                        Text(
+                            text = "MOSAICO ${mosaicPlan.completedCount + 1}/${mosaicPlan.tiles.size}",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
+                        )
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "Alvo Az %.0f° Alt %.0f° (Δ%.1f°)",
+                                activeMosaicTile.targetAzDeg, activeMosaicTile.targetAltDeg, err
+                            ),
+                            color = MaterialTheme.colorScheme.onBackground,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+                        val steadyTxt = when {
+                            mosaicPlan.steadyHoldSec > 0f -> String.format(Locale.US, "Disparando em %.1fs...", 2.0f - mosaicPlan.steadyHoldSec)
+                            err <= mosaicPlan.toleranceDeg -> if (pointing.isSteady) "No alvo!" else "Estabilize..."
+                            else -> "Siga a seta"
+                        }
+                        Text(
+                            text = steadyTxt,
+                            color = if (err <= mosaicPlan.toleranceDeg) guideColor else Color(0xFFF59E0B),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+                    } else if (skyGuidance.enabled) {
+                        Text(
+                            text = "Cobertura FOV: ${skyGuidance.currentFovCoveragePct}%",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
+                        )
+                        if (skyGuidance.isLoading) {
+                            Text("Carregando mapa...", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else if (skyGuidance.error != null) {
+                            Text(skyGuidance.error, fontSize = 9.sp, color = MaterialTheme.colorScheme.error)
+                        } else if (skyGuidance.targetAzDeg != null && skyGuidance.targetAltDeg != null) {
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "Lacuna >25°: Az %.0f° Alt %.0f°",
+                                    skyGuidance.targetAzDeg, skyGuidance.targetAltDeg
+                                ),
+                                color = MaterialTheme.colorScheme.onBackground,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp
+                            )
+                            Text(
+                                text = String.format(Locale.US, "Distância: %.1f°", skyGuidance.angularDistDeg ?: 0.0),
+                                color = Color(0xFFF59E0B),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp
+                            )
+                        } else if (skyGuidance.hasCoverageData) {
+                            Text("Céu >25° coberto!", fontSize = 10.sp, color = guideColor)
+                        }
+                    }
                 }
             }
 
@@ -296,6 +597,109 @@ fun CaptureScreen(
             }
         }
 
+        // Guided Capture & Automatic Mosaic Planner Controls
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Guia do Céu & Plano de Mosaico", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = skyGuidance.enabled,
+                            onClick = { onToggleGuidance(!skyGuidance.enabled) },
+                            enabled = !isBusy,
+                            label = { Text("Lacunas", fontSize = 10.sp) }
+                        )
+                        if (skyGuidance.enabled) {
+                            OutlinedButton(
+                                onClick = onRefreshCoverage,
+                                enabled = !isBusy && !skyGuidance.isLoading,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("Atualizar", fontSize = 10.sp)
+                            }
+                        }
+                    }
+                }
+
+                if (!mosaicPlan.active) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        MosaicPlanMode.entries.forEach { mode ->
+                            OutlinedButton(
+                                onClick = { onStartMosaic(mode) },
+                                enabled = !isBusy,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp)
+                            ) {
+                                Text(mode.label, fontSize = 10.sp, maxLines = 1)
+                            }
+                        }
+                    }
+                } else {
+                    val progress = if (mosaicPlan.tiles.isNotEmpty()) {
+                        mosaicPlan.completedCount.toFloat() / mosaicPlan.tiles.size
+                    } else 0f
+                    Text(
+                        text = if (mosaicPlan.isComplete) {
+                            "Mosaico concluído (${mosaicPlan.completedCount}/${mosaicPlan.tiles.size} tiles)!"
+                        } else {
+                            "${mosaicPlan.mode.label}: ${mosaicPlan.completedCount}/${mosaicPlan.tiles.size} tiles (sobreposição 30%)"
+                        },
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                    if (mosaicPlan.steadyHoldSec > 0f) {
+                        LinearProgressIndicator(
+                            progress = { (mosaicPlan.steadyHoldSec / 2.0f).coerceIn(0f, 1f) },
+                            color = guideColor,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = mosaicPlan.autoTriggerEnabled,
+                            onClick = { onToggleMosaicAuto(!mosaicPlan.autoTriggerEnabled) },
+                            enabled = !isBusy,
+                            label = { Text("Auto-disparo (2s)", fontSize = 10.sp) }
+                        )
+                        OutlinedButton(
+                            onClick = onSkipMosaicTile,
+                            enabled = !isBusy && !mosaicPlan.isComplete,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text("Pular", fontSize = 10.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onStopMosaic,
+                            enabled = !isBusy,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text("Encerrar", fontSize = 10.sp)
+                        }
+                    }
+                }
+            }
+        }
+
         // Intervalometer Progress Card
         if (intervalState.phase != IntervalometerPhase.IDLE) {
             Card(
@@ -310,7 +714,7 @@ fun CaptureScreen(
                         fontSize = 13.sp
                     )
                     val progress = when (intervalState.phase) {
-                        IntervalometerPhase.COUNTDOWN -> 0.05f
+                        IntervalometerPhase.COUNTDOWN, IntervalometerPhase.WAITING_GPS -> 0.05f
                         IntervalometerPhase.CAPTURING ->
                             if (intervalState.totalFrames > 0) intervalState.currentFrame.toFloat() / intervalState.totalFrames else 0f
                         IntervalometerPhase.STACKING -> intervalState.stackingProgress.coerceIn(0f, 1f)
@@ -321,6 +725,20 @@ fun CaptureScreen(
                         progress = { progress },
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (intervalState.failedFrames > 0) {
+                        Text(
+                            text = "Frames bons: ${intervalState.goodFrames} • Pulados/falhos: ${intervalState.failedFrames}",
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 11.sp
+                        )
+                    }
+                    intervalState.warning?.let { warn ->
+                        Text(
+                            text = warn,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 11.sp
+                        )
+                    }
                     if (intervalState.estimatedRemainingSec > 0f && isBusy) {
                         Text(
                             text = "Restante estimado: ${formatDuration(intervalState.estimatedRemainingSec)}",
@@ -332,7 +750,39 @@ fun CaptureScreen(
             }
         }
 
-        // Multi-lens RAW camera selector (shown when device exposes >1 RAW back lens)
+        // Preserved RAW sessions notice (if a previous capture was interrupted)
+        if (incompleteSessions.isNotEmpty()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Sessões RAW preservadas (${incompleteSessions.size})",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp
+                    )
+                    incompleteSessions.forEach { inc ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${inc.captureId.take(8)}… (${inc.frameCount} RAWs) — ${inc.reason}",
+                                fontSize = 10.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { onDeleteIncomplete(inc.captureId) }) {
+                                Text("Limpar", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Multi-lens RAW camera selector
         val rawCameras = remember(availableCameras) { availableCameras.filter { it.isRawSupported } }
         if (rawCameras.size > 1) {
             Row(
@@ -359,7 +809,7 @@ fun CaptureScreen(
             }
         }
 
-        // Quick Capture Presets (automatically adapted to sensor limits & analog ISO)
+        // Quick Capture Presets (Mosaico [NPF], Céu Urbano, Via Láctea)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -384,7 +834,6 @@ fun CaptureScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Exposure across full real sensor shutter range
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Exposição", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     val rangeHint = capabilities?.let {
@@ -491,10 +940,14 @@ fun CaptureScreen(
                     enabled = !isBusy
                 )
 
-                // Frame count (1 - 200)
+                // Frame count (1 - 200) — κ label dynamically reflects actual settings.sigmaKappa
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
-                        text = if (settings.frameCount == 1) "Frames (Foto única RAW)" else "Frames (Sigma Clipping κ=2.5)",
+                        text = if (settings.frameCount == 1) {
+                            "Frames (Foto única RAW)"
+                        } else {
+                            String.format(Locale.US, "Frames (Sigma Clipping κ=%.1f)", settings.sigmaKappa)
+                        },
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium
                     )
@@ -506,6 +959,37 @@ fun CaptureScreen(
                     valueRange = 1f..200f,
                     enabled = !isBusy
                 )
+
+                // Master Dark status + Capture Darks button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (matchingMasterDark != null) {
+                                "Master Dark compatível (${matchingMasterDark.meta.frameCount}×)"
+                            } else {
+                                "Sem Master Dark para este exp/ISO ($darkCount salvos)"
+                            },
+                            fontSize = 11.sp,
+                            color = if (matchingMasterDark != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { showDarkDialog = true },
+                        enabled = !isBusy && capabilities?.isRawSupported == true,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text("Capturar darks", fontSize = 11.sp)
+                    }
+                }
 
                 // Timer & Stretch Mode row
                 Row(
@@ -567,12 +1051,17 @@ fun CaptureScreen(
                     .fillMaxWidth()
                     .height(50.dp)
             ) {
-                Text("CANCELAR SEQUÊNCIA", fontWeight = FontWeight.Bold)
+                val label = when {
+                    intervalState.isDarkSession -> "CANCELAR DARKS"
+                    intervalState.phase == IntervalometerPhase.STACKING -> "CANCELAR EMPILHAMENTO"
+                    else -> "CANCELAR SEQUÊNCIA"
+                }
+                Text(label, fontWeight = FontWeight.Bold)
             }
         } else {
             Button(
                 onClick = onStartCapture,
-                enabled = capabilities?.isRawSupported == true,
+                enabled = capabilities?.isRawSupported == true && diskSpaceEstimate?.hasEnoughToStart != false,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(52.dp)
@@ -621,7 +1110,6 @@ private fun configurePreviewTransform(
         matrix.postScale(scale, scale, centerX, centerY)
         matrix.postRotate((90 * (rotation - 2)).toFloat(), centerX, centerY)
     } else {
-        // Portrait (ROTATION_0 / ROTATION_180): TextureView already rotates camera buffer by sensorOrientation
         val sensorRotated = (sensorOrientation == 90 || sensorOrientation == 270)
         val bufW = if (sensorRotated) previewSize.height.toFloat() else previewSize.width.toFloat()
         val bufH = if (sensorRotated) previewSize.width.toFloat() else previewSize.height.toFloat()

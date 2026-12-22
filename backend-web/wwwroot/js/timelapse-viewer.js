@@ -5,8 +5,13 @@
   const MAX_FOV_H_DEG = 430.0;
   const BASE_STEP_DURATION_MS = 1850; // 1x speed duration per photo promotion
   const END_HOLD_MS = 950; // brief pause on final frame before looping
-  const MAX_CONCURRENT_TEX_LOADS = 6;
-  const HIGH_RES_MAX_DIM = 3072;
+  const MAX_CONCURRENT_TEX_LOADS = 4;
+  const HIGH_RES_MAX_DIM = 2048;
+  const MAX_LRU_TEXTURES = 24;
+
+  function isPowerOf2(v) {
+    return v > 0 && (v & (v - 1)) === 0;
+  }
 
   function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
@@ -461,6 +466,7 @@
       this.onClickSky = opts.onClickSky || null;
       this.onViewChange = opts.onViewChange || null;
       this.onStateChange = opts.onStateChange || null;
+      this.onRenderOverlays = opts.onRenderOverlays || null;
       this.getOverlayData = opts.getOverlayData || (() => ({}));
 
       // 2D Equirectangular Camera State: camU in [0..1], camV in [0..1]
@@ -489,11 +495,15 @@
       this._lastTickTime = 0;
       this._lastFollowedIndex = -1;
 
-      // Texture cache across refreshes: captureId -> { tex, tier: 'none'|'loading'|'preview'|'full', upgrading, width, height, imgEl }
+      // Texture cache across refreshes: captureId -> { tex, tier: 'none'|'queued'|'preview'|'full'|'error', upgrading, width, height, imgEl, lastUsed }
       this.texCache = new Map();
       this.texQueue = [];
       this.inFlightLoads = 0;
-      this.maxTexSize = 4096;
+      this.maxTexSize = 2048;
+      this.frameCounter = 0;
+      this.contextLost = false;
+      this.isWebGL2 = false;
+      this.dpr = 1;
 
       // Offscreen FBOs for artifact-free smooth crossfading between keyframe k and k+1
       this.fboA = null;
@@ -526,12 +536,16 @@
 
     _initWebGL() {
       try {
+        const attrs = { antialias: false, alpha: false, depth: false, premultipliedAlpha: true };
+        const gl2 = this.glCanvas.getContext("webgl2", attrs);
         const gl =
-          this.glCanvas.getContext("webgl", { antialias: false, alpha: false, depth: false, premultipliedAlpha: true }) ||
+          gl2 ||
+          this.glCanvas.getContext("webgl", attrs) ||
           this.glCanvas.getContext("experimental-webgl", { antialias: false, alpha: false, depth: false });
         if (!gl) return;
         this.gl = gl;
-        this.maxTexSize = Math.min(HIGH_RES_MAX_DIM, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096);
+        this.isWebGL2 = Boolean(gl2);
+        this.maxTexSize = Math.min(HIGH_RES_MAX_DIM, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 2048);
 
         this.solidProg = createProgram(gl, MAP_QUAD_VS, SOLID_FS);
         this.photoProg = createProgram(gl, MAP_QUAD_VS, PHOTO_WCS_FS);
@@ -724,7 +738,19 @@
     }
 
     _queueMissingTextures() {
-      for (const layer of this.layers) {
+      if (this.contextLost) return;
+      const n = this.layers.length;
+      if (n === 0) return;
+      const center = clamp(Math.round(this.position), 0, n - 1);
+      // Prioritize layers around current playhead up to MAX_LRU_TEXTURES
+      const indices = [];
+      for (let i = 0; i < n; i++) indices.push(i);
+      indices.sort((a, b) => Math.abs(a - center) - Math.abs(b - center));
+      const budget = Math.min(n, MAX_LRU_TEXTURES);
+      const prioritySet = new Set(indices.slice(0, budget));
+
+      for (const i of indices) {
+        const layer = this.layers[i];
         let entry = this.texCache.get(layer.captureId);
         if (!entry) {
           entry = {
@@ -733,6 +759,7 @@
             tier: "none",
             upgrading: false,
             imgEl: null,
+            lastUsed: 0,
             previewUrl: layer.previewUrl,
             fullImageUrl: layer.fullImageUrl,
             wcsW: layer.wcsW,
@@ -745,25 +772,62 @@
           entry.wcsW = layer.wcsW;
           entry.wcsH = layer.wcsH;
         }
-        if (entry.tier === "none") {
+        if (entry.tier === "none" && prioritySet.has(i)) {
           entry.tier = "queued";
+          entry.lastUsed = this.frameCounter;
           this.texQueue.push({ entry, kind: "preview" });
         }
       }
       this._pumpTextureQueue();
     }
 
+    _evictLruTextures(protectedIds = null) {
+      const gl = this.gl;
+      if (!gl || this.contextLost) return;
+      const gpuEntries = [];
+      for (const e of this.texCache.values()) {
+        if (e.tex) gpuEntries.push(e);
+      }
+      if (gpuEntries.length <= MAX_LRU_TEXTURES) return;
+      const center = Math.round(this.position);
+      const idxById = new Map();
+      this.layers.forEach((l, idx) => idxById.set(l.captureId, idx));
+      gpuEntries.sort((a, b) => {
+        const aProt = protectedIds && protectedIds.has(a.captureId) ? 1 : 0;
+        const bProt = protectedIds && protectedIds.has(b.captureId) ? 1 : 0;
+        if (aProt !== bProt) return aProt - bProt;
+        if (a.lastUsed !== b.lastUsed) return a.lastUsed - b.lastUsed;
+        const da = Math.abs((idxById.get(a.captureId) ?? center) - center);
+        const db = Math.abs((idxById.get(b.captureId) ?? center) - center);
+        return db - da;
+      });
+      const toEvict = gpuEntries.length - MAX_LRU_TEXTURES;
+      for (let i = 0; i < toEvict; i++) {
+        const e = gpuEntries[i];
+        if (protectedIds && protectedIds.has(e.captureId)) continue;
+        try {
+          gl.deleteTexture(e.tex);
+        } catch {}
+        e.tex = null;
+        e.imgEl = null;
+        e.tier = "none";
+        e.upgrading = false;
+      }
+    }
+
     _uploadImageToTexture(img) {
       const gl = this.gl;
-      if (!gl) return null;
+      if (!gl || this.contextLost) return null;
 
       let source = img;
       const nw = img.naturalWidth || img.width;
       const nh = img.naturalHeight || img.height;
+      let tw = nw;
+      let th = nh;
       if (Math.max(nw, nh) > this.maxTexSize) {
         const sc = this.maxTexSize / Math.max(nw, nh);
-        const tw = Math.max(1, Math.round(nw * sc));
-        const th = Math.max(1, Math.round(nh * sc));
+        tw = Math.max(1, Math.round(nw * sc));
+        th = Math.max(1, Math.round(nh * sc));
         const off = document.createElement("canvas");
         off.width = tw;
         off.height = th;
@@ -776,13 +840,19 @@
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      if (this.isWebGL2 || (isPowerOf2(tw) && isPowerOf2(th))) {
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      } else {
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      }
       return tex;
     }
 
     _pumpTextureQueue() {
+      if (this.contextLost) return;
       while (this.inFlightLoads < MAX_CONCURRENT_TEX_LOADS && this.texQueue.length > 0) {
         const task = this.texQueue.shift();
         if (!task || !task.entry) continue;
@@ -795,9 +865,10 @@
         this.inFlightLoads++;
         const img = new Image();
         img.crossOrigin = "anonymous";
+        img.decoding = "async";
         img.onload = () => {
           this.inFlightLoads = Math.max(0, this.inFlightLoads - 1);
-          if (this.texCache.get(entry.captureId) !== entry) {
+          if (this.texCache.get(entry.captureId) !== entry || this.contextLost) {
             this._pumpTextureQueue();
             return;
           }
@@ -823,16 +894,23 @@
               }
               entry.tex = newTex;
             }
+            // Release DOM image reference after GPU upload to keep memory low
+            entry.imgEl = null;
+          } else {
+            entry.imgEl = img;
           }
-          entry.imgEl = img;
+          entry.lastUsed = this.frameCounter;
           entry.tier = kind === "full" ? "full" : "preview";
+          this._evictLruTextures(new Set([entry.captureId]));
 
-          // Queue high-res upgrade after initial previews finish so stars are crisp at deep zoom
+          // Queue high-res upgrade only when near current playhead & cache fits comfortably
+          const activeLayer = this._getEffectiveDisplayLayer();
           if (
             kind === "preview" &&
             entry.fullImageUrl &&
             !entry.upgrading &&
-            Math.max(entry.wcsW, entry.wcsH) > 1650
+            Math.max(entry.wcsW, entry.wcsH) > 1650 &&
+            (this.layers.length <= MAX_LRU_TEXTURES || activeLayer?.captureId === entry.captureId)
           ) {
             entry.upgrading = true;
             this.texQueue.push({ entry, kind: "full" });
@@ -1136,6 +1214,10 @@
     }
 
     flyTo(raDeg, decDeg, skyFovDeg, durationMs = 480) {
+      if (window.SkyUtil?.prefersReducedMotion?.() || durationMs <= 0) {
+        this.setView(raDeg, decDeg, skyFovDeg);
+        return;
+      }
       const raNorm = normRaDeg(raDeg);
       const targetU = (360.0 - raNorm) / 360.0;
       const targetV = (90.0 - clamp(decDeg, -89.8, 89.8)) / 180.0;
@@ -1243,13 +1325,22 @@
         this.glCanvas.width = cw;
         this.glCanvas.height = ch;
       }
-      if (this.overlayCanvas.width !== w || this.overlayCanvas.height !== h) {
-        this.overlayCanvas.width = w;
-        this.overlayCanvas.height = h;
+      if (this.overlayCanvas.width !== cw || this.overlayCanvas.height !== ch) {
+        this.overlayCanvas.width = cw;
+        this.overlayCanvas.height = ch;
+        this.overlayCanvas.style.width = `${w}px`;
+        this.overlayCanvas.style.height = `${h}px`;
       }
+      this.dpr = dpr;
       this.cssWidth = w;
       this.cssHeight = h;
       this.requestRender();
+    }
+
+    renderNowForExport() {
+      const cam = this._getCameraBasis();
+      this._renderWebGL(cam);
+      this._renderOverlays(cam);
     }
 
     // --- Chronological Draw Order ---
@@ -1327,11 +1418,9 @@
       const camMaxV = cam.camV + cam.spanV * 0.5;
 
       const drawOrder = this._getDrawOrderIndices(stepK);
+      let queuedAny = false;
       for (let idx = 0; idx < drawOrder.length; idx++) {
         const layer = this.layers[drawOrder[idx]];
-        const texEntry = this.texCache.get(layer.captureId);
-        if (!texEntry || !texEntry.tex) continue;
-
         const visibleQuads = [];
         for (let q = 0; q < layer.mapQuads.length; q++) {
           const quad = layer.mapQuads[q];
@@ -1340,6 +1429,18 @@
           }
         }
         if (visibleQuads.length === 0) continue;
+
+        const texEntry = this.texCache.get(layer.captureId);
+        if (!texEntry) continue;
+        texEntry.lastUsed = this.frameCounter;
+        if (!texEntry.tex) {
+          if (texEntry.tier === "none") {
+            texEntry.tier = "queued";
+            this.texQueue.push({ entry: texEntry, kind: "preview" });
+            queuedAny = true;
+          }
+          continue;
+        }
 
         gl.bindTexture(gl.TEXTURE_2D, texEntry.tex);
         gl.uniform1f(this.photoLoc.uRa0, layer.ra0Rad);
@@ -1366,11 +1467,13 @@
       }
 
       gl.disable(gl.BLEND);
+      if (queuedAny) this._pumpTextureQueue();
     }
 
     _renderWebGL(cam) {
       const gl = this.gl;
-      if (!gl) return;
+      if (!gl || this.contextLost) return;
+      this.frameCounter++;
 
       const info = this._getBlendFrameInfo();
       if (info.baseIndex < 0) {
@@ -1447,7 +1550,21 @@
       const ctx = this.overlayCtx;
       const w = cam.w;
       const h = cam.h;
+      const dpr = this.dpr || 1;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
+
+      const proj = {
+        w,
+        h,
+        fovDeg: cam.fovH,
+        mode: "timelapse",
+        subMode: null,
+        wrapsRa: true,
+        nightMode: this.nightMode,
+        project: (ra, dec) => this.raDecToScreen(ra, dec, cam),
+        unproject: (sx, sy) => this.screenToRaDec(sx, sy),
+      };
 
       // Fallback sky background if WebGL unavailable
       if (!this.gl) {
@@ -1470,6 +1587,10 @@
       const constColor = this.nightMode ? "rgba(255, 70, 70, 0.42)" : "rgba(129, 140, 248, 0.45)";
       const dsoColor = this.nightMode ? "rgba(255, 90, 90, 0.85)" : "rgba(250, 204, 21, 0.85)";
       const footColor = this.nightMode ? "rgba(255, 50, 50, 0.75)" : "rgba(56, 189, 248, 0.78)";
+
+      if (this.onRenderOverlays) {
+        this.onRenderOverlays(ctx, proj, "under");
+      }
 
       // 1. Equatorial RA / Dec Grid
       if (ov.showGrid) {
@@ -1661,6 +1782,10 @@
           ctx.restore();
         }
       }
+
+      if (this.onRenderOverlays) {
+        this.onRenderOverlays(ctx, proj, "over");
+      }
     }
 
     _tick(now) {
@@ -1746,6 +1871,32 @@
     _bindEvents() {
       const el = this.glCanvas;
       if (!el) return;
+
+      el.addEventListener("webglcontextlost", (e) => {
+        e.preventDefault();
+        this.contextLost = true;
+        this.texQueue = [];
+        for (const entry of this.texCache.values()) {
+          entry.tex = null;
+          entry.tier = "none";
+          entry.upgrading = false;
+        }
+        this.fboA = null;
+        this.fboB = null;
+        this.fboWidth = 0;
+        this.fboHeight = 0;
+        this.gl = null;
+      });
+
+      el.addEventListener("webglcontextrestored", () => {
+        this.contextLost = false;
+        this._initWebGL();
+        this.resize();
+        if (this.active) {
+          this._queueMissingTextures();
+          this.requestRender();
+        }
+      });
 
       el.addEventListener(
         "wheel",

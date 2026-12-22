@@ -33,15 +33,16 @@ from pydantic import BaseModel
 import uvicorn
 
 import config
+import fits_export
+import hips_exporter
 import hw_accel
 import metadata_extractor
 import mosaic_builder
-import planetary_ephemeris
-import planetary_mosaic
-import planetary_solver
+import photometry
 import plate_solver
 import telemetry_to_radec
 import tile_generator
+import transients
 from wcs_utils import TanSipWcs
 
 ENGINE_SERVICE_ID = "astro-observatory-engine"
@@ -52,6 +53,9 @@ _job_queue: queue.Queue[Dict[str, Any]] = queue.Queue()
 _queue_lock = threading.Lock()
 _active_job: Optional[str] = None
 _queued_ids: Set[str] = set()
+_force_reprocess_ids: Set[str] = set()
+_token_lock = threading.Lock()
+_cached_internal_token: Optional[str] = None
 _reprocess_job_seq: int = 0
 _reprocess_pending_job_id: Optional[int] = None
 _reprocess_status: Dict[str, Any] = {
@@ -80,11 +84,43 @@ def _update_reprocess_status(**updates: Any) -> None:
         _reprocess_status.update(updates)
 
 
+def _open_sqlite(db_path: Path, timeout: float = 10.0) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=timeout)
+    conn.execute("PRAGMA busy_timeout=10000")
+    return conn
+
+
+def _get_internal_token(force_reload: bool = False) -> Optional[str]:
+    """
+    Resolves X-Astro-Internal-Token per Contract §1:
+      1. Environment variable ASTRO_INTERNAL_TOKEN (if set and non-empty).
+      2. Lazily read from <DATA_DIR>/.internal_token (re-read if missing or force_reload=True).
+    """
+    global _cached_internal_token
+    env_tok = os.environ.get("ASTRO_INTERNAL_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    with _token_lock:
+        if not force_reload and _cached_internal_token:
+            return _cached_internal_token
+        tok_path = config.DATA_DIR / ".internal_token"
+        if tok_path.exists():
+            try:
+                tok = tok_path.read_text(encoding="utf-8").strip()
+                if tok:
+                    _cached_internal_token = tok
+                    return tok
+            except OSError as exc:
+                print(f"[AstroEngine] Aviso ao ler {tok_path}: {exc}")
+        return _cached_internal_token
+
+
 def _ensure_preview_jpg(
     image_rgb: np.ndarray,
     capture_dir: Path,
     is_linear: bool = True,
     force: bool = False,
+    wb_gains: Optional[List[float]] = None,
 ) -> str:
     """Generates a clean sRGB JPEG preview (resizing cleanly for already-stretched photos)."""
     preview_path = capture_dir / "preview_stretched.jpg"
@@ -95,7 +131,9 @@ def _ensure_preview_jpg(
         rgb_u8 = np.clip(image_rgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
         im = Image.fromarray(rgb_u8, mode="RGB")
     else:
-        lin_rgb, _ = mosaic_builder.prepare_capture_for_mosaic(image_rgb, is_linear=True)
+        lin_rgb, _ = mosaic_builder.prepare_capture_for_mosaic(
+            image_rgb, is_linear=True, wb_gains=wb_gains, for_preview=True
+        )
         disp = mosaic_builder.linear_to_srgb(lin_rgb)
         rgb_u8 = np.clip(disp * 255.0 + 0.5, 0, 255).astype(np.uint8)
         im = Image.fromarray(rgb_u8, mode="RGB")
@@ -116,17 +154,26 @@ def _post_status(capture_id: str, payload: Dict[str, Any]) -> None:
     verify_tls = not base.lower().startswith(("https://127.0.0.1", "https://localhost", "https://[::1]"))
     try:
         with httpx.Client(timeout=10.0, verify=verify_tls) as client:
-            client.post(url, json=payload)
-    except Exception:
-        # Also persist directly to SQLite if backend webhook is temporarily unreachable
+            tok = _get_internal_token(force_reload=False)
+            headers = {"X-Astro-Internal-Token": tok} if tok else {}
+            resp = client.post(url, json=payload, headers=headers)
+            if resp.status_code in (401, 403):
+                # Re-read .internal_token lazily in case C# created/rotated it after Python started
+                tok2 = _get_internal_token(force_reload=True)
+                if tok2 and tok2 != tok:
+                    resp = client.post(url, json=payload, headers={"X-Astro-Internal-Token": tok2})
+            resp.raise_for_status()
+    except Exception as exc:
+        print(f"[AstroEngine] Webhook falhou para {capture_id} ({url}): {exc}; usando fallback SQLite.")
         _fallback_update_sqlite(capture_id, payload)
 
 
 def _fallback_update_sqlite(capture_id: str, payload: Dict[str, Any]) -> None:
     if not config.OBSERVATORY_DB.exists():
         return
+    conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
+        conn = _open_sqlite(config.OBSERVATORY_DB, timeout=10.0)
         cur = conn.cursor()
         has_err_key = "errorMessage" in payload
         err_val = payload.get("errorMessage")
@@ -134,11 +181,7 @@ def _fallback_update_sqlite(capture_id: str, payload: Dict[str, Any]) -> None:
             err_val = None
         cols = _table_columns(conn, "Captures")
         has_exp_src = "ExposureSource" in cols
-        exp_src_sql = (
-            ", ExposureSource = CASE WHEN ExposureSource IS NULL OR ExposureSource = 'NONE' THEN COALESCE(?, ExposureSource) ELSE ExposureSource END"
-            if has_exp_src
-            else ""
-        )
+        extra_sets: List[str] = []
         params: list[Any] = [
             payload.get("status"),
             1 if has_err_key else 0,
@@ -161,7 +204,27 @@ def _fallback_update_sqlite(capture_id: str, payload: Dict[str, Any]) -> None:
             payload.get("deviceModel"),
         ]
         if has_exp_src:
+            extra_sets.append(
+                "ExposureSource = CASE WHEN ExposureSource IS NULL OR ExposureSource = 'NONE' THEN COALESCE(?, ExposureSource) ELSE ExposureSource END"
+            )
             params.append(payload.get("exposureSource"))
+
+        # Contract §3 quality / photometry fields (only update if columns exist in Captures)
+        contract_cols = [
+            ("LimitingMag", "limitingMag"),
+            ("SkyBrightnessMagArcsec2", "skyBrightnessMagArcsec2"),
+            ("PhotometricZeroPoint", "photometricZeroPoint"),
+            ("FwhmArcsec", "fwhmArcsec"),
+            ("Elongation", "elongation"),
+            ("QualityScore", "qualityScore"),
+            ("DetectedStars", "detectedStars"),
+        ]
+        for db_col, json_key in contract_cols:
+            if db_col in cols and json_key in payload:
+                extra_sets.append(f"{db_col} = COALESCE(?, {db_col})")
+                params.append(payload.get(json_key))
+
+        extra_sql = (",\n                " + ",\n                ".join(extra_sets)) if extra_sets else ""
         params.append(capture_id)
         cur.execute(
             f"""
@@ -183,16 +246,21 @@ def _fallback_update_sqlite(capture_id: str, payload: Dict[str, Any]) -> None:
                 SingleExposureSec = COALESCE(SingleExposureSec, ?),
                 TotalIntegrationSec = COALESCE(TotalIntegrationSec, ?),
                 Iso = COALESCE(Iso, ?),
-                DeviceModel = COALESCE(DeviceModel, ?)
-                {exp_src_sql}
+                DeviceModel = COALESCE(DeviceModel, ?){extra_sql}
             WHERE CaptureId = ?
             """,
             tuple(params),
         )
         conn.commit()
-        conn.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[AstroEngine] Erro no fallback SQLite para {capture_id}: {exc}")
+        traceback.print_exc()
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -202,59 +270,67 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
         return set()
 
 
-def _get_capture_layer_settings(capture_id: str) -> tuple[float, bool, float]:
-    """Returns (opacity, is_visible, feather_pct) for capture_id from SQLite."""
+def _get_capture_layer_settings(capture_id: str) -> tuple[float, bool, float, int, str]:
+    """Returns (opacity, is_visible, feather_pct, layer_order, created_utc) for capture_id from SQLite."""
     if not config.OBSERVATORY_DB.exists():
-        return 1.0, True, 8.0
+        return 1.0, True, 8.0, 0, ""
+    conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=5.0)
+        conn = _open_sqlite(config.OBSERVATORY_DB, timeout=5.0)
         cols = _table_columns(conn, "Captures")
         if {"Opacity", "IsVisible", "FeatherPct"}.issubset(cols):
+            lo_col = "COALESCE(LayerOrder, 0)" if "LayerOrder" in cols else "0"
+            cu_col = "COALESCE(CreatedUtc, '')" if "CreatedUtc" in cols else "''"
             row = conn.execute(
-                "SELECT COALESCE(Opacity, 1.0), COALESCE(IsVisible, 1), COALESCE(FeatherPct, 8.0) FROM Captures WHERE CaptureId = ?",
+                f"SELECT COALESCE(Opacity, 1.0), COALESCE(IsVisible, 1), COALESCE(FeatherPct, 8.0), {lo_col}, {cu_col} FROM Captures WHERE CaptureId = ?",
                 (capture_id,),
             ).fetchone()
-            conn.close()
             if row is not None:
-                return float(row[0]), bool(row[1]), float(row[2])
-        else:
-            conn.close()
-    except Exception:
-        pass
-    return 1.0, True, 8.0
+                return float(row[0]), bool(row[1]), float(row[2]), int(row[3] or 0), str(row[4] or "")
+    except Exception as exc:
+        print(f"[AstroEngine] Aviso ao ler camadas de {capture_id}: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return 1.0, True, 8.0, 0, ""
 
 
 def _fetch_completed_captures_ordered() -> List[Dict[str, Any]]:
     """Returns COMPLETED captures ordered from bottom (lowest LayerOrder) to top (highest LayerOrder)."""
     if not config.OBSERVATORY_DB.exists():
         return []
-    conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
-    cols = _table_columns(conn, "Captures")
-    has_layers = {"LayerOrder", "Opacity", "IsVisible", "FeatherPct"}.issubset(cols)
-    has_wcs_col = "WcsJsonPath" in cols
-    wcs_sel = "WcsJsonPath" if has_wcs_col else "NULL"
-    if has_layers:
-        rows = conn.execute(
-            f"""
-            SELECT CaptureId, ImageFileName, TotalIntegrationSec,
-                   COALESCE(LayerOrder, 0), COALESCE(Opacity, 1.0),
-                   COALESCE(IsVisible, 1), COALESCE(FeatherPct, 8.0),
-                   {wcs_sel}
-            FROM Captures
-            WHERE Status = 'COMPLETED'
-            ORDER BY COALESCE(LayerOrder, 0) ASC, CreatedUtc ASC
-            """
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            f"""
-            SELECT CaptureId, ImageFileName, TotalIntegrationSec, 0, 1.0, 1, 8.0, {wcs_sel}
-            FROM Captures
-            WHERE Status = 'COMPLETED'
-            ORDER BY CreatedUtc ASC
-            """
-        ).fetchall()
-    conn.close()
+    conn = _open_sqlite(config.OBSERVATORY_DB, timeout=10.0)
+    try:
+        cols = _table_columns(conn, "Captures")
+        has_layers = {"LayerOrder", "Opacity", "IsVisible", "FeatherPct"}.issubset(cols)
+        has_wcs_col = "WcsJsonPath" in cols
+        wcs_sel = "WcsJsonPath" if has_wcs_col else "NULL"
+        if has_layers:
+            rows = conn.execute(
+                f"""
+                SELECT CaptureId, ImageFileName, TotalIntegrationSec,
+                       COALESCE(LayerOrder, 0), COALESCE(Opacity, 1.0),
+                       COALESCE(IsVisible, 1), COALESCE(FeatherPct, 8.0),
+                       {wcs_sel}, COALESCE(CreatedUtc, '')
+                FROM Captures
+                WHERE Status = 'COMPLETED'
+                ORDER BY COALESCE(LayerOrder, 0) ASC, CreatedUtc ASC
+                """
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT CaptureId, ImageFileName, TotalIntegrationSec, 0, 1.0, 1, 8.0, {wcs_sel}, COALESCE(CreatedUtc, '')
+                FROM Captures
+                WHERE Status = 'COMPLETED'
+                ORDER BY CreatedUtc ASC
+                """
+            ).fetchall()
+    finally:
+        conn.close()
 
     return [
         {
@@ -266,9 +342,98 @@ def _fetch_completed_captures_ordered() -> List[Dict[str, Any]]:
             "is_visible": bool(r[5] if r[5] is not None else True),
             "feather_pct": float(r[6] if r[6] is not None else 8.0),
             "wcs_json_path": str(r[7]) if r[7] else None,
+            "created_utc": str(r[8] or ""),
         }
         for r in rows
     ]
+
+
+def _wcs_overlaps_other(wcs_a: TanSipWcs, wcs_b: TanSipWcs) -> bool:
+    """Fast spherical overlap test between two TanSipWcs instances."""
+    r1, d1 = math.radians(wcs_a.crval_ra), math.radians(wcs_a.crval_dec)
+    r2, d2 = math.radians(wcs_b.crval_ra), math.radians(wcs_b.crval_dec)
+    dot = math.sin(d1) * math.sin(d2) + math.cos(d1) * math.cos(d2) * math.cos(r1 - r2)
+    sep_deg = math.degrees(math.acos(max(-1.0, min(1.0, dot))))
+    fh_a, fv_a = wcs_a.fov_deg
+    fh_b, fv_b = wcs_b.fov_deg
+    max_r = 0.55 * (math.hypot(fh_a, fv_a) + math.hypot(fh_b, fv_b)) + 3.0
+    if sep_deg > max_r:
+        return False
+
+    xs = np.linspace(0.0, max(1.0, float(wcs_a.image_width - 1)), 9)
+    ys = np.linspace(0.0, max(1.0, float(wcs_a.image_height - 1)), 9)
+    gx, gy = np.meshgrid(xs, ys)
+    ras, decs = wcs_a.pixel_to_world(gx.ravel(), gy.ravel())
+    xb, yb = wcs_b.world_to_pixel(ras, decs)
+    in_b = np.isfinite(xb) & np.isfinite(yb) & (xb >= 0.0) & (xb <= wcs_b.image_width - 1.0) & (yb >= 0.0) & (yb <= wcs_b.image_height - 1.0)
+    if np.any(in_b):
+        return True
+
+    xs2 = np.linspace(0.0, max(1.0, float(wcs_b.image_width - 1)), 9)
+    ys2 = np.linspace(0.0, max(1.0, float(wcs_b.image_height - 1)), 9)
+    gx2, gy2 = np.meshgrid(xs2, ys2)
+    ras2, decs2 = wcs_b.pixel_to_world(gx2.ravel(), gy2.ravel())
+    xa, ya = wcs_a.world_to_pixel(ras2, decs2)
+    in_a = np.isfinite(xa) & np.isfinite(ya) & (xa >= 0.0) & (xa <= wcs_a.image_width - 1.0) & (ya >= 0.0) & (ya <= wcs_a.image_height - 1.0)
+    return bool(np.any(in_a))
+
+
+def _needs_reprocess_for_layer_order(
+    capture_id: str,
+    wcs: TanSipWcs,
+    my_layer_order: int,
+    my_created_utc: str,
+) -> bool:
+    """
+    Returns True if any visible COMPLETED capture overlapping `wcs` has a strictly higher
+    Z-order (higher LayerOrder, or equal LayerOrder with newer CreatedUtc).
+    In that case incremental compositing on top would violate LayerOrder semantics,
+    so a full reprocess must be triggered instead.
+    """
+    caps = _fetch_completed_captures_ordered()
+    for item in caps:
+        other_id = item["capture_id"]
+        if other_id == capture_id or not item["is_visible"]:
+            continue
+        other_lo = int(item["layer_order"])
+        other_cu = str(item.get("created_utc") or "")
+        is_above = (other_lo > my_layer_order) or (other_lo == my_layer_order and my_created_utc and other_cu > my_created_utc)
+        if not is_above:
+            continue
+        wcs_path = config.SOLVED_DIR / f"{other_id}_wcs.json"
+        if not wcs_path.exists():
+            continue
+        try:
+            wcs_data = json.loads(wcs_path.read_text(encoding="utf-8"))
+            if str(wcs_data.get("projection") or "").upper() == "EQUIRECTANGULAR":
+                return True
+            other_wcs = TanSipWcs.from_dict(wcs_data)
+            if _wcs_overlaps_other(wcs, other_wcs):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _enqueue_reprocess_internal() -> int:
+    """Enqueues a full mosaic reprocess job cleanly without recovering pending captures again."""
+    global _reprocess_job_seq, _reprocess_pending_job_id
+    with _queue_lock:
+        if _reprocess_pending_job_id is not None:
+            return _reprocess_pending_job_id
+        _reprocess_job_seq += 1
+        job_id = _reprocess_job_seq
+        _reprocess_pending_job_id = job_id
+        if _active_job != "REPROCESS_MOSAIC":
+            _reprocess_status.update({
+                "state": "queued",
+                "job_id": job_id,
+                "phase": "Na fila para reprocessar mosaico...",
+                "error_message": None,
+                "finished_at_ms": None,
+            })
+        _job_queue.put({"kind": "reprocess", "job_id": job_id})
+        return job_id
 
 
 def _process_single_capture(capture_id: str) -> None:
@@ -304,10 +469,11 @@ def _process_single_capture(capture_id: str) -> None:
 
     _post_status(capture_id, {"status": "SOLVING_WCS", "errorMessage": ""})
 
+    extracted_meta = metadata_extractor.extract_image_metadata(img_path)
     image_rgb, is_linear = plate_solver.load_science_image_with_meta(str(img_path))
     preview_name = _ensure_preview_jpg(image_rgb, capture_dir, is_linear=is_linear)
 
-    solve_res = plate_solver.solve_plate(image_rgb, telemetry=telemetry)
+    solve_res = plate_solver.solve_plate(image_rgb, telemetry=telemetry, exif_meta=extracted_meta)
     if not solve_res.success or solve_res.wcs is None:
         _post_status(capture_id, {
             "status": "FAILED",
@@ -318,18 +484,38 @@ def _process_single_capture(capture_id: str) -> None:
         return
 
     wcs = solve_res.wcs
+
+    # Photometric calibration, B-V color balance, PSF FWHM/elongation, limiting mag, sky brightness, quality score
+    sky_idx = plate_solver._get_sky_index()
+    photo = photometry.analyze_capture_photometry(
+        image_rgb=image_rgb,
+        wcs=wcs,
+        is_linear=is_linear,
+        sky_index=sky_idx,
+        detected_stars_arr=solve_res.detected_stars_arr,
+        matched_stars=solve_res.matched_stars,
+        rms_error_arcsec=solve_res.rms_error_arcsec,
+    )
+
     wcs_path = config.SOLVED_DIR / f"{capture_id}_wcs.json"
     wcs_payload = wcs.to_dict()
     wcs_payload["capture_id"] = capture_id
     wcs_payload["solve_mode"] = solve_res.solve_mode
     wcs_payload["matched_stars"] = solve_res.matched_stars
+    wcs_payload["detected_stars"] = photo.get("detectedStars", solve_res.detected_stars)
     wcs_payload["rms_error_arcsec"] = round(solve_res.rms_error_arcsec, 3)
     wcs_payload["footprint"] = solve_res.footprint
+    wcs_payload["limiting_mag"] = photo.get("limitingMag")
+    wcs_payload["sky_brightness_mag_arcsec2"] = photo.get("skyBrightnessMagArcsec2")
+    wcs_payload["photometric_zero_point"] = photo.get("photometricZeroPoint")
+    wcs_payload["fwhm_arcsec"] = photo.get("fwhmArcsec")
+    wcs_payload["elongation"] = photo.get("elongation")
+    wcs_payload["quality_score"] = photo.get("qualityScore")
+    wcs_payload["wb_gains"] = photo.get("wb_gains")
+    wcs_payload["flux_scale"] = photo.get("flux_scale")
+    wcs_payload["snr_weight"] = photo.get("snr_weight")
     wcs_path.write_text(json.dumps(wcs_payload, indent=2), encoding="utf-8")
 
-    _post_status(capture_id, {"status": "BLENDING_MOSAIC"})
-
-    extracted_meta = metadata_extractor.extract_image_metadata(img_path)
     real_integration_sec: Optional[float] = None
     real_single_exp_sec: Optional[float] = None
     exposure_source: Optional[str] = None
@@ -357,19 +543,35 @@ def _process_single_capture(capture_id: str) -> None:
 
     blend_integration_sec = real_integration_sec if (real_integration_sec is not None and real_integration_sec > 0) else 60.0
 
-    opacity, is_visible, feather_pct = _get_capture_layer_settings(capture_id)
-    dirty_chunks = mosaic_builder.add_capture_to_mosaic(
-        image_rgb,
-        wcs,
-        integration_sec=blend_integration_sec,
-        is_linear=is_linear,
-        opacity=opacity,
-        feather_pct=feather_pct,
-        is_visible=is_visible,
+    opacity, is_visible, feather_pct, layer_order, created_utc = _get_capture_layer_settings(capture_id)
+
+    with _queue_lock:
+        force_reprocess = capture_id in _force_reprocess_ids
+        _force_reprocess_ids.discard(capture_id)
+
+    needs_full_reprocess = force_reprocess or (
+        is_visible and _needs_reprocess_for_layer_order(capture_id, wcs, layer_order, created_utc)
     )
 
-    _post_status(capture_id, {"status": "GENERATING_TILES"})
-    tile_generator.update_tiles_for_chunks(dirty_chunks)
+    if not needs_full_reprocess:
+        _post_status(capture_id, {"status": "BLENDING_MOSAIC"})
+        dirty_chunks = mosaic_builder.add_capture_to_mosaic(
+            image_rgb,
+            wcs,
+            integration_sec=blend_integration_sec,
+            is_linear=is_linear,
+            opacity=opacity,
+            feather_pct=feather_pct,
+            is_visible=is_visible,
+            wb_gains=photo.get("wb_gains"),
+            flux_scale=photo.get("flux_scale") if is_linear else None,
+            snr_weight=float(photo.get("snr_weight") or 1.0),
+        )
+        del image_rgb
+        _post_status(capture_id, {"status": "GENERATING_TILES"})
+        tile_generator.update_tiles_for_chunks(dirty_chunks)
+    else:
+        del image_rgb
 
     fov_h, fov_v = wcs.fov_deg
     completion_payload: Dict[str, Any] = {
@@ -387,7 +589,19 @@ def _process_single_capture(capture_id: str) -> None:
         "footprintJson": json.dumps(solve_res.footprint),
         "wcsJsonPath": str(wcs_path),
         "previewFileName": preview_name,
+        "detectedStars": photo.get("detectedStars", solve_res.detected_stars),
     }
+    for k in (
+        "limitingMag",
+        "skyBrightnessMagArcsec2",
+        "photometricZeroPoint",
+        "fwhmArcsec",
+        "elongation",
+        "qualityScore",
+    ):
+        if photo.get(k) is not None:
+            completion_payload[k] = photo[k]
+
     if real_integration_sec is not None and real_integration_sec > 0:
         completion_payload["totalIntegrationSec"] = real_integration_sec
         if real_single_exp_sec is not None and real_single_exp_sec > 0:
@@ -401,6 +615,10 @@ def _process_single_capture(capture_id: str) -> None:
         completion_payload["deviceModel"] = str(extracted_meta["device_model"])
 
     _post_status(capture_id, completion_payload)
+
+    if needs_full_reprocess:
+        print(f"[AstroEngine] Captura {capture_id} requer reprocessamento completo (layerOrder/recuperação); enfileirando.")
+        _enqueue_reprocess_internal()
 
 
 def _cleanup_stale_staging_dirs() -> None:
@@ -483,9 +701,13 @@ def _reprocess_all_mosaic(job_id: int = 0) -> None:
                 continue
 
             try:
-                wcs = TanSipWcs.from_dict(json.loads(wcs_path.read_text(encoding="utf-8")))
+                wcs_data = json.loads(wcs_path.read_text(encoding="utf-8"))
+                wcs = TanSipWcs.from_dict(wcs_data)
                 image_rgb, is_linear = plate_solver.load_science_image_with_meta(str(img_path))
-                _ensure_preview_jpg(image_rgb, cap_dir, is_linear=is_linear, force=False)
+                wb_gains = wcs_data.get("wb_gains")
+                flux_scale = wcs_data.get("flux_scale") if is_linear else None
+                snr_weight = float(wcs_data.get("snr_weight") or 1.0)
+                _ensure_preview_jpg(image_rgb, cap_dir, is_linear=is_linear, force=False, wb_gains=wb_gains)
                 dirty = mosaic_builder.add_capture_to_mosaic(
                     image_rgb,
                     wcs,
@@ -496,7 +718,11 @@ def _reprocess_all_mosaic(job_id: int = 0) -> None:
                     is_visible=item["is_visible"],
                     defer_finalize=True,
                     chunks_dir=staging_chunks,
+                    wb_gains=wb_gains,
+                    flux_scale=flux_scale,
+                    snr_weight=snr_weight,
                 )
+                del image_rgb
                 all_dirty.update(dirty)
                 processed += 1
             except Exception as cap_exc:
@@ -504,14 +730,15 @@ def _reprocess_all_mosaic(job_id: int = 0) -> None:
                 print(f"[AstroEngine] Erro ao compor captura {capture_id} no reprocessamento: {cap_exc}")
                 traceback.print_exc()
 
+        gs: Optional[Dict[str, Any]] = None
         if all_dirty:
             sorted_dirty = sorted(all_dirty)
             _update_reprocess_status(
-                phase=f"Renderizando {len(sorted_dirty)} chunks do mosaico...",
+                phase=f"Renderizando {len(sorted_dirty)} chunks do mosaico (stretch global)...",
                 processed_captures=processed,
                 skipped_captures=skipped,
             )
-            mosaic_builder.finalize_chunks(sorted_dirty, chunks_dir=staging_chunks)
+            gs = mosaic_builder.finalize_chunks(sorted_dirty, chunks_dir=staging_chunks)
 
             _update_reprocess_status(
                 phase="Gerando pirâmide de tiles DeepZoom...",
@@ -531,7 +758,7 @@ def _reprocess_all_mosaic(job_id: int = 0) -> None:
         )
         mosaic_builder.publish_staged_chunks(staging_chunks)
         tile_generator.publish_staged_tiles(staging_tiles)
-        meta = mosaic_builder.update_mosaic_metadata()
+        meta = mosaic_builder.update_mosaic_metadata(global_stretch=gs)
 
         _update_reprocess_status(
             state="completed",
@@ -836,17 +1063,20 @@ def _recover_unfinished_captures() -> List[str]:
     """
     Finds captures left in PENDING or interrupted processing states in observatory.db,
     clears stale error messages, and enqueues any that are not already active/queued.
+    Captures interrupted during BLENDING_MOSAIC or GENERATING_TILES are flagged for a
+    full reprocess instead of incremental compositing so they are never double-added.
     """
     if not config.OBSERVATORY_DB.exists():
         return []
     queued: List[str] = []
+    conn: Optional[sqlite3.Connection] = None
     try:
         with _queue_lock:
             in_flight: Set[str] = set(_queued_ids)
             if _active_job and _active_job != "REPROCESS_MOSAIC":
                 in_flight.add(_active_job)
 
-        conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
+        conn = _open_sqlite(config.OBSERVATORY_DB, timeout=10.0)
         cur = conn.cursor()
         cur.execute(
             """
@@ -857,7 +1087,17 @@ def _recover_unfinished_captures() -> List[str]:
             """
         )
         rows = cur.fetchall()
-        to_reset = [str(r[0]) for r in rows if str(r[0]) not in in_flight]
+        to_reset: List[str] = []
+        interrupted_blends: List[str] = []
+        for r in rows:
+            cid = str(r[0])
+            st = str(r[1] or "")
+            if cid in in_flight:
+                continue
+            to_reset.append(cid)
+            if st in ("BLENDING_MOSAIC", "GENERATING_TILES"):
+                interrupted_blends.append(cid)
+
         if to_reset:
             placeholders = ",".join("?" for _ in to_reset)
             cur.execute(
@@ -865,136 +1105,23 @@ def _recover_unfinished_captures() -> List[str]:
                 to_reset,
             )
             conn.commit()
-        conn.close()
+
+        if interrupted_blends:
+            with _queue_lock:
+                _force_reprocess_ids.update(interrupted_blends)
 
         for cid in to_reset:
             if _enqueue_capture_id(cid):
                 queued.append(cid)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[AstroEngine] Erro ao recuperar capturas inacabadas: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return queued
-
-
-def _post_planetary_webhook(payload: Dict[str, Any]) -> None:
-    base = config.BACKEND_WEBHOOK_BASE
-    url = f"{base}/api/planetary/webhook"
-    verify_tls = not base.lower().startswith(("https://127.0.0.1", "https://localhost", "https://[::1]"))
-    try:
-        with httpx.Client(timeout=15.0, verify=verify_tls) as client:
-            client.post(url, json=payload)
-    except Exception:
-        _fallback_update_planetary_sqlite(payload)
-
-
-def _fallback_update_planetary_sqlite(payload: Dict[str, Any]) -> None:
-    if not config.OBSERVATORY_DB.exists():
-        return
-    try:
-        conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
-        cur = conn.cursor()
-        cid = payload.get("captureId")
-        bid = payload.get("bodyId")
-        if cid:
-            cur.execute(
-                """
-                UPDATE PlanetaryCaptures
-                SET Status = COALESCE(?, Status),
-                    ErrorMessage = ?,
-                    SubsolarLat = COALESCE(?, SubsolarLat),
-                    SubsolarLon = COALESCE(?, SubsolarLon),
-                    LibrationLat = COALESCE(?, LibrationLat),
-                    LibrationLon = COALESCE(?, LibrationLon),
-                    LayerTextureUrl = COALESCE(?, LayerTextureUrl)
-                WHERE Id = ?
-                """,
-                (
-                    payload.get("status"),
-                    payload.get("errorMessage") or None,
-                    payload.get("subsolarLat"),
-                    payload.get("subsolarLon"),
-                    payload.get("librationLat"),
-                    payload.get("librationLon"),
-                    payload.get("layerTextureUrl"),
-                    cid,
-                ),
-            )
-        if bid and payload.get("status") == "Completed":
-            cur.execute(
-                """
-                UPDATE CelestialBodies
-                SET MosaicTextureUrl = COALESCE(?, MosaicTextureUrl),
-                    CoveragePercent = COALESCE(?, CoveragePercent),
-                    UpdatedAt = ?
-                WHERE Id = ?
-                """,
-                (
-                    payload.get("mosaicTextureUrl"),
-                    payload.get("coveragePercent"),
-                    datetime.now(timezone.utc).isoformat(),
-                    bid,
-                ),
-            )
-        conn.commit()
-        conn.close()
-    except Exception:
-        pass
-
-
-def _process_planetary_capture(job: Dict[str, Any]) -> None:
-    capture_id = str(job["capture_id"])
-    body_id = str(job["body_id"]).strip().lower()
-    file_path = Path(str(job["file_path"]))
-    captured_at_utc = job.get("captured_at_utc")
-    observer_lat = job.get("observer_lat")
-    observer_lon = job.get("observer_lon")
-
-    if not file_path.exists():
-        _post_planetary_webhook({
-            "captureId": capture_id,
-            "bodyId": body_id,
-            "status": "Failed",
-            "errorMessage": f"Arquivo não encontrado: {file_path}",
-        })
-        return
-
-    _post_planetary_webhook({
-        "captureId": capture_id,
-        "bodyId": body_id,
-        "status": "Processing",
-        "errorMessage": "",
-    })
-
-    eph = planetary_ephemeris.compute_ephemeris(
-        body_id=body_id,
-        captured_at_utc=captured_at_utc,
-        observer_lat=observer_lat,
-        observer_lon=observer_lon,
-    )
-    image_rgb = planetary_solver.load_planetary_image(file_path)
-    reproj = planetary_solver.reproject_disk_to_equirectangular(
-        image_rgb=image_rgb,
-        body_id=body_id,
-        eph=eph,
-    )
-    meta = planetary_mosaic.add_planetary_capture(reproj, capture_id=capture_id)
-
-    _post_planetary_webhook({
-        "captureId": capture_id,
-        "bodyId": body_id,
-        "status": "Completed",
-        "errorMessage": "",
-        "subsolarLat": eph.subsolar_lat_deg,
-        "subsolarLon": eph.subsolar_lon_deg,
-        "librationLat": eph.libration_lat_deg,
-        "librationLon": eph.libration_lon_deg,
-        "layerTextureUrl": meta["last_layer_url"],
-        "mosaicTextureUrl": meta["mosaic_texture_url"],
-        "coveragePercent": meta["coverage_percent"],
-        "positionAngleDeg": reproj.refined_rotation_deg,
-        "illuminatedFraction": eph.illuminated_fraction,
-        "diskRadiusPx": round(reproj.disk.radius_px, 2),
-        "matchedFeatures": reproj.matched_features,
-    })
 
 
 def _worker_loop() -> None:
@@ -1009,12 +1136,6 @@ def _worker_loop() -> None:
                     _queued_ids.discard(cid)
                     _active_job = cid
                 _process_single_capture(cid)
-            elif kind == "planetary":
-                cid = f"planetary:{job['body_id']}:{job['capture_id']}"
-                with _queue_lock:
-                    _queued_ids.discard(cid)
-                    _active_job = cid
-                _process_planetary_capture(job)
             elif kind == "reprocess":
                 job_id = int(job.get("job_id") or 0)
                 with _queue_lock:
@@ -1028,13 +1149,6 @@ def _worker_loop() -> None:
                 _post_status(job["capture_id"], {
                     "status": "FAILED",
                     "errorMessage": f"Erro interno no motor Python: {exc}",
-                })
-            elif job.get("kind") == "planetary":
-                _post_planetary_webhook({
-                    "captureId": job.get("capture_id"),
-                    "bodyId": job.get("body_id"),
-                    "status": "Failed",
-                    "errorMessage": f"Erro no pipeline planetário: {exc}",
                 })
         finally:
             with _queue_lock:
@@ -1060,7 +1174,7 @@ def on_startup() -> None:
     rebuild_stars = not config.STAR_CATALOG_DB.exists()
     if not rebuild_stars and config.BUNDLED_BSC5_GZ.exists():
         try:
-            conn = sqlite3.connect(str(config.STAR_CATALOG_DB))
+            conn = _open_sqlite(config.STAR_CATALOG_DB, timeout=10.0)
             cnt = int(conn.execute("SELECT COUNT(*) FROM stars").fetchone()[0])
             conn.close()
             if cnt < 1000:
@@ -1071,9 +1185,6 @@ def on_startup() -> None:
         init_catalog.build_star_catalog(config.STAR_CATALOG_DB)
     if not config.DEEP_SKY_JSON.exists():
         init_catalog.build_deep_sky_catalog(config.DEEP_SKY_JSON)
-    if not config.LUNAR_FEATURES_JSON.exists() or not config.PLANETARY_FEATURES_JSON.exists():
-        init_catalog.build_lunar_features_catalog(config.LUNAR_FEATURES_JSON, config.PLANETARY_FEATURES_JSON)
-    planetary_mosaic.ensure_all_reference_textures(force=False)
     t = threading.Thread(target=_worker_loop, daemon=True, name="AstroWorker")
     t.start()
     recovered = _recover_unfinished_captures()
@@ -1094,7 +1205,7 @@ def health() -> Dict[str, Any]:
         "status": "ok",
         "service": ENGINE_SERVICE_ID,
         "astropy": telemetry_to_radec.HAS_ASTROPY,
-        "sep": plate_solver.HAS_SEP,
+        "sep": False,
         "queue_size": _job_queue.qsize(),
         "active_job": active,
         "hardware": hw_accel.get_accelerator().get_status(),
@@ -1175,14 +1286,16 @@ def get_reprocess_status() -> Dict[str, Any]:
 def retry_failed_captures() -> Dict[str, Any]:
     if not config.OBSERVATORY_DB.exists():
         return {"queued": 0, "capture_ids": []}
-    conn = sqlite3.connect(str(config.OBSERVATORY_DB), timeout=10.0)
-    cur = conn.cursor()
-    cur.execute("SELECT CaptureId FROM Captures WHERE Status = 'FAILED' ORDER BY CreatedUtc ASC")
-    ids = [str(r[0]) for r in cur.fetchall()]
-    if ids:
-        cur.execute("UPDATE Captures SET Status = 'PENDING', ErrorMessage = NULL WHERE Status = 'FAILED'")
-        conn.commit()
-    conn.close()
+    conn = _open_sqlite(config.OBSERVATORY_DB, timeout=10.0)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT CaptureId FROM Captures WHERE Status = 'FAILED' ORDER BY CreatedUtc ASC")
+        ids = [str(r[0]) for r in cur.fetchall()]
+        if ids:
+            cur.execute("UPDATE Captures SET Status = 'PENDING', ErrorMessage = NULL WHERE Status = 'FAILED'")
+            conn.commit()
+    finally:
+        conn.close()
     queued_ids: List[str] = []
     for cid in ids:
         if _enqueue_capture_id(cid):
@@ -1192,6 +1305,7 @@ def retry_failed_captures() -> Dict[str, Any]:
 
 _pixel_hash_lock = threading.Lock()
 _pixel_hash_cache: Dict[str, tuple[str, int, int, str]] = {}
+_phash_cache: Dict[str, tuple[str, int, int, str]] = {}
 
 
 def _find_capture_science_image(cap_dir: Path) -> Optional[Path]:
@@ -1216,9 +1330,46 @@ def _compute_exact_pixel_sha256(img_path: Path) -> Optional[str]:
         return None
 
 
-def compute_all_pixel_hashes() -> Dict[str, str]:
+def compute_perceptual_hash_from_rgb(img_rgb: np.ndarray) -> str:
+    """
+    Computes a 64-bit astro-aware difference hash (dHash, 16 hex chars) on downscaled
+    luminance: removes smooth sky-gradient ramps, smooths local star/nebula energy into
+    an 8x9 sector grid, and compares horizontally adjacent sector peaks.
+    Monotonicity makes it invariant to linear vs stretched tone curves, while separating
+    different starfields even under identical light-pollution gradients.
+    """
+    import cv2
+    lum = (0.2126 * img_rgb[..., 0] + 0.7152 * img_rgb[..., 1] + 0.0722 * img_rgb[..., 2]).astype(np.float32)
+    work = cv2.resize(np.maximum(0.0, lum), (256, 256), interpolation=cv2.INTER_AREA).astype(np.float32)
+    bg = cv2.GaussianBlur(work, (0, 0), 12.0)
+    detail = cv2.GaussianBlur(np.maximum(0.0, work - bg), (0, 0), 2.5)
+    grid = np.empty((8, 9), dtype=np.float32)
+    ys = np.linspace(0, 256, 9, dtype=np.int32)
+    xs = np.linspace(0, 256, 10, dtype=np.int32)
+    for r in range(8):
+        for c in range(9):
+            grid[r, c] = float(np.max(detail[ys[r] : ys[r + 1], xs[c] : xs[c + 1]]))
+    bits = (grid[:, 1:] > grid[:, :-1]).ravel()
+    val = 0
+    for b in bits:
+        val = (val << 1) | (1 if bool(b) else 0)
+    return f"{val:016x}"
+
+
+def _compute_perceptual_hash(img_path: Path) -> Optional[str]:
+    try:
+        img_rgb, _ = plate_solver.load_science_image_with_meta(str(img_path))
+        return compute_perceptual_hash_from_rgb(img_rgb)
+    except Exception:
+        return None
+
+
+def _compute_capture_hashes(perceptual: bool = False) -> Dict[str, str]:
     if not config.CAPTURES_DIR.exists():
         return {}
+
+    cache = _phash_cache if perceptual else _pixel_hash_cache
+    hash_fn = _compute_perceptual_hash if perceptual else _compute_exact_pixel_sha256
 
     candidates: List[tuple[str, Path, os.stat_result]] = []
     result: Dict[str, str] = {}
@@ -1238,7 +1389,7 @@ def compute_all_pixel_hashes() -> Dict[str, str]:
             continue
         key_path = str(target)
         with _pixel_hash_lock:
-            cached = _pixel_hash_cache.get(cid)
+            cached = cache.get(cid)
         if cached and cached[0] == key_path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
             result[cid] = cached[3]
         else:
@@ -1247,22 +1398,33 @@ def compute_all_pixel_hashes() -> Dict[str, str]:
     if candidates:
         def _hash_one(entry: tuple[str, Path, os.stat_result]) -> Optional[tuple[str, str, int, int, str]]:
             cid, target, st = entry
-            digest = _compute_exact_pixel_sha256(target)
+            digest = hash_fn(target)
             if not digest:
                 return None
             return (cid, str(target), st.st_mtime_ns, st.st_size, digest)
 
-        workers = min(len(candidates), hw_accel.get_accelerator().get_recommended_cpu_workers())
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        # Bound concurrency to at most 2 workers (1 while background worker is active)
+        with _queue_lock:
+            worker_busy = _active_job is not None
+        max_w = 1 if worker_busy else min(2, len(candidates))
+        with ThreadPoolExecutor(max_workers=max(1, max_w)) as pool:
             for item in pool.map(_hash_one, candidates):
                 if item is None:
                     continue
                 cid, key_path, mtime_ns, size, digest = item
                 with _pixel_hash_lock:
-                    _pixel_hash_cache[cid] = (key_path, mtime_ns, size, digest)
+                    cache[cid] = (key_path, mtime_ns, size, digest)
                 result[cid] = digest
 
     return result
+
+
+def compute_all_pixel_hashes() -> Dict[str, str]:
+    return _compute_capture_hashes(perceptual=False)
+
+
+def compute_all_perceptual_hashes() -> Dict[str, str]:
+    return _compute_capture_hashes(perceptual=True)
 
 
 @app.get("/captures/pixel-hashes")
@@ -1273,8 +1435,196 @@ def get_pixel_hashes() -> Dict[str, Any]:
 
 @app.get("/captures/perceptual-hashes")
 def get_perceptual_hashes() -> Dict[str, Any]:
-    hashes = compute_all_pixel_hashes()
+    hashes = compute_all_perceptual_hashes()
     return {"hashes": hashes, "count": len(hashes)}
+
+
+def _validate_capture_id(capture_id: str) -> str:
+    if not capture_id or ".." in capture_id or "/" in capture_id or "\\" in capture_id:
+        raise HTTPException(status_code=400, detail="captureId inválido.")
+    return capture_id
+
+
+def _load_capture_wcs_and_data(capture_id: str) -> tuple[TanSipWcs, Dict[str, Any]]:
+    _validate_capture_id(capture_id)
+    wcs_path = config.SOLVED_DIR / f"{capture_id}_wcs.json"
+    if not wcs_path.exists():
+        raise HTTPException(status_code=404, detail=f"WCS não encontrado para captura {capture_id}.")
+    try:
+        wcs_data = json.loads(wcs_path.read_text(encoding="utf-8"))
+        wcs = TanSipWcs.from_dict(wcs_data)
+        return wcs, wcs_data
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Erro ao carregar WCS de {capture_id}: {exc}")
+
+
+def build_capture_annotations(capture_id: str, mag_limit: float = 6.5) -> Dict[str, Any]:
+    """
+    Projects catalog stars (<= mag_limit), deep-sky objects, and constellation centroids
+    through the capture's solved TAN-SIP WCS, returning only items strictly inside the frame.
+    """
+    wcs, _ = _load_capture_wcs_and_data(capture_id)
+    w = int(wcs.image_width)
+    h = int(wcs.image_height)
+    items: List[Dict[str, Any]] = []
+
+    # 1. Stars from star_catalog.db
+    if config.STAR_CATALOG_DB.exists():
+        conn = _open_sqlite(config.STAR_CATALOG_DB, timeout=10.0)
+        try:
+            rows = conn.execute(
+                "SELECT hip_id, name, ra_deg, dec_deg, vmag FROM stars WHERE vmag <= ? ORDER BY vmag ASC",
+                (float(mag_limit),),
+            ).fetchall()
+        finally:
+            conn.close()
+        if rows:
+            ras = np.array([float(r[2]) for r in rows], dtype=np.float64)
+            decs = np.array([float(r[3]) for r in rows], dtype=np.float64)
+            xs, ys = wcs.world_to_pixel(ras, decs)
+            inside = np.isfinite(xs) & np.isfinite(ys) & (xs >= 0.0) & (xs <= w - 1.0) & (ys >= 0.0) & (ys <= h - 1.0)
+            for idx in np.where(inside)[0]:
+                hip_id, name, ra_v, dec_v, vmag = rows[int(idx)]
+                label = str(name or "").strip() or (f"HIP {hip_id}" if hip_id else f"Star {idx}")
+                items.append({
+                    "name": label,
+                    "kind": "star",
+                    "ra": round(float(ra_v), 5),
+                    "dec": round(float(dec_v), 5),
+                    "x": round(float(xs[idx]), 2),
+                    "y": round(float(ys[idx]), 2),
+                    "mag": round(float(vmag), 2),
+                    "sizeArcmin": None,
+                })
+
+    # 2. Deep-Sky Objects & Constellations from deep_sky_catalog.json
+    if config.DEEP_SKY_JSON.exists():
+        try:
+            ds_data = json.loads(config.DEEP_SKY_JSON.read_text(encoding="utf-8"))
+        except Exception:
+            ds_data = {}
+
+        dso_list = ds_data.get("objects") or []
+        if dso_list:
+            ras_d = np.array([float(o["ra"]) for o in dso_list], dtype=np.float64)
+            decs_d = np.array([float(o["dec"]) for o in dso_list], dtype=np.float64)
+            xs_d, ys_d = wcs.world_to_pixel(ras_d, decs_d)
+            inside_d = np.isfinite(xs_d) & np.isfinite(ys_d) & (xs_d >= 0.0) & (xs_d <= w - 1.0) & (ys_d >= 0.0) & (ys_d <= h - 1.0)
+            for idx in np.where(inside_d)[0]:
+                o = dso_list[int(idx)]
+                oid = str(o.get("id") or "").strip()
+                oname = str(o.get("name") or "").strip()
+                label = f"{oid} ({oname})" if (oid and oname and oid not in oname) else (oid or oname)
+                sz = o.get("sizeArcmin") if "sizeArcmin" in o else o.get("size_arcmin")
+                items.append({
+                    "name": label,
+                    "kind": "dso",
+                    "ra": round(float(o["ra"]), 5),
+                    "dec": round(float(o["dec"]), 5),
+                    "x": round(float(xs_d[idx]), 2),
+                    "y": round(float(ys_d[idx]), 2),
+                    "mag": round(float(o["mag"]), 2) if o.get("mag") is not None else None,
+                    "sizeArcmin": round(float(sz), 2) if sz is not None else None,
+                })
+
+        for con in (ds_data.get("constellations") or []):
+            lines = con.get("lines") or []
+            pts_ra: List[float] = []
+            pts_dec: List[float] = []
+            for seg in lines:
+                for pt in seg:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        pts_ra.append(float(pt[0]))
+                        pts_dec.append(float(pt[1]))
+            if not pts_ra:
+                continue
+            r_rad = np.deg2rad(np.array(pts_ra, dtype=np.float64))
+            d_rad = np.deg2rad(np.array(pts_dec, dtype=np.float64))
+            vx = np.cos(d_rad) * np.cos(r_rad)
+            vy = np.cos(d_rad) * np.sin(r_rad)
+            vz = np.sin(d_rad)
+            mv = np.array([float(np.mean(vx)), float(np.mean(vy)), float(np.mean(vz))], dtype=np.float64)
+            mn = float(np.linalg.norm(mv))
+            if mn < 1e-6:
+                continue
+            mv /= mn
+            c_ra = math.degrees(math.atan2(mv[1], mv[0])) % 360.0
+            c_dec = math.degrees(math.asin(max(-1.0, min(1.0, mv[2]))))
+            cx_p, cy_p = wcs.world_to_pixel(c_ra, c_dec)
+            cx_f, cy_f = float(cx_p), float(cy_p)
+            if math.isfinite(cx_f) and math.isfinite(cy_f) and 0.0 <= cx_f <= w - 1.0 and 0.0 <= cy_f <= h - 1.0:
+                items.append({
+                    "name": str(con.get("name") or con.get("abbr") or ""),
+                    "kind": "constellation",
+                    "ra": round(c_ra, 5),
+                    "dec": round(c_dec, 5),
+                    "x": round(cx_f, 2),
+                    "y": round(cy_f, 2),
+                    "mag": None,
+                    "sizeArcmin": None,
+                })
+
+    return {
+        "captureId": capture_id,
+        "imageWidth": w,
+        "imageHeight": h,
+        "items": items,
+    }
+
+
+@app.get("/captures/{capture_id}/annotations")
+def get_capture_annotations(capture_id: str, mag_limit: float = 6.5) -> Dict[str, Any]:
+    return build_capture_annotations(capture_id, mag_limit=mag_limit)
+
+
+@app.get("/captures/{capture_id}/fits")
+def export_capture_fits(capture_id: str) -> Dict[str, str]:
+    wcs, wcs_data = _load_capture_wcs_and_data(capture_id)
+    cap_dir = config.CAPTURES_DIR / capture_id
+    if not cap_dir.exists():
+        raise HTTPException(status_code=404, detail=f"Pasta de captura não encontrada: {capture_id}")
+    img_path = _find_capture_science_image(cap_dir)
+    if img_path is None:
+        raise HTTPException(status_code=404, detail=f"Imagem científica não encontrada para {capture_id}")
+
+    image_rgb, _ = plate_solver.load_science_image_with_meta(str(img_path))
+    out_path = (config.EXPORTS_DIR / f"{capture_id}.fits").resolve()
+    extra_meta = {
+        "limitingMag": wcs_data.get("limiting_mag"),
+        "skyBrightnessMagArcsec2": wcs_data.get("sky_brightness_mag_arcsec2"),
+        "photometricZeroPoint": wcs_data.get("photometric_zero_point"),
+        "fwhmArcsec": wcs_data.get("fwhm_arcsec"),
+        "elongation": wcs_data.get("elongation"),
+        "qualityScore": wcs_data.get("quality_score"),
+    }
+    fits_export.write_tan_sip_fits(out_path, image_rgb, wcs, extra_meta=extra_meta)
+    return {"path": str(out_path)}
+
+
+@app.get("/transients")
+def get_transients(a: str, b: str) -> Dict[str, Any]:
+    wcs_a, _ = _load_capture_wcs_and_data(a)
+    wcs_b, _ = _load_capture_wcs_and_data(b)
+    dir_a = config.CAPTURES_DIR / a
+    dir_b = config.CAPTURES_DIR / b
+    img_path_a = _find_capture_science_image(dir_a) if dir_a.exists() else None
+    img_path_b = _find_capture_science_image(dir_b) if dir_b.exists() else None
+    if img_path_a is None or img_path_b is None:
+        raise HTTPException(status_code=404, detail="Imagem de uma ou ambas as capturas não encontrada.")
+    img_a, lin_a = plate_solver.load_science_image_with_meta(str(img_path_a))
+    img_b, lin_b = plate_solver.load_science_image_with_meta(str(img_path_b))
+    return transients.detect_transients(a, img_a, lin_a, wcs_a, b, img_b, lin_b, wcs_b)
+
+
+@app.post("/mosaic/export-hips")
+def export_mosaic_hips() -> Dict[str, Any]:
+    queued = hips_exporter.start_hips_export_async()
+    return {"queued": queued}
+
+
+@app.get("/mosaic/export-hips/status")
+def get_mosaic_hips_status() -> Dict[str, Any]:
+    return hips_exporter.get_hips_status()
 
 
 @app.get("/captures/overlaps")
@@ -1284,67 +1634,9 @@ def get_captures_overlaps() -> Dict[str, Any]:
 
 @app.get("/mosaic/meta")
 def mosaic_meta() -> Dict[str, Any]:
-    if config.MOSAIC_META_PATH.exists():
-        return json.loads(config.MOSAIC_META_PATH.read_text(encoding="utf-8"))
-    return mosaic_builder.update_mosaic_metadata()
-
-
-class PlanetaryProcessRequest(BaseModel):
-    capture_id: str
-    body_id: str
-    file_path: str
-    captured_at_utc: Optional[str] = None
-    telescope_optics: Optional[str] = None
-    observer_lat: Optional[float] = None
-    observer_lon: Optional[float] = None
-
-
-@app.post("/api/planetary/process")
-def enqueue_planetary_capture(req: PlanetaryProcessRequest) -> Dict[str, Any]:
-    bid = req.body_id.strip().lower()
-    if bid not in planetary_ephemeris.BODY_METADATA:
-        raise HTTPException(status_code=400, detail=f"Corpo planetário não suportado: {req.body_id}")
-    job_key = f"planetary:{bid}:{req.capture_id}"
     with _queue_lock:
-        if _active_job == job_key or job_key in _queued_ids:
-            return {"queued": True, "newly_queued": False, "capture_id": req.capture_id, "body_id": bid}
-        _queued_ids.add(job_key)
-        _job_queue.put({
-            "kind": "planetary",
-            "capture_id": req.capture_id,
-            "body_id": bid,
-            "file_path": req.file_path,
-            "captured_at_utc": req.captured_at_utc,
-            "telescope_optics": req.telescope_optics,
-            "observer_lat": req.observer_lat,
-            "observer_lon": req.observer_lon,
-        })
-    return {
-        "queued": True,
-        "newly_queued": True,
-        "capture_id": req.capture_id,
-        "body_id": bid,
-        "queue_size": _job_queue.qsize(),
-    }
-
-
-@app.get("/api/planetary/ephemeris")
-def get_planetary_ephemeris(
-    body_id: str = "moon",
-    timestamp_utc: Optional[str] = None,
-    observer_lat: Optional[float] = None,
-    observer_lon: Optional[float] = None,
-) -> Dict[str, Any]:
-    try:
-        eph = planetary_ephemeris.compute_ephemeris(
-            body_id=body_id,
-            captured_at_utc=timestamp_utc,
-            observer_lat=observer_lat,
-            observer_lon=observer_lon,
-        )
-        return eph.to_dict()
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        worker_busy = _active_job is not None
+    return mosaic_builder.get_mosaic_metadata(allow_compute=not worker_busy)
 
 
 if __name__ == "__main__":

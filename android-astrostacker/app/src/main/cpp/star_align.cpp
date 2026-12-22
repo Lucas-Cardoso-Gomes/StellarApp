@@ -1,4 +1,5 @@
 #include "star_align.hpp"
+#include "raw_demosaic.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -241,10 +242,12 @@ std::vector<StarCentroid> detectStars(const cv::Mat& linearBgr32f, int maxStars)
         const float bboxFill = static_cast<float>(area) / std::max(1, bw * bh);
         if (bboxFill < 0.38f) continue;
 
-        // Flux-weighted subpixel centroid within bounding box
+        // Flux-weighted subpixel centroid and second-moment FWHM within bounding box
         double sumFlux = 0.0;
         double sumX = 0.0;
         double sumY = 0.0;
+        double sumX2 = 0.0;
+        double sumY2 = 0.0;
         float peak = 0.0f;
         for (int yy = y0; yy < y0 + bh; ++yy) {
             const int* lRow = labels.ptr<int>(yy);
@@ -255,17 +258,29 @@ std::vector<StarCentroid> detectStars(const cv::Mat& linearBgr32f, int maxStars)
                     sumFlux += val;
                     sumX += static_cast<double>(xx) * val;
                     sumY += static_cast<double>(yy) * val;
+                    sumX2 += static_cast<double>(xx) * static_cast<double>(xx) * val;
+                    sumY2 += static_cast<double>(yy) * static_cast<double>(yy) * val;
                     if (val > peak) peak = val;
                 }
             }
         }
         if (sumFlux <= 0.0) continue;
 
+        const double cx = sumX / sumFlux;
+        const double cy = sumY / sumFlux;
+        const double varX = std::max(0.0, sumX2 / sumFlux - cx * cx);
+        const double varY = std::max(0.0, sumY2 / sumFlux - cy * cy);
+        const double sigmaR = std::sqrt(0.5 * (varX + varY));
+        const float fwhm = std::isfinite(sigmaR) && sigmaR > 0.0
+            ? std::clamp(static_cast<float>(2.354820045 * sigmaR), 0.8f, 40.0f)
+            : 0.0f;
+
         result.push_back(StarCentroid{
-            static_cast<float>(sumX / sumFlux),
-            static_cast<float>(sumY / sumFlux),
+            static_cast<float>(cx),
+            static_cast<float>(cy),
             static_cast<float>(sumFlux),
-            peak
+            peak,
+            fwhm
         });
     }
 
@@ -276,6 +291,25 @@ std::vector<StarCentroid> detectStars(const cv::Mat& linearBgr32f, int maxStars)
         result.resize(maxStars);
     }
     return result;
+}
+
+float computeMedianFwhm(const std::vector<StarCentroid>& stars) {
+    std::vector<float> vals;
+    vals.reserve(stars.size());
+    for (const auto& s : stars) {
+        if (std::isfinite(s.fwhmPx) && s.fwhmPx > 0.0f) {
+            vals.push_back(s.fwhmPx);
+        }
+    }
+    if (vals.empty()) return 0.0f;
+    const size_t mid = vals.size() / 2;
+    std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
+    float med = vals[mid];
+    if ((vals.size() & 1U) == 0U && vals.size() >= 2) {
+        const float lower = *std::max_element(vals.begin(), vals.begin() + mid);
+        med = 0.5f * (med + lower);
+    }
+    return med;
 }
 
 bool computeHomographyTriangleRansac(
@@ -303,7 +337,9 @@ bool computeHomographyTriangleRansac(
     std::vector<int> voteMatrix(static_cast<size_t>(nSrc) * nDst, 0);
 
     constexpr float tol = 0.015f;
+    size_t triIter = 0;
     for (const auto& st : srcTris) {
+        if ((++triIter & 63U) == 0U && isStackCancelled()) return false;
         for (const auto& dt : dstTris) {
             if (st.sign != dt.sign) continue;
             if (std::abs(st.r1 - dt.r1) > tol || std::abs(st.r2 - dt.r2) > tol) continue;

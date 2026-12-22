@@ -3,10 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0c121e" />
   <title>Observatório Celeste • Mosaico Astronômico &amp; Astrometria</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%2305070c' stroke='%2338bdf8' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%2338bdf8'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/css/observatory.css" />
   <link rel="stylesheet" href="/css/captures-page.css" />
+  <link rel="stylesheet" href="/css/features.css" />
   <script src="/lib/openseadragon/openseadragon.min.js"></script>
 </head>
 <body class="theme-astro">
@@ -17,10 +20,6 @@
         <div class="brand-text">
           <h1>Observatório Celeste</h1>
         </div>
-      </div>
-      <div class="module-switcher" role="navigation" aria-label="Modo do Observatório">
-        <a href="/" class="module-pill active" title="Pipeline de Céu Profundo 2D (OpenSeadragon)">🌌 Céu Profundo (2D)</a>
-        <a href="/globe.html" class="module-pill" title="Observatório Planetário 3D (Lua e Planetas)">🪐 Globo Planetário (3D)</a>
       </div>
       <div id="topSkySummary" class="top-sky-pill" title="Resumo público do mosaico celeste">
         0 fotos • 0.000% do céu
@@ -37,6 +36,9 @@
       <button type="button" id="navTabCaptures" class="nav-tab" data-page="captures" data-hash="#/capturas">
         Capturas &amp; Astrometria
         <span id="navCapturesCount" class="nav-badge">0</span>
+      </button>
+      <button type="button" id="navTabStats" class="nav-tab" data-page="stats" data-hash="#/estatisticas">
+        Estatísticas
       </button>
       <button type="button" id="navTabSystem" class="nav-tab admin-only hidden" data-page="system" data-hash="#/sistema">
         <span id="navSystemDot" class="system-dot" title="Status do motor científico"></span>
@@ -81,9 +83,9 @@
             <button id="btnSphereDome" class="sphere-sub-btn" type="button" title="Visualização interna estilo planetário">Cúpula</button>
           </div>
           <div class="sphere-nav-btns">
-            <button id="btnSphereZoomIn" class="sphere-nav-btn" type="button" title="Aproximar">+</button>
-            <button id="btnSphereZoomOut" class="sphere-nav-btn" type="button" title="Afastar">−</button>
-            <button id="btnSphereReset" class="sphere-nav-btn" type="button" title="Resetar esfera">⌂</button>
+            <button id="btnSphereZoomIn" class="sphere-nav-btn" type="button" title="Aproximar" aria-label="Aproximar">+</button>
+            <button id="btnSphereZoomOut" class="sphere-nav-btn" type="button" title="Afastar" aria-label="Afastar">−</button>
+            <button id="btnSphereReset" class="sphere-nav-btn" type="button" title="Resetar esfera" aria-label="Resetar visualização da esfera">⌂</button>
           </div>
         </div>
       </div>
@@ -94,9 +96,9 @@
         <canvas id="timelapseOverlayCanvas" class="sky-overlay"></canvas>
 
         <div class="timelapse-top-nav">
-          <button id="btnTlZoomIn" class="sphere-nav-btn" type="button" title="Aproximar">+</button>
-          <button id="btnTlZoomOut" class="sphere-nav-btn" type="button" title="Afastar">−</button>
-          <button id="btnTlZoomReset" class="sphere-nav-btn" type="button" title="Ver mapa completo">⌂</button>
+          <button id="btnTlZoomIn" class="sphere-nav-btn" type="button" title="Aproximar" aria-label="Aproximar">+</button>
+          <button id="btnTlZoomOut" class="sphere-nav-btn" type="button" title="Afastar" aria-label="Afastar">−</button>
+          <button id="btnTlZoomReset" class="sphere-nav-btn" type="button" title="Ver mapa completo" aria-label="Ver mapa completo">⌂</button>
         </div>
 
         <div id="timelapseDock" class="timelapse-dock" role="region" aria-label="Controles do Timelapse Cronológico">
@@ -142,9 +144,9 @@
 
           <div class="tl-controls-row">
             <div class="tl-transport">
-              <button type="button" id="btnTlPrev" class="btn-mini tl-step-btn" title="Foto anterior (Seta ←)">⏮</button>
+              <button type="button" id="btnTlPrev" class="btn-mini tl-step-btn" title="Foto anterior (Seta ←)" aria-label="Foto anterior">⏮</button>
               <button type="button" id="btnTlPlay" class="btn btn-primary tl-play-btn" title="Reproduzir / Pausar timelapse (Espaço)">▶ Reproduzir</button>
-              <button type="button" id="btnTlNext" class="btn-mini tl-step-btn" title="Próxima foto mais nova (Seta →)">⏭</button>
+              <button type="button" id="btnTlNext" class="btn-mini tl-step-btn" title="Próxima foto mais nova (Seta →)" aria-label="Próxima foto">⏭</button>
             </div>
 
             <div class="tl-options">
@@ -197,6 +199,9 @@
 
     <!-- Page 2: Dedicated Captures & Astrometry View -->
     <section id="pageCaptures" class="app-page captures-page hidden" aria-label="Capturas e Astrometria"></section>
+
+    <!-- Page 2.5: Stats & Timeline Dashboard -->
+    <section id="pageStats" class="app-page stats-page hidden" aria-label="Estatísticas e Linha do Tempo"></section>
 
     <!-- Page 3: Admin-only System Dashboard -->
     <section id="pageSystem" class="app-page system-page hidden" aria-label="Sistema e Administração">
@@ -274,6 +279,28 @@
               <button type="button" id="btnReprocess" class="btn btn-primary">Reprocessar Mosaico</button>
               <button type="button" id="btnProcessPending" class="btn btn-outline">Processar Pendentes</button>
               <button type="button" id="btnRetryFailed" class="btn btn-outline btn-warn hidden">Re-resolver Falhas</button>
+              <button type="button" id="btnExportHips" class="btn btn-outline" title="Exportar mosaico em formato HiPS/HEALPix compatível com Aladin">Exportar HiPS</button>
+            </div>
+
+            <div id="hipsStatusBox" class="hips-status-box hidden">
+              <div class="hips-status-row">
+                <strong id="hipsStatusTitle">HiPS</strong>
+                <span id="hipsStatusMeta" class="sys-metric-sub"></span>
+              </div>
+              <div class="toast-progress-track">
+                <div id="hipsProgressFill" class="toast-progress-fill" style="width: 0%"></div>
+              </div>
+              <div class="hips-status-row">
+                <span id="hipsStatusPhase" class="subtitle"></span>
+                <a id="hipsOpenLink" href="/hips/index.html" target="_blank" rel="noopener noreferrer" class="btn-mini hidden">Abrir Visualizador HiPS ↗</a>
+              </div>
+            </div>
+
+            <div class="export-links-row">
+              <span class="sys-meta-lbl">Exportar catálogo público:</span>
+              <a class="btn-mini" href="/api/export/captures.csv" download="capturas.csv">⬇ CSV</a>
+              <a class="btn-mini" href="/api/export/captures.json" download="capturas.json">⬇ JSON</a>
+              <a class="btn-mini" href="/api/export/footprints.kml" download="footprints.kml">⬇ KML (Footprints)</a>
             </div>
           </article>
 
@@ -335,12 +362,12 @@
                 <input type="password" id="currentPassword" autocomplete="current-password" required />
               </label>
               <label>
-                <span>Nova Senha (mín. 6 caracteres)</span>
-                <input type="password" id="newPassword" autocomplete="new-password" minlength="6" required />
+                <span>Nova Senha (mín. 10 caracteres)</span>
+                <input type="password" id="newPassword" autocomplete="new-password" minlength="10" required />
               </label>
               <label>
                 <span>Confirmar Nova Senha</span>
-                <input type="password" id="confirmNewPassword" autocomplete="new-password" minlength="6" required />
+                <input type="password" id="confirmNewPassword" autocomplete="new-password" minlength="10" required />
               </label>
               <div class="sys-security-submit">
                 <button type="submit" id="btnChangePassword" class="btn btn-primary">Atualizar Senha</button>
@@ -388,21 +415,25 @@
           <h3 id="authModalTitle">Acesso Administrativo</h3>
           <p id="authModalSubtitle" class="subtitle">Entre com a senha do administrador para gerenciar capturas, camadas e sistema</p>
         </div>
-        <button type="button" id="btnCloseAuthModal" class="btn-mini">✕</button>
+        <button type="button" id="btnCloseAuthModal" class="btn-mini" aria-label="Fechar">✕</button>
       </div>
 
       <div id="authSetupNotice" class="auth-setup-notice hidden">
-        <strong>Configuração inicial necessária:</strong> este observatório ainda não possui uma senha de administrador definida. Crie uma senha para proteger uploads, exclusões e telemetria privada.
+        <strong>Configuração inicial necessária:</strong> este observatório ainda não possui uma senha de administrador definida. Crie uma senha (mínimo 10 caracteres) para proteger uploads, exclusões e telemetria privada.
       </div>
 
       <form id="authForm" class="modal-form">
+        <label id="authSetupTokenGroup" class="hidden">
+          <span>Código de configuração (exibido no console do servidor / <code>data/setup_token.txt</code>)</span>
+          <input type="text" id="authSetupToken" autocomplete="one-time-code" placeholder="Ex.: A7K9M2P4" maxlength="32" />
+        </label>
         <label>
           <span id="authPasswordLabel">Senha de Administrador</span>
-          <input type="password" id="authPassword" autocomplete="current-password" minlength="6" required />
+          <input type="password" id="authPassword" autocomplete="current-password" required />
         </label>
         <label id="authConfirmGroup" class="hidden">
-          <span>Confirmar Senha (mín. 6 caracteres)</span>
-          <input type="password" id="authConfirmPassword" autocomplete="new-password" minlength="6" />
+          <span>Confirmar Senha (mín. 10 caracteres)</span>
+          <input type="password" id="authConfirmPassword" autocomplete="new-password" minlength="10" />
         </label>
         <div id="authStatus" class="upload-status"></div>
         <div class="modal-actions">
@@ -414,11 +445,11 @@
   </div>
 
   <!-- Single Manual Upload Modal -->
-  <div id="uploadModal" class="modal-backdrop hidden">
+  <div id="uploadModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Upload Manual para o Mosaico</h3>
-        <button id="btnCloseModal" class="btn-mini">✕</button>
+        <h3 id="uploadModalTitle">Upload Manual para o Mosaico</h3>
+        <button type="button" id="btnCloseModal" class="btn-mini" aria-label="Fechar">✕</button>
       </div>
       <form id="uploadForm" class="modal-form">
         <label>
@@ -429,21 +460,26 @@
           <span>Telemetria JSON (Opcional — omita para <em>Blind Plate Solving</em>)</span>
           <input type="file" id="fileTelemetry" accept=".json" />
         </label>
-        <div id="uploadStatus" class="upload-status"></div>
+        <div id="uploadProgressWrap" class="upload-progress-wrap hidden">
+          <div class="batch-progress-bar">
+            <div id="uploadProgressFill" class="batch-progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+        <div id="uploadStatus" class="upload-status" role="status" aria-live="polite"></div>
         <div class="modal-actions">
           <button type="button" id="btnCancelUpload" class="btn btn-outline">Cancelar</button>
-          <button type="submit" class="btn btn-primary">Enviar &amp; Resolver Astrometria</button>
+          <button type="submit" id="btnSubmitUpload" class="btn btn-primary">Enviar &amp; Resolver Astrometria</button>
         </div>
       </form>
     </div>
   </div>
 
   <!-- Batch Import Modal -->
-  <div id="batchModal" class="modal-backdrop hidden">
+  <div id="batchModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="batchModalTitle">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <h3>Importar Fotos em Lote</h3>
-        <button id="btnCloseBatchModal" class="btn-mini">✕</button>
+        <h3 id="batchModalTitle">Importar Fotos em Lote</h3>
+        <button type="button" id="btnCloseBatchModal" class="btn-mini" aria-label="Fechar">✕</button>
       </div>
 
       <div id="batchDropzone" class="dropzone">
@@ -480,33 +516,43 @@
   </div>
 
   <!-- Original Photo Lightbox Modal -->
-  <div id="imageLightbox" class="modal-backdrop hidden">
+  <div id="imageLightbox" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="lightboxTitle">
     <div class="modal-card lightbox-modal">
       <div class="modal-header">
         <div>
           <h3 id="lightboxTitle">Visualização da Captura</h3>
           <p id="lightboxMeta" class="subtitle"></p>
         </div>
-        <button id="btnCloseLightbox" class="btn-mini">✕</button>
+        <div class="lightbox-toolbar">
+          <label class="toggle-chip toggle-chip-sm" id="lblLightboxAnno" title="Exibir estrelas nomeadas, DSOs e constelações identificadas no quadro">
+            <input type="checkbox" id="chkLightboxAnnotations" /> Anotações
+          </label>
+          <button type="button" id="btnLightboxFits" class="btn-mini hidden" title="Baixar arquivo FITS calibrado com cabeçalho WCS TAN-SIP">⬇ Baixar FITS</button>
+          <button type="button" id="btnCloseLightbox" class="btn-mini" aria-label="Fechar">✕</button>
+        </div>
       </div>
+      <div id="lightboxMetrics" class="lightbox-metrics hidden"></div>
       <div class="lightbox-body">
-        <img id="lightboxImg" src="" alt="Captura original" />
+        <div class="lightbox-stage">
+          <img id="lightboxImg" src="" alt="Captura original" decoding="async" />
+          <canvas id="lightboxAnnotationCanvas" class="lightbox-anno-canvas hidden"></canvas>
+        </div>
       </div>
     </div>
   </div>
 
   <!-- Photo Layers & Overlap Configuration Modal -->
-  <div id="photoConfigModal" class="modal-backdrop hidden">
+  <div id="photoConfigModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="photoConfigTitle">
     <div class="modal-card photo-config-modal">
       <div class="modal-header photo-config-header">
         <div>
-          <h3>Configuração de Fotos &amp; Sobreposições</h3>
+          <h3 id="photoConfigTitle">Configuração de Fotos &amp; Sobreposições</h3>
           <p class="subtitle">Escolha qual foto fica por cima e ajuste a transparência entre fotos que se sobrepõem no mosaico</p>
         </div>
         <div class="photo-config-tabs">
           <button type="button" id="tabConfigOverlaps" class="config-tab-btn active">Sobreposições (0)</button>
           <button type="button" id="tabConfigLayers" class="config-tab-btn">Ordem das Camadas (0)</button>
-          <button type="button" id="btnClosePhotoConfig" class="btn-mini">✕</button>
+          <button type="button" id="btnClosePhotoConfig" class="btn-mini" aria-label="Fechar">✕</button>
         </div>
       </div>
 
@@ -522,6 +568,7 @@
               <span id="overlapPreviewSub" class="subtitle"></span>
             </div>
             <div class="preview-toolbar-actions">
+              <button type="button" id="btnCompareOverlapPair" class="btn btn-outline btn-sm hidden" title="Abrir este par no comparador cortina / blink / transientes">⇄ Comparar</button>
               <button type="button" id="btnSwapOverlapPair" class="btn btn-outline btn-sm hidden" title="Trocar qual foto fica por cima">⇅ Inverter Ordem</button>
               <button type="button" id="btnMarkOverlapResolved" class="btn btn-outline btn-sm btn-resolve-pair hidden" title="Marcar esta combinação como tratada e ocultar da lista">✓ Marcar Tratada</button>
               <label class="toggle-chip toggle-chip-sm"><input type="checkbox" id="chkPreviewBorders" checked /> Bordas</label>
@@ -566,9 +613,10 @@
           <div class="dup-mode-switch" role="group" aria-label="Critério de comparação">
             <button type="button" class="config-tab-btn active" data-dup-mode="exact" title="Apenas arquivos exatamente idênticos byte a byte (SHA-256)">Arquivo 100% Idêntico</button>
             <button type="button" class="config-tab-btn" data-dup-mode="pixel" title="Arquivos idênticos + cópias com exatamente os mesmos pixels RGB (ex.: EXIF removido ou outro formato sem perda)">Pixels 100% Idênticos</button>
+            <button type="button" class="config-tab-btn" data-dup-mode="overlaps" title="Comparar qualquer par de capturas sobrepostas com cortina, blink e detecção de transientes">Sobreposições &amp; Transientes</button>
           </div>
           <button type="button" id="btnDupRescan" class="btn btn-outline btn-sm" title="Re-analisar capturas">↻ Analisar</button>
-          <button type="button" id="btnCloseDuplicateModal" class="btn-mini" title="Fechar">✕</button>
+          <button type="button" id="btnCloseDuplicateModal" class="btn-mini" title="Fechar" aria-label="Fechar">✕</button>
         </div>
       </div>
 
@@ -600,16 +648,22 @@
               <button type="button" id="btnDupBlinkStep" class="btn-mini hidden" title="Alternar A/B (barra de espaço)">Alternar (Espaço)</button>
               <button type="button" id="btnDupAutoBlink" class="btn-mini hidden" title="Alternar automaticamente a cada 0.75s">▶ Auto-Blink</button>
               <div class="dup-zoom-bar">
-                <button type="button" id="btnDupZoomIn" class="btn-mini" title="Aproximar (roda do mouse)">+</button>
-                <button type="button" id="btnDupZoomOut" class="btn-mini" title="Afastar">−</button>
-                <button type="button" id="btnDupZoomReset" class="btn-mini" title="Resetar zoom">1×</button>
+                <button type="button" id="btnDupZoomIn" class="btn-mini" title="Aproximar (roda do mouse)" aria-label="Aproximar">+</button>
+                <button type="button" id="btnDupZoomOut" class="btn-mini" title="Afastar" aria-label="Afastar">−</button>
+                <button type="button" id="btnDupZoomReset" class="btn-mini" title="Resetar zoom" aria-label="Zoom padrão">1×</button>
               </div>
+              <button type="button" id="btnDupTransients" class="btn-mini hidden" title="Alternar marcadores de candidatos a transientes (estrelas/asteroides/variáveis)">✦ Transientes</button>
               <button type="button" id="btnDupLocateMap" class="btn-mini hidden" title="Ver região no Mapa Celeste">Mapa</button>
             </div>
           </div>
 
           <div id="dupStageWrap" class="dup-stage-wrap">
             <canvas id="dupCompareCanvas"></canvas>
+          </div>
+
+          <div id="dupTransientsBar" class="dup-transients-bar hidden">
+            <span id="dupTransientsStatus">Analisando transientes...</span>
+            <div id="dupTransientsList" class="dup-transients-chips"></div>
           </div>
 
           <div class="dup-pair-actions">
@@ -635,6 +689,9 @@
     </div>
   </div>
 
+  <script src="/js/sky-util.js"></script>
+  <script src="/js/modal-a11y.js"></script>
+  <script src="/js/version-poller.js"></script>
   <script src="/js/sphere-viewer.js"></script>
   <script src="/js/timelapse-viewer.js"></script>
   <script src="/js/photo-config.js"></script>
@@ -642,5 +699,16 @@
   <script src="/js/sky-search.js"></script>
   <script src="/js/captures-page.js"></script>
   <script src="/js/observatory.js"></script>
+  <script src="/js/lightbox-detail.js"></script>
+  <script src="/js/share.js"></script>
+  <script src="/js/stars-overlay.js"></script>
+  <script src="/js/messier-progress.js"></script>
+  <script src="/js/coverage-overlay.js"></script>
+  <script src="/js/stats-dashboard.js"></script>
+  <script src="/js/planner.js"></script>
+  <script src="/js/favorites.js"></script>
+  <script src="/js/tour.js"></script>
+  <script src="/js/notifications.js"></script>
+  <script src="/js/pwa.js"></script>
 </body>
 </html>

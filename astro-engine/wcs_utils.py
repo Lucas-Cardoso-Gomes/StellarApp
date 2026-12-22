@@ -247,8 +247,44 @@ class TanSipWcs:
 
     @property
     def fov_deg(self) -> Tuple[float, float]:
-        scale = self.pixel_scale_arcsec / 3600.0
-        return self.image_width * scale, self.image_height * scale
+        """
+        Computes accurate horizontal and vertical FOV in degrees by integrating projected
+        spherical angular separations along the image centerlines (handles wide fields,
+        SIP distortion, rotation, RA 0/360 wrap, and near-pole captures accurately).
+        """
+        w = max(1, int(self.image_width))
+        h = max(1, int(self.image_height))
+        if w <= 1 or h <= 1:
+            scale = self.pixel_scale_arcsec / 3600.0
+            return w * scale, h * scale
+
+        def _arc_span_deg(xs: np.ndarray, ys: np.ndarray) -> float:
+            ras, decs = self.pixel_to_world(xs, ys)
+            if not (np.all(np.isfinite(ras)) and np.all(np.isfinite(decs))):
+                return float("nan")
+            r = np.deg2rad(ras)
+            d = np.deg2rad(decs)
+            vx = np.cos(d) * np.cos(r)
+            vy = np.cos(d) * np.sin(r)
+            vz = np.sin(d)
+            dots = vx[:-1] * vx[1:] + vy[:-1] * vy[1:] + vz[:-1] * vz[1:]
+            angs = np.arccos(np.clip(dots, -1.0, 1.0))
+            return float(np.rad2deg(np.sum(angs)))
+
+        # Sample across full width [0, w] and height [0, h] centerlines
+        cx = (w - 1) * 0.5
+        cy = (h - 1) * 0.5
+        h_xs = np.linspace(0.0, float(w), 9)
+        h_ys = np.full(9, cy, dtype=np.float64)
+        v_xs = np.full(9, cx, dtype=np.float64)
+        v_ys = np.linspace(0.0, float(h), 9)
+
+        fov_h = _arc_span_deg(h_xs, h_ys)
+        fov_v = _arc_span_deg(v_xs, v_ys)
+        if not (math.isfinite(fov_h) and math.isfinite(fov_v) and fov_h > 0.0 and fov_v > 0.0):
+            scale = self.pixel_scale_arcsec / 3600.0
+            return w * scale, h * scale
+        return fov_h, fov_v
 
     @property
     def rotation_deg(self) -> float:

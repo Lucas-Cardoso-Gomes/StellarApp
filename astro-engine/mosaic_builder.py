@@ -1,21 +1,22 @@
 """
 Incremental Disk-Backed Celestial Mosaic Builder.
-Maintains a 16384 x 8192 equirectangular sky canvas stored lazily as 1024 x 1024 chunks
-in /data/mosaic_state/chunks/ to bound RAM usage while accumulating depth across captures.
+Maintains a 16384 x 8192 equirectangular sky canvas stored lazily as compressed 1024 x 1024 chunks
+(float16 calibrated linear RGB + float32 coverage & SNR/integration weight) in /data/mosaic_state/chunks/.
+Applies 2D polynomial background subtraction, B-V white balance, photometric zero-point linear calibration,
+and a single global asinh stretch when rendering chunks/tiles.
 """
 
 from __future__ import annotations
 
-import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
 from pathlib import Path
 import shutil
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-import zlib
 
 import cv2
 import numpy as np
@@ -23,6 +24,7 @@ from PIL import Image
 
 import config
 import hw_accel
+import photometry
 from wcs_utils import TanSipWcs
 
 NUM_CHUNKS_X = config.MOSAIC_WIDTH // config.CHUNK_SIZE   # 16
@@ -31,6 +33,10 @@ NUM_CHUNKS_Y = config.MOSAIC_HEIGHT // config.CHUNK_SIZE  # 8
 # Base unmapped sky color (#05070C in RGB [0..255])
 SKY_BG_UINT8 = np.array([5, 7, 12], dtype=np.uint8)
 SKY_PEDESTAL = 0.024
+GLOBAL_STRETCH_BETA = 8.0
+
+_mosaic_meta_lock = threading.RLock()
+_cached_mosaic_meta: Optional[Dict[str, Any]] = None
 
 
 def srgb_to_linear(arr: np.ndarray) -> np.ndarray:
@@ -77,88 +83,151 @@ def _chunk_stretched_path(cx: int, cy: int, chunks_dir: Optional[Path] = None) -
     return base / f"stretched_{cx}_{cy}.png"
 
 
+def default_global_stretch() -> Dict[str, Any]:
+    return {
+        "mode": "asinh",
+        "black_point": 0.0,
+        "scale": 1.0,
+        "beta": GLOBAL_STRETCH_BETA,
+        "sky_pedestal": SKY_PEDESTAL,
+    }
+
+
+def _load_stored_global_stretch() -> Dict[str, Any]:
+    with _mosaic_meta_lock:
+        if _cached_mosaic_meta and isinstance(_cached_mosaic_meta.get("global_stretch"), dict):
+            return dict(_cached_mosaic_meta["global_stretch"])
+    if config.MOSAIC_META_PATH.exists():
+        try:
+            data = json.loads(config.MOSAIC_META_PATH.read_text(encoding="utf-8"))
+            gs = data.get("global_stretch")
+            if isinstance(gs, dict) and float(gs.get("scale", 0.0)) > 0.0:
+                return {
+                    "mode": str(gs.get("mode", "asinh")),
+                    "black_point": float(gs.get("black_point", 0.0)),
+                    "scale": float(gs.get("scale", 1.0)),
+                    "beta": float(gs.get("beta", GLOBAL_STRETCH_BETA)),
+                    "sky_pedestal": float(gs.get("sky_pedestal", SKY_PEDESTAL)),
+                }
+        except Exception:
+            pass
+    return default_global_stretch()
+
+
+def _srgb_display_to_global_flux(disp_srgb: np.ndarray, beta: float = GLOBAL_STRETCH_BETA) -> np.ndarray:
+    """
+    Maps display-referred sRGB [0, 1] (after linearizing) into the global-stretch linear flux domain
+    so that applying the single global asinh stretch reproduces natural sRGB tones while blending
+    seamlessly with photometrically calibrated linear 16-bit captures.
+    """
+    # Convert sRGB -> linear light first (physical light), then map to display-equivalent flux
+    lin_srgb = srgb_to_linear(disp_srgb)
+    # Invert global asinh(beta * L) / asinh(beta) applied to display sRGB
+    disp_clean = linear_to_srgb(lin_srgb)
+    u = np.clip((disp_clean - SKY_PEDESTAL) / (1.0 - SKY_PEDESTAL), 0.0, 1.0)
+    asinh_b = math.asinh(beta)
+    flux = np.sinh(u * asinh_b) / beta
+    return flux.astype(np.float32)
+
+
 def prepare_capture_for_mosaic(
     image_rgb: np.ndarray,
     is_linear: bool = True,
+    wb_gains: Optional[List[float]] = None,
+    flux_scale: Optional[float] = None,
+    for_preview: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Prepares a capture for mosaic blending in linear-light space without destroying
-    already-stretched smartphone JPEGs/PNGs. Uses OpenCL GPU when available with
-    automatic CPU fallback.
-    Returns (linear_rgb_float32, valid_mask_uint8).
+    Prepares a capture for mosaic blending in calibrated linear flux space (single global stretch
+    applied later at tile rendering time):
+      - Linear inputs: 2D polynomial sky-gradient subtraction (sigma-clipped), optional B-V white
+        balance, noise pedestal removal, and photometric zero-point linear scaling (no per-capture stretch
+        unless for_preview=True).
+      - Non-linear (sRGB JPEG/PNG) inputs: gentle heavy-haze neutralization, sRGB->linear conversion,
+        and mapping into the global-stretch linear flux domain.
+    Uses in-place float32 operations to minimize peak memory footprint.
+    Returns (linear_flux_rgb_float32, valid_mask_uint8).
     """
     h, w = image_rgb.shape[:2]
-    accel = hw_accel.get_accelerator()
 
     if not is_linear:
-        # Already-stretched 8-bit sRGB image: preserve crisp stars & natural Milky Way.
-        # Gently neutralize only heavy light-pollution haze (high sky floor) without amplifying noise.
-        med_sky = float(np.median(image_rgb[::8, ::8]))
-        bg_small = None
-        if med_sky > 0.14:
-            scale = min(0.25, 96.0 / float(max(h, w, 1)))
-            sw = max(8, int(round(w * scale)))
-            sh = max(8, int(round(h * scale)))
-            small = cv2.resize(image_rgb, (sw, sh), interpolation=cv2.INTER_AREA)
-            bg_small = cv2.GaussianBlur(small, (0, 0), 12.0).astype(np.float32)
-
-        gpu_res = accel.prepare_srgb_capture(image_rgb, bg_small)
-        if gpu_res is not None:
-            return gpu_res
-
         valid_mask = (np.max(image_rgb, axis=-1) > 1e-6).astype(np.uint8)
-        if bg_small is not None:
+        med_sky = float(np.median(image_rgb[::8, ::8]))
+        if med_sky > 0.14:
+            bg_small = photometry.estimate_background_poly2d(image_rgb, grid_cells=10, poly_order=2, target_side=96)
             bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
             excess = np.maximum(0.0, bg - 0.07)
-            disp = np.clip(image_rgb - excess * 0.75, 0.0, 1.0)
+            disp = np.clip(image_rgb - excess * 0.75, 0.0, 1.0).astype(np.float32)
+            del bg, excess
         else:
-            disp = np.clip(image_rgb, 0.0, 1.0)
+            disp = np.clip(image_rgb, 0.0, 1.0).astype(np.float32)
 
-        lin_rgb = srgb_to_linear(disp)
-        lin_rgb[valid_mask == 0] = 0.0
-        return lin_rgb, valid_mask
+        if wb_gains is not None and len(wb_gains) == 3:
+            lin_s = srgb_to_linear(disp)
+            for c in range(3):
+                g = float(wb_gains[c])
+                if abs(g - 1.0) > 1e-3:
+                    lin_s[..., c] *= g
+            np.clip(lin_s, 0.0, 1.0, out=lin_s)
+            disp = linear_to_srgb(lin_s)
+            del lin_s
 
-    # Linear 16-bit/float science stack: subtract smooth sky-glow gradient, anchor dark sky, soft Asinh stretch
-    scale = min(0.25, 128.0 / float(max(h, w, 1)))
-    sw = max(8, int(round(w * scale)))
-    sh = max(8, int(round(h * scale)))
-    small = cv2.resize(image_rgb, (sw, sh), interpolation=cv2.INTER_AREA)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        if for_preview:
+            lin_rgb = srgb_to_linear(disp)
+            lin_rgb[valid_mask == 0] = 0.0
+            return lin_rgb, valid_mask
 
-    bg_small = np.empty_like(small, dtype=np.float32)
-    for c in range(3):
-        ch_small = small[..., c]
-        opened = cv2.morphologyEx(ch_small, cv2.MORPH_OPEN, kernel)
-        bg_small[..., c] = cv2.GaussianBlur(opened, (0, 0), 12.0)
+        lin_flux = _srgb_display_to_global_flux(disp, beta=GLOBAL_STRETCH_BETA)
+        lin_flux[valid_mask == 0] = 0.0
+        return lin_flux, valid_mask
 
-    gpu_res = accel.prepare_linear_capture(image_rgb, bg_small, sky_pedestal=SKY_PEDESTAL, beta=10.0)
-    if gpu_res is not None:
-        return gpu_res
-
+    # Linear 16-bit/float science frame: 2D polynomial sky-background gradient removal
+    bg_small = photometry.estimate_background_poly2d(image_rgb, grid_cells=12, poly_order=2, target_side=128)
     valid_mask = (np.max(image_rgb, axis=-1) > 1e-6).astype(np.uint8)
-    sub = np.empty_like(image_rgb, dtype=np.float32)
+
+    sub = np.empty((h, w, 3), dtype=np.float32)
     for c in range(3):
-        bg = cv2.resize(bg_small[..., c], (w, h), interpolation=cv2.INTER_LINEAR)
-        sub[..., c] = np.maximum(0.0, image_rgb[..., c] - bg)
+        bg_c = cv2.resize(bg_small[..., c], (w, h), interpolation=cv2.INTER_LINEAR)
+        np.subtract(image_rgb[..., c], bg_c, out=sub[..., c])
+        np.maximum(sub[..., c], 0.0, out=sub[..., c])
+        if wb_gains is not None and len(wb_gains) == 3:
+            g = float(wb_gains[c])
+            if abs(g - 1.0) > 1e-3:
+                sub[..., c] *= g
 
-    # Robust noise pedestal + high-percentile star peak normalization
-    lum = 0.2126 * sub[..., 0] + 0.7152 * sub[..., 1] + 0.0722 * sub[..., 2]
-    sample = lum[::4, ::4]
-    med = float(np.median(sample))
-    mad = float(np.median(np.abs(sample - med)))
+    # Measure robust sky noise pedestal on subsampled luminance
+    lum_ds = 0.2126 * sub[::4, ::4, 0] + 0.7152 * sub[::4, ::4, 1] + 0.0722 * sub[::4, ::4, 2]
+    med = float(np.median(lum_ds))
+    mad = float(np.median(np.abs(lum_ds - med)))
     sigma = max(1.4826 * mad, 1e-5)
+    floor_val = med + 1.8 * sigma
 
-    clean = np.maximum(0.0, sub - (med + 2.0 * sigma))
-    hi = float(np.percentile(clean[::4, ::4], 99.95))
-    norm = np.clip(clean / max(hi, 0.08), 0.0, 1.0)
+    sub -= floor_val
+    np.maximum(sub, 0.0, out=sub)
 
-    beta = 10.0
-    disp = np.arcsinh(beta * norm) / math.asinh(beta)
-    disp = np.clip(disp * (1.0 - SKY_PEDESTAL) + SKY_PEDESTAL, 0.0, 1.0)
+    if for_preview:
+        hi = float(np.percentile(sub[::4, ::4], 99.95))
+        sub *= (1.0 / max(hi, 0.08))
+        np.clip(sub, 0.0, 1.0, out=sub)
+        beta = GLOBAL_STRETCH_BETA
+        sub = (np.arcsinh(beta * sub) / math.asinh(beta)).astype(np.float32)
+        sub *= (1.0 - SKY_PEDESTAL)
+        sub += SKY_PEDESTAL
+        np.clip(sub, 0.0, 1.0, out=sub)
+        lin_prev = srgb_to_linear(sub)
+        lin_prev[valid_mask == 0] = 0.0
+        return lin_prev, valid_mask
 
-    lin_rgb = srgb_to_linear(disp)
-    lin_rgb[valid_mask == 0] = 0.0
-    return lin_rgb, valid_mask
+    # Calibrated linear flux accumulation (NO per-capture asinh stretch!)
+    if flux_scale is not None and flux_scale > 0.0 and math.isfinite(flux_scale):
+        sub *= float(flux_scale)
+    else:
+        hi = float(np.percentile(sub[::4, ::4], 99.95))
+        sub *= (1.0 / max(hi, 0.08))
+
+    np.clip(sub, 0.0, 65000.0, out=sub)
+    sub[valid_mask == 0] = 0.0
+    return sub, valid_mask
 
 
 def _compute_feather_mask(valid_mask: np.ndarray, feather_pct: float = 8.0) -> np.ndarray:
@@ -178,16 +247,29 @@ def _compute_feather_mask(valid_mask: np.ndarray, feather_pct: float = 8.0) -> n
     return smooth.astype(np.float32)
 
 
-def _load_chunk_state(npz_path: Path, cs: int) -> Tuple[np.ndarray, np.ndarray]:
-    """Loads (comp_rgb, comp_cov) from disk, gracefully upgrading legacy (sum_rgb, sum_w) chunks."""
+def _load_chunk_state(npz_path: Path, cs: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Loads (comp_rgb_f32, comp_cov_f32, comp_weight_f32) from disk.
+    Backward-compatible with:
+      - New compressed float16 comp_rgb + float32 comp_cov + float32 comp_weight chunks
+      - Old uncompressed float32 comp_rgb + comp_cov chunks (without comp_weight)
+      - Legacy sum_rgb + sum_w weighted-sum chunks
+    """
     if not npz_path.exists():
         return (
             np.zeros((cs, cs, 3), dtype=np.float32),
             np.zeros((cs, cs), dtype=np.float32),
+            np.zeros((cs, cs), dtype=np.float32),
         )
     with np.load(npz_path) as data:
         if "comp_rgb" in data and "comp_cov" in data:
-            return data["comp_rgb"].astype(np.float32), np.clip(data["comp_cov"].astype(np.float32), 0.0, 1.0)
+            rgb = data["comp_rgb"].astype(np.float32)
+            cov = np.clip(data["comp_cov"].astype(np.float32), 0.0, 1.0)
+            if "comp_weight" in data:
+                wt = np.maximum(0.0, data["comp_weight"].astype(np.float32))
+            else:
+                wt = np.where(cov > 1e-5, 60.0, 0.0).astype(np.float32)
+            return rgb, cov, wt
         # Legacy weighted-sum chunk fallback
         sum_rgb = data["sum_rgb"].astype(np.float32)
         sum_w = data["sum_w"].astype(np.float32)
@@ -196,12 +278,72 @@ def _load_chunk_state(npz_path: Path, cs: int) -> Tuple[np.ndarray, np.ndarray]:
         comp_rgb = np.where(has[..., None], sum_rgb / safe_w[..., None], 0.0).astype(np.float32)
         max_w = float(np.max(sum_w)) if np.any(has) else 1.0
         comp_cov = np.clip(sum_w / max(max_w, 1.0), 0.0, 1.0).astype(np.float32)
-        return comp_rgb, comp_cov
+        comp_wt = np.where(has, np.maximum(sum_w, 60.0), 0.0).astype(np.float32)
+        return comp_rgb, comp_cov, comp_wt
 
 
-def _linear_to_chunk_u8(comp_rgb: np.ndarray, comp_cov: np.ndarray) -> np.ndarray:
-    """Converts linear composited mosaic chunk + coverage to calibrated sRGB uint8 PNG (GPU with CPU fallback)."""
-    return hw_accel.get_accelerator().linear_to_chunk_u8(comp_rgb, comp_cov)
+def _linear_to_chunk_u8(
+    comp_rgb: np.ndarray,
+    comp_cov: np.ndarray,
+    global_stretch: Optional[Dict[str, Any]] = None,
+) -> np.ndarray:
+    """Converts linear composited mosaic chunk + coverage to globally stretched sRGB uint8."""
+    gs = global_stretch if global_stretch is not None else _load_stored_global_stretch()
+    return hw_accel.get_accelerator().linear_to_chunk_u8(
+        comp_rgb,
+        comp_cov,
+        stretch_bp=float(gs.get("black_point", 0.0)),
+        stretch_scale=float(gs.get("scale", 1.0)),
+        stretch_beta=float(gs.get("beta", GLOBAL_STRETCH_BETA)),
+        sky_pedestal=float(gs.get("sky_pedestal", SKY_PEDESTAL)),
+    )
+
+
+def compute_global_stretch(chunks_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """
+    Computes a single global asinh stretch (black_point, scale, beta) across all active
+    linear mosaic chunks so adjacent captures share an identical tone curve with zero seams.
+    """
+    base = chunks_dir or config.MOSAIC_CHUNKS_DIR
+    samples: List[np.ndarray] = []
+    if base.exists():
+        for p in sorted(base.glob("chunk_*_*.npz")):
+            try:
+                with np.load(p) as data:
+                    cov = data["comp_cov"] if "comp_cov" in data else data["sum_w"]
+                    rgb = data["comp_rgb"] if "comp_rgb" in data else data["sum_rgb"]
+                    sub_cov = cov[::8, ::8]
+                    mask = sub_cov > 0.25
+                    if not np.any(mask):
+                        continue
+                    sub_rgb = rgb[::8, ::8].astype(np.float32)
+                    lum = 0.2126 * sub_rgb[..., 0] + 0.7152 * sub_rgb[..., 1] + 0.0722 * sub_rgb[..., 2]
+                    vals = lum[mask]
+                    vals = vals[np.isfinite(vals)]
+                    if vals.size:
+                        samples.append(vals)
+            except Exception:
+                continue
+
+    if not samples:
+        return default_global_stretch()
+
+    all_v = np.concatenate(samples)
+    if all_v.size < 32:
+        return default_global_stretch()
+
+    p05 = float(np.percentile(all_v, 5.0))
+    p9995 = float(np.percentile(all_v, 99.95))
+    # Keep black_point near 0 for clean sky-subtracted flux; keep scale stable around 1.0
+    bp = max(0.0, min(p05 * 0.5, 0.05))
+    scale = float(np.clip(max(p9995 - bp, 0.5), 0.5, 4.0))
+    return {
+        "mode": "asinh",
+        "black_point": round(bp, 6),
+        "scale": round(scale, 5),
+        "beta": GLOBAL_STRETCH_BETA,
+        "sky_pedestal": SKY_PEDESTAL,
+    }
 
 
 def _find_candidate_chunks(wcs: TanSipWcs) -> List[Tuple[int, int]]:
@@ -236,7 +378,7 @@ def _find_candidate_chunks(wcs: TanSipWcs) -> List[Tuple[int, int]]:
             x1 = (cx + 1) * config.CHUNK_SIZE - 1
             ras_chunk = np.deg2rad(360.0 * (1.0 - (np.linspace(x0, x1, 5) + 0.5) / config.MOSAIC_WIDTH))
             rr, dd = np.meshgrid(ras_chunk, decs_chunk)
-            dots = vx * np.cos(dd) * np.cos(rr) + vy * np.cos(dd) * np.sin(rr) + vz * np.sin(dd)
+            dots = vx * np.cos(dd) * np.cos(rr) + vy * np.cos(dd) * math.cos(0.0) * np.sin(rr) + vz * np.sin(dd)
             min_ang = float(np.arccos(np.clip(np.max(dots), -1.0, 1.0)))
             if min_ang <= search_ang:
                 candidates.append((cx, cy))
@@ -258,12 +400,28 @@ def _save_chunk_png_fast(chunk_u8: np.ndarray, path: Path) -> None:
                 pass
 
 
-def _save_chunk_npz_atomic(npz_path: Path, comp_rgb: np.ndarray, comp_cov: np.ndarray) -> None:
+def _save_chunk_npz_atomic(
+    npz_path: Path,
+    comp_rgb: np.ndarray,
+    comp_cov: np.ndarray,
+    comp_weight: Optional[np.ndarray] = None,
+) -> None:
+    """Stores chunk compressed with float16 color planes and float32 coverage/weights."""
     npz_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = npz_path.with_name(f".{npz_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    rgb_f16 = np.clip(comp_rgb, 0.0, 65000.0).astype(np.float16)
+    cov_f32 = np.clip(comp_cov, 0.0, 1.0).astype(np.float32)
     try:
         with open(tmp_path, "wb") as f:
-            np.savez(f, comp_rgb=comp_rgb, comp_cov=comp_cov)
+            if comp_weight is not None:
+                np.savez_compressed(
+                    f,
+                    comp_rgb=rgb_f16,
+                    comp_cov=cov_f32,
+                    comp_weight=comp_weight.astype(np.float32),
+                )
+            else:
+                np.savez_compressed(f, comp_rgb=rgb_f16, comp_cov=cov_f32)
         _replace_with_retry(tmp_path, npz_path)
     finally:
         if tmp_path.exists():
@@ -273,20 +431,29 @@ def _save_chunk_npz_atomic(npz_path: Path, comp_rgb: np.ndarray, comp_cov: np.nd
                 pass
 
 
-def finalize_chunks(chunks: List[Tuple[int, int]], chunks_dir: Optional[Path] = None) -> None:
-    """Renders stretched sRGB PNGs for the specified chunks (caller updates metadata after tiles)."""
+def finalize_chunks(
+    chunks: List[Tuple[int, int]],
+    chunks_dir: Optional[Path] = None,
+    global_stretch: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Computes (if not supplied) and applies a single global asinh stretch across all
+    specified chunks, rendering stretched sRGB PNGs ready for DeepZoom tiling.
+    Returns the global_stretch dict used.
+    """
     cs = config.CHUNK_SIZE
     unique_chunks = sorted(set(chunks))
+    gs = global_stretch if global_stretch is not None else compute_global_stretch(chunks_dir=chunks_dir)
     if not unique_chunks:
-        return
+        return gs
 
     def _render_one(coord: Tuple[int, int]) -> None:
         cx, cy = coord
         npz_path = _chunk_npz_path(cx, cy, chunks_dir=chunks_dir)
         if not npz_path.exists():
             return
-        comp_rgb, comp_cov = _load_chunk_state(npz_path, cs)
-        chunk_u8 = _linear_to_chunk_u8(comp_rgb, comp_cov)
+        comp_rgb, comp_cov, _ = _load_chunk_state(npz_path, cs)
+        chunk_u8 = _linear_to_chunk_u8(comp_rgb, comp_cov, global_stretch=gs)
         _save_chunk_png_fast(chunk_u8, _chunk_stretched_path(cx, cy, chunks_dir=chunks_dir))
 
     max_workers = min(len(unique_chunks), hw_accel.get_accelerator().get_recommended_cpu_workers())
@@ -296,6 +463,7 @@ def finalize_chunks(chunks: List[Tuple[int, int]], chunks_dir: Optional[Path] = 
     else:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             list(pool.map(_render_one, unique_chunks))
+    return gs
 
 
 def add_capture_to_mosaic(
@@ -308,31 +476,47 @@ def add_capture_to_mosaic(
     is_visible: bool = True,
     defer_finalize: bool = False,
     chunks_dir: Optional[Path] = None,
+    wb_gains: Optional[List[float]] = None,
+    flux_scale: Optional[float] = None,
+    snr_weight: float = 1.0,
 ) -> List[Tuple[int, int]]:
     """
-    Prepares, feathers, projects (Lanczos4), and composites a solved capture ON TOP of
-    existing mosaic layers using overlap-smart source-over blending (OpenCL GPU with CPU fallback):
-      - In overlapping regions: result = opacity * new + (1 - opacity) * below (feathered smoothly at edges).
-      - Over unmapped sky: new capture renders at full natural brightness without dimming.
-      - When is_visible=False: capture is skipped completely.
+    Prepares, pre-filters (when finer than mosaic scale by >1.5x), feathers, projects (Lanczos4),
+    and composites a solved capture in calibrated linear flux space onto mosaic chunks using
+    overlap-smart SNR/integration-weighted source-over blending (OpenCL GPU with CPU fallback):
+      - Honors opacity, feather_pct, is_visible, and LayerOrder strictly.
+      - Uses a single global asinh stretch when rendering chunk PNGs.
     Returns list of modified (cx, cy) chunks.
     """
-    _ = integration_sec  # preserved for API compatibility
     if not is_visible:
         return []
 
     op = float(np.clip(opacity, 0.0, 1.0))
     fp = float(np.clip(feather_pct, 0.0, 30.0))
+    layer_weight = max(1.0, float(integration_sec or 60.0)) * max(0.25, float(snr_weight or 1.0))
     accel = hw_accel.get_accelerator()
 
-    lin_rgb, valid_mask = prepare_capture_for_mosaic(image_rgb, is_linear=is_linear)
+    lin_rgb, valid_mask = prepare_capture_for_mosaic(
+        image_rgb,
+        is_linear=is_linear,
+        wb_gains=wb_gains,
+        flux_scale=flux_scale,
+        for_preview=False,
+    )
     feather = _compute_feather_mask(valid_mask, feather_pct=fp)
     candidates = _find_candidate_chunks(wcs)
+
+    # Anti-aliasing pre-filter ratio: mosaic effective scale vs source capture pixel scale
+    mosaic_dec_scale = (180.0 * 3600.0) / float(config.MOSAIC_HEIGHT)
+    eff_mosaic_scale = mosaic_dec_scale * max(0.25, math.cos(math.radians(wcs.crval_dec)))
+    prefilter_ratio = eff_mosaic_scale / max(wcs.pixel_scale_arcsec, 1e-4)
+
+    gs = _load_stored_global_stretch() if not defer_finalize else default_global_stretch()
 
     dirty_chunks: List[Tuple[int, int]] = []
     cs = config.CHUNK_SIZE
 
-    with accel.capture_session(lin_rgb, feather) as gpu_cap:
+    with accel.capture_session(lin_rgb, feather, prefilter_ratio=prefilter_ratio) as gpu_cap:
         for cx, cy in candidates:
             x_start = cx * cs
             y_start = cy * cs
@@ -360,9 +544,9 @@ def add_capture_to_mosaic(
             warped_rgb, warped_f = warped
 
             npz_path = _chunk_npz_path(cx, cy, chunks_dir=chunks_dir)
-            comp_rgb, comp_cov = _load_chunk_state(npz_path, cs)
+            comp_rgb, comp_cov, comp_weight = _load_chunk_state(npz_path, cs)
 
-            # Match sky floor gently in linear space where overlap exists with lower mosaic layers
+            # Match residual sky floor gently in linear space where overlap exists with lower mosaic layers
             shifts = [0.0, 0.0, 0.0]
             overlap = (comp_cov > 0.25) & (warped_f > 0.25)
             if op > 0.05 and int(np.sum(overlap)) >= 250:
@@ -371,7 +555,7 @@ def add_capture_to_mosaic(
                 for c in range(3):
                     med_old = float(np.median(existing_vals[:, c]))
                     med_new = float(np.median(new_vals[:, c]))
-                    shifts[c] = float(np.clip(med_old - med_new, -0.012, 0.012))
+                    shifts[c] = float(np.clip(med_old - med_new, -0.015, 0.015))
 
             comp_rgb, comp_cov, chunk_u8 = accel.composite_and_tonemap_chunk(
                 comp_rgb,
@@ -381,9 +565,15 @@ def add_capture_to_mosaic(
                 opacity=op,
                 shifts=(shifts[0], shifts[1], shifts[2]),
                 compute_u8=not defer_finalize,
+                comp_weight=comp_weight,
+                layer_weight=layer_weight,
+                stretch_bp=float(gs.get("black_point", 0.0)),
+                stretch_scale=float(gs.get("scale", 1.0)),
+                stretch_beta=float(gs.get("beta", GLOBAL_STRETCH_BETA)),
+                sky_pedestal=float(gs.get("sky_pedestal", SKY_PEDESTAL)),
             )
 
-            _save_chunk_npz_atomic(npz_path, comp_rgb, comp_cov)
+            _save_chunk_npz_atomic(npz_path, comp_rgb, comp_cov, comp_weight=comp_weight)
 
             if not defer_finalize and chunk_u8 is not None:
                 _save_chunk_png_fast(chunk_u8, _chunk_stretched_path(cx, cy, chunks_dir=chunks_dir))
@@ -391,7 +581,7 @@ def add_capture_to_mosaic(
             dirty_chunks.append((cx, cy))
 
     if not defer_finalize and chunks_dir is None:
-        update_mosaic_metadata()
+        update_mosaic_metadata(global_stretch=gs)
     return dirty_chunks
 
 
@@ -405,62 +595,105 @@ def _read_previous_mosaic_version() -> int:
         return 0
 
 
-def update_mosaic_metadata(chunks_dir: Optional[Path] = None) -> Dict[str, object]:
-    """Computes spherical cos(dec)-weighted sky coverage across all active chunks."""
-    total_solid_weight = 0.0
-    covered_solid_weight = 0.0
-    active_chunks = 0
-    active_chunk_coords: List[List[int]] = []
-
-    cs = config.CHUNK_SIZE
-    for cy in range(NUM_CHUNKS_Y):
-        y_indices = np.arange(cy * cs, (cy + 1) * cs, dtype=np.float64)
-        decs = np.deg2rad(90.0 - 180.0 * ((y_indices + 0.5) / config.MOSAIC_HEIGHT))
-        row_cos = np.maximum(0.0, np.cos(decs))
-        chunk_total_cos = float(np.sum(row_cos) * cs)
-        total_solid_weight += chunk_total_cos * NUM_CHUNKS_X
-
-        for cx in range(NUM_CHUNKS_X):
-            npz_path = _chunk_npz_path(cx, cy, chunks_dir=chunks_dir)
-            if not npz_path.exists():
-                continue
-            active_chunks += 1
-            active_chunk_coords.append([cx, cy])
-            with np.load(npz_path) as data:
-                cov = data["comp_cov"] if "comp_cov" in data else data["sum_w"]
-                covered_per_row = np.sum(cov > 1e-5, axis=1)
-                covered_solid_weight += float(np.sum(covered_per_row * row_cos))
-
-    coverage_frac = (covered_solid_weight / total_solid_weight) if total_solid_weight > 0 else 0.0
-    coverage_pct = round(coverage_frac * 100.0, 4)
-    full_sphere_sq_deg = 41252.96125
-    coverage_sq_deg = round(coverage_frac * full_sphere_sq_deg, 2)
-
-    prev_ver = _read_previous_mosaic_version()
-    new_ver = max(int(time.time() * 1000), prev_ver + 1)
-
-    meta = {
+def _empty_mosaic_meta() -> Dict[str, Any]:
+    return {
         "mosaic_width": config.MOSAIC_WIDTH,
         "mosaic_height": config.MOSAIC_HEIGHT,
         "chunk_size": config.CHUNK_SIZE,
-        "active_chunks": active_chunks,
-        "active_chunk_coords": active_chunk_coords,
-        "sky_coverage_pct": coverage_pct,
-        "sky_coverage_sq_deg": coverage_sq_deg,
-        "mosaic_version": new_ver,
+        "active_chunks": 0,
+        "active_chunk_coords": [],
+        "sky_coverage_pct": 0.0,
+        "sky_coverage_sq_deg": 0.0,
+        "mosaic_version": 0,
+        "global_stretch": default_global_stretch(),
     }
-    config.MOSAIC_META_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp_meta = config.MOSAIC_META_PATH.with_name(f".mosaic_meta.{os.getpid()}.{time.time_ns()}.tmp")
-    try:
-        tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        _replace_with_retry(tmp_meta, config.MOSAIC_META_PATH)
-    finally:
-        if tmp_meta.exists():
+
+
+def get_mosaic_metadata(allow_compute: bool = False) -> Dict[str, Any]:
+    """
+    Thread-safe cached mosaic metadata reader. Never scans chunk files while a worker
+    is writing unless allow_compute=True and no cached/disk metadata exists.
+    """
+    global _cached_mosaic_meta
+    with _mosaic_meta_lock:
+        if _cached_mosaic_meta is not None:
+            return dict(_cached_mosaic_meta)
+        if config.MOSAIC_META_PATH.exists():
             try:
-                tmp_meta.unlink(missing_ok=True)
-            except OSError:
+                data = json.loads(config.MOSAIC_META_PATH.read_text(encoding="utf-8"))
+                _cached_mosaic_meta = data
+                return dict(data)
+            except Exception:
                 pass
-    return meta
+        if allow_compute:
+            return update_mosaic_metadata()
+        return _empty_mosaic_meta()
+
+
+def update_mosaic_metadata(
+    chunks_dir: Optional[Path] = None,
+    global_stretch: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Computes spherical cos(dec)-weighted sky coverage across all active chunks and caches meta."""
+    global _cached_mosaic_meta
+    with _mosaic_meta_lock:
+        total_solid_weight = 0.0
+        covered_solid_weight = 0.0
+        active_chunks = 0
+        active_chunk_coords: List[List[int]] = []
+
+        cs = config.CHUNK_SIZE
+        for cy in range(NUM_CHUNKS_Y):
+            y_indices = np.arange(cy * cs, (cy + 1) * cs, dtype=np.float64)
+            decs = np.deg2rad(90.0 - 180.0 * ((y_indices + 0.5) / config.MOSAIC_HEIGHT))
+            row_cos = np.maximum(0.0, np.cos(decs))
+            chunk_total_cos = float(np.sum(row_cos) * cs)
+            total_solid_weight += chunk_total_cos * NUM_CHUNKS_X
+
+            for cx in range(NUM_CHUNKS_X):
+                npz_path = _chunk_npz_path(cx, cy, chunks_dir=chunks_dir)
+                if not npz_path.exists():
+                    continue
+                active_chunks += 1
+                active_chunk_coords.append([cx, cy])
+                with np.load(npz_path) as data:
+                    cov = data["comp_cov"] if "comp_cov" in data else data["sum_w"]
+                    covered_per_row = np.sum(cov > 1e-5, axis=1)
+                    covered_solid_weight += float(np.sum(covered_per_row * row_cos))
+
+        coverage_frac = (covered_solid_weight / total_solid_weight) if total_solid_weight > 0 else 0.0
+        coverage_pct = round(coverage_frac * 100.0, 4)
+        full_sphere_sq_deg = 41252.96125
+        coverage_sq_deg = round(coverage_frac * full_sphere_sq_deg, 2)
+
+        prev_ver = _read_previous_mosaic_version()
+        new_ver = max(int(time.time() * 1000), prev_ver + 1)
+        gs = global_stretch if global_stretch is not None else _load_stored_global_stretch()
+
+        meta: Dict[str, Any] = {
+            "mosaic_width": config.MOSAIC_WIDTH,
+            "mosaic_height": config.MOSAIC_HEIGHT,
+            "chunk_size": config.CHUNK_SIZE,
+            "active_chunks": active_chunks,
+            "active_chunk_coords": active_chunk_coords,
+            "sky_coverage_pct": coverage_pct,
+            "sky_coverage_sq_deg": coverage_sq_deg,
+            "mosaic_version": new_ver,
+            "global_stretch": gs,
+        }
+        config.MOSAIC_META_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_meta = config.MOSAIC_META_PATH.with_name(f".mosaic_meta.{os.getpid()}.{time.time_ns()}.tmp")
+        try:
+            tmp_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            _replace_with_retry(tmp_meta, config.MOSAIC_META_PATH)
+        finally:
+            if tmp_meta.exists():
+                try:
+                    tmp_meta.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        _cached_mosaic_meta = dict(meta)
+        return meta
 
 
 def publish_staged_chunks(staging_chunks_dir: Path) -> None:
@@ -488,10 +721,13 @@ def publish_staged_chunks(staging_chunks_dir: Path) -> None:
 
 
 def reset_mosaic_state() -> None:
-    """Clears chunk accumulators and stretched PNGs before a full mosaic reprocess."""
-    config.MOSAIC_CHUNKS_DIR.mkdir(parents=True, exist_ok=True)
-    for p in list(config.MOSAIC_CHUNKS_DIR.glob("*")):
-        if p.is_file() and p.name != ".gitkeep":
-            _unlink_with_retry(p)
-    if config.MOSAIC_META_PATH.exists():
-        _unlink_with_retry(config.MOSAIC_META_PATH)
+    """Clears chunk accumulators, stretched PNGs, and cached metadata before a full mosaic reprocess."""
+    global _cached_mosaic_meta
+    with _mosaic_meta_lock:
+        config.MOSAIC_CHUNKS_DIR.mkdir(parents=True, exist_ok=True)
+        for p in list(config.MOSAIC_CHUNKS_DIR.glob("*")):
+            if p.is_file() and p.name != ".gitkeep":
+                _unlink_with_retry(p)
+        if config.MOSAIC_META_PATH.exists():
+            _unlink_with_retry(config.MOSAIC_META_PATH)
+        _cached_mosaic_meta = None

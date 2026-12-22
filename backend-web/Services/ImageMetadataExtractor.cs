@@ -111,7 +111,7 @@ public static partial class ImageMetadataExtractor
         return (createdUtc.ToString("O", CultureInfo.InvariantCulture), "IMPORT");
     }
 
-    public static string? TryParseDateFromFileName(string? fileName)
+    private static string? TryParseDateFromFileName(string? fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName)) return null;
         var baseName = Path.GetFileNameWithoutExtension(fileName);

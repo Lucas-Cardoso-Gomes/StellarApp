@@ -1,0 +1,20 @@
+{
+  "name": "Observatório Celeste • StellarApp",
+  "short_name": "StellarApp",
+  "description": "Mosaico Astronômico, Astrometria TAN-SIP e Planejador Celeste 100% offline.",
+  "lang": "pt-BR",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#05070c",
+  "theme_color": "#0c121e",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

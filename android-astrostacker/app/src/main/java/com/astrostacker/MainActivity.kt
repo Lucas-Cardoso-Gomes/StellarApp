@@ -21,7 +21,9 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -30,6 +32,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.LaunchedEffect
@@ -41,14 +44,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.astrostacker.ui.screens.CaptureScreen
 import com.astrostacker.ui.screens.ResultPreviewScreen
 import com.astrostacker.ui.screens.SyncScreen
 import com.astrostacker.ui.theme.AstroStackerTheme
 import com.astrostacker.ui.viewmodel.AstroStackerViewModel
+import com.astrostacker.ui.viewmodel.SecurityPrompt
 
 class MainActivity : ComponentActivity() {
 
@@ -68,13 +74,33 @@ class MainActivity : ComponentActivity() {
             val pointing by viewModel.livePointing.collectAsState()
             val liveFeedback by viewModel.liveCameraFeedback.collectAsState()
             val sessions by viewModel.sessions.collectAsState()
+            val incompleteSessions by viewModel.incompleteSessions.collectAsState()
             val selectedSessionId by viewModel.selectedSessionId.collectAsState()
             val isRestretching by viewModel.isRestretching.collectAsState()
+            val isBatchUploading by viewModel.isBatchUploading.collectAsState()
             val syncConfig by viewModel.syncConfig.collectAsState()
             val connectionTest by viewModel.connectionTest.collectAsState()
             val cameraError by viewModel.cameraError.collectAsState()
+            val securityPrompt by viewModel.securityPrompt.collectAsState()
+            val pinnedFingerprint by viewModel.pinnedCertFingerprint.collectAsState()
+            val httpAllowedForHost by viewModel.httpAllowedForHost.collectAsState()
+            val autoSaveGallery by viewModel.autoSaveGallery.collectAsState()
+            val matchingMasterDark by viewModel.matchingMasterDark.collectAsState()
+            val darkLibrary by viewModel.darkLibrary.collectAsState()
+            val diskEstimate by viewModel.diskSpaceEstimate.collectAsState()
+            val skyGuidance by viewModel.skyGuidance.collectAsState()
+            val mosaicPlan by viewModel.mosaicPlan.collectAsState()
+            val compassCalibration by viewModel.compassCalibration.collectAsState()
 
             var selectedTab by remember { mutableIntStateOf(0) }
+            val isCaptureBusy = intervalState.phase.isBusy
+
+            // Dim screen brightness in Red Night Vision mode to preserve scotopic dark adaptation
+            LaunchedEffect(redNightVision) {
+                val lp = window.attributes
+                lp.screenBrightness = if (redNightVision) 0.14f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = lp
+            }
 
             val requiredPermissions = remember {
                 buildList {
@@ -113,6 +139,79 @@ class MainActivity : ComponentActivity() {
             }
 
             AstroStackerTheme(redNightVision = redNightVision) {
+                // Global TLS TOFU mismatch / explicit HTTP consent dialogs
+                when (val prompt = securityPrompt) {
+                    is SecurityPrompt.TofuMismatch -> {
+                        AlertDialog(
+                            onDismissRequest = viewModel::dismissSecurityPrompt,
+                            title = { Text("Certificado TLS alterado!") },
+                            text = {
+                                Column {
+                                    Text(
+                                        "O servidor ${prompt.hostKey} apresentou um certificado diferente do salvo anteriormente (TOFU).",
+                                        fontSize = 13.sp
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Text("Esperado (SHA-256):", fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
+                                    Text(prompt.expectedSha256, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                                    Spacer(Modifier.height(6.dp))
+                                    Text("Recebido (SHA-256):", fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
+                                    Text(prompt.actualSha256, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        "Só aceite se você sabe que o certificado do servidor foi regenerado.",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        viewModel.confirmTrustNewCertificate(prompt.hostKey, prompt.actualSha256)
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                                ) {
+                                    Text("Confiar no novo", fontWeight = FontWeight.Bold)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = viewModel::dismissSecurityPrompt) {
+                                    Text("Cancelar")
+                                }
+                            }
+                        )
+                    }
+
+                    is SecurityPrompt.HttpConsent -> {
+                        AlertDialog(
+                            onDismissRequest = viewModel::dismissSecurityPrompt,
+                            title = { Text("HTTPS indisponível neste servidor") },
+                            text = {
+                                Text(
+                                    "A conexão segura HTTPS falhou para ${prompt.hostKey}.\n\n" +
+                                        "Deseja conectar via HTTP sem criptografia (${prompt.httpUrl})? " +
+                                        "Esta preferência será lembrada apenas para este servidor."
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = { viewModel.confirmAllowHttpFallback(prompt.hostKey) }
+                                ) {
+                                    Text("Usar HTTP neste host", fontWeight = FontWeight.Bold)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = viewModel::dismissSecurityPrompt) {
+                                    Text("Cancelar")
+                                }
+                            }
+                        )
+                    }
+
+                    null -> Unit
+                }
+
                 Scaffold(
                     topBar = {
                         TopAppBar(
@@ -143,21 +242,25 @@ class MainActivity : ComponentActivity() {
                     },
                     bottomBar = {
                         NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                            // Block tab switching during CAPTURING / STACKING / COUNTDOWN so camera stays alive
                             NavigationBarItem(
                                 selected = selectedTab == 0,
-                                onClick = { selectedTab = 0 },
+                                enabled = !isCaptureBusy || selectedTab == 0,
+                                onClick = { if (!isCaptureBusy) selectedTab = 0 },
                                 icon = { Icon(Icons.Default.CameraAlt, contentDescription = "Captura") },
                                 label = { Text("Captura") }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 1,
-                                onClick = { selectedTab = 1 },
+                                enabled = !isCaptureBusy || selectedTab == 1,
+                                onClick = { if (!isCaptureBusy) selectedTab = 1 },
                                 icon = { Icon(Icons.Default.Image, contentDescription = "Preview") },
                                 label = { Text("Preview") }
                             )
                             NavigationBarItem(
                                 selected = selectedTab == 2,
-                                onClick = { selectedTab = 2 },
+                                enabled = !isCaptureBusy || selectedTab == 2,
+                                onClick = { if (!isCaptureBusy) selectedTab = 2 },
                                 icon = { Icon(Icons.Default.CloudUpload, contentDescription = "Sincronizar") },
                                 label = { Text("Sincronizar") }
                             )
@@ -186,6 +289,14 @@ class MainActivity : ComponentActivity() {
                                     pointing = pointing,
                                     liveFeedback = liveFeedback,
                                     cameraError = cameraError,
+                                    redNightVision = redNightVision,
+                                    matchingMasterDark = matchingMasterDark,
+                                    darkCount = darkLibrary.size,
+                                    diskSpaceEstimate = diskEstimate,
+                                    skyGuidance = skyGuidance,
+                                    mosaicPlan = mosaicPlan,
+                                    compassCalibration = compassCalibration,
+                                    incompleteSessions = incompleteSessions,
                                     onSelectCamera = viewModel::selectCamera,
                                     onSurfaceAvailable = viewModel::onSurfaceAvailable,
                                     onSurfaceDestroyed = viewModel::onSurfaceDestroyed,
@@ -205,17 +316,26 @@ class MainActivity : ComponentActivity() {
                                             selectedTab = 1
                                         }
                                     },
-                                    onCancelCapture = viewModel::cancelCaptureSequence
+                                    onStartDarkCapture = { viewModel.startDarkCaptureSequence(9) },
+                                    onCancelCapture = viewModel::cancelCaptureSequence,
+                                    onToggleGuidance = viewModel::toggleGuidedCapture,
+                                    onRefreshCoverage = viewModel::refreshCoverageGrid,
+                                    onStartMosaic = viewModel::startMosaicPlan,
+                                    onStopMosaic = viewModel::stopMosaicPlan,
+                                    onToggleMosaicAuto = viewModel::toggleMosaicAutoTrigger,
+                                    onSkipMosaicTile = viewModel::skipCurrentMosaicTile,
+                                    onDeleteIncomplete = viewModel::deleteIncompleteSession
                                 )
 
                                 1 -> ResultPreviewScreen(
                                     session = sessions.firstOrNull { it.captureId == selectedSessionId }
                                         ?: sessions.firstOrNull(),
                                     isRestretching = isRestretching,
+                                    redNightVision = redNightVision,
                                     onRestretch = viewModel::restretchSession,
                                     onExportLocal = viewModel::exportSessionLocally,
                                     onSaveToGallery = viewModel::saveSessionToGallery,
-                                    onUploadSession = viewModel::uploadSession,
+                                    onUploadSession = { id -> viewModel.uploadSession(id) },
                                     onDeleteSession = viewModel::deleteSession
                                 )
 
@@ -223,9 +343,22 @@ class MainActivity : ComponentActivity() {
                                     syncConfig = syncConfig,
                                     connectionTest = connectionTest,
                                     sessions = sessions,
-                                    onServerChanged = viewModel::updateSyncServer,
+                                    isBatchUploading = isBatchUploading,
+                                    pinnedFingerprint = pinnedFingerprint,
+                                    httpAllowedForHost = httpAllowedForHost,
+                                    autoSaveGallery = autoSaveGallery,
+                                    compassCalibration = compassCalibration,
+                                    onServerSaved = viewModel::updateSyncServer,
                                     onTestConnection = viewModel::testServerConnection,
-                                    onUploadSession = viewModel::uploadSession,
+                                    onToggleHttpAllowed = viewModel::setHttpAllowedForCurrentHost,
+                                    onClearPinnedCert = viewModel::clearPinnedCertificateForCurrentHost,
+                                    onToggleAutoSaveGallery = viewModel::toggleAutoSaveGallery,
+                                    onResetCompassCalibration = viewModel::resetCompassCalibration,
+                                    onUploadSession = { id -> viewModel.uploadSession(id) },
+                                    onUploadAllPending = viewModel::uploadAllPendingSessions,
+                                    onPollStatus = { localId, srvId ->
+                                        viewModel.startPollingCaptureStatus(localId, srvId)
+                                    },
                                     onExportSession = viewModel::exportSessionLocally,
                                     onSaveToGallery = viewModel::saveSessionToGallery,
                                     onDeleteSession = viewModel::deleteSession,

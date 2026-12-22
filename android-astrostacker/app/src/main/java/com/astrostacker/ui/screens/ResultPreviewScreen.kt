@@ -40,6 +40,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -60,6 +62,7 @@ import java.util.Locale
 fun ResultPreviewScreen(
     session: CaptureSessionRecord?,
     isRestretching: Boolean,
+    redNightVision: Boolean,
     onRestretch: (String, StretchMode) -> Unit,
     onExportLocal: (String) -> Unit,
     onSaveToGallery: (String) -> Unit,
@@ -84,6 +87,19 @@ fun ResultPreviewScreen(
     var showDeleteConfirm by remember(session.captureId) { mutableStateOf(false) }
     val isUploading = session.syncStatus == SyncStatus.UPLOADING
     val context = LocalContext.current
+
+    val redColorFilter = remember {
+        ColorFilter.colorMatrix(
+            ColorMatrix(
+                floatArrayOf(
+                    0.35f, 0.50f, 0.15f, 0f, 0f,
+                    0f, 0f, 0f, 0f, 0f,
+                    0f, 0f, 0f, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                )
+            )
+        )
+    }
 
     if (showDeleteConfirm) {
         AlertDialog(
@@ -154,10 +170,26 @@ fun ResultPreviewScreen(
             }
         }
 
+        // Pre-upload quality warning banner (clouds / defocus)
+        if (!session.qualityWarning.isNullOrBlank()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.2f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = session.qualityWarning,
+                    color = MaterialTheme.colorScheme.error,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+
         AsyncImage(
             model = imageRequest,
             contentDescription = "Stretched Astro Preview",
             contentScale = ContentScale.Fit,
+            colorFilter = if (redNightVision) redColorFilter else null,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(320.dp)
@@ -209,12 +241,13 @@ fun ResultPreviewScreen(
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Telemetria & Integração", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Text("ID: ${t.captureId}", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                Text("UTC: ${t.timestampUtc}", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                Text("UTC (meio-exp): ${t.timestampUtc}", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                 Text(
                     text = String.format(
                         Locale.US,
-                        "Apontamento: Az %.2f° | Alt %.2f° | Roll %.2f° (Acc %d)",
-                        t.pointing.azimuthTrueDeg, t.pointing.altitudeDeg, t.pointing.rollDeg, t.pointing.sensorAccuracy
+                        "Apontamento: Az %.2f° | Alt %.2f° | Roll %.2f° (Pior Acc %d)",
+                        t.pointing.azimuthTrueDeg, t.pointing.altitudeDeg, t.pointing.rollDeg,
+                        t.pointing.sensorAccuracyWorst ?: t.pointing.sensorAccuracy
                     ),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp
@@ -222,8 +255,12 @@ fun ResultPreviewScreen(
                 Text(
                     text = String.format(
                         Locale.US,
-                        "Óptica: f=%.2fmm f/%.1f | FOV %.1f°×%.1f°",
-                        t.optics.focalLengthMm, t.optics.aperture, t.optics.fovHorizontalDeg, t.optics.fovVerticalDeg
+                        "Óptica: f=%.2fmm (%.0fmm eq) f/%.1f | FOV %.1f°×%.1f°",
+                        t.optics.focalLengthMm,
+                        t.optics.focalLength35mmEquiv ?: 0.0,
+                        t.optics.aperture,
+                        t.optics.fovHorizontalDeg,
+                        t.optics.fovVerticalDeg
                     ),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp
@@ -231,30 +268,77 @@ fun ResultPreviewScreen(
                 val singleExpLabel = CameraStops.formatExposure(t.stackInfo.singleExposureSec.toFloat())
                 val totalExpLabel = CameraStops.formatExposure(t.stackInfo.totalIntegrationSec.toFloat())
                 val skippedSuffix = if (session.skippedFrames > 0) " (${session.skippedFrames} descartados)" else ""
+                val darkTag = if (t.stackInfo.darkSubtracted == true) " • Dark" else ""
                 Text(
                     text = String.format(
                         Locale.US,
-                        "Empilhamento: %d frames × %s = %s @ ISO %d (κ=%.1f)%s",
+                        "Empilhamento: %d frames × %s = %s @ ISO %d (κ=%.1f)%s%s",
                         t.stackInfo.frameCount, singleExpLabel, totalExpLabel,
-                        t.stackInfo.iso, t.stackInfo.sigmaKappa, skippedSuffix
+                        t.stackInfo.iso, t.stackInfo.sigmaKappa, skippedSuffix, darkTag
                     ),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp
                 )
-                Text(
-                    text = String.format(
+                if (t.stackInfo.starCount != null) {
+                    val fwhmTxt = t.stackInfo.fwhmPx?.let { String.format(Locale.US, " • FWHM %.1f px", it) } ?: ""
+                    Text(
+                        text = "Qualidade local: ${t.stackInfo.starCount} estrelas$fwhmTxt",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp
+                    )
+                }
+                val gpsLine = if (t.location.gpsFix == false || (t.location.latitude == 0.0 && t.location.longitude == 0.0)) {
+                    "GPS: Sem fix"
+                } else {
+                    val accSuffix = t.location.accuracyM?.let { String.format(Locale.US, " ±%.0fm", it) } ?: ""
+                    String.format(
                         Locale.US,
-                        "GPS: %.5f, %.5f (%.1fm)",
-                        t.location.latitude, t.location.longitude, t.location.altitudeM
-                    ),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                )
+                        "GPS: %.5f, %.5f (%.1fm)%s",
+                        t.location.latitude, t.location.longitude, t.location.altitudeM, accSuffix
+                    )
+                }
+                Text(text = gpsLine, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+
+                // Server plate-solve & photometry metrics (Contract §3)
+                session.serverInfo?.let { srv ->
+                    Spacer(Modifier.height(4.dp))
+                    Text("Resultado do Observatório:", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    if (srv.solvedRaDeg != null && srv.solvedDecDeg != null) {
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "WCS: RA %.3f° | Dec %+.3f° | RMS %.1f\" (%d estrelas)",
+                                srv.solvedRaDeg, srv.solvedDecDeg,
+                                srv.rmsErrorArcsec ?: 0.0, srv.matchedStars ?: 0
+                            ),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    val metricsLine = buildList {
+                        srv.qualityScore?.let { add(String.format(Locale.US, "Q %.0f/100", it)) }
+                        srv.limitingMag?.let { add(String.format(Locale.US, "Vlim %.1f", it)) }
+                        srv.skyBrightnessMagArcsec2?.let { add(String.format(Locale.US, "Céu %.1f mag/\"²", it)) }
+                        srv.fwhmArcsec?.let { add(String.format(Locale.US, "FWHM %.1f\"", it)) }
+                        srv.elongation?.let { add(String.format(Locale.US, "Elong %.2f", it)) }
+                        srv.detectedStars?.let { add("$it estr.") }
+                    }.joinToString(" • ")
+                    if (metricsLine.isNotEmpty()) {
+                        Text(
+                            text = metricsLine,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
                 Text(
                     text = if (session.galleryUri != null) {
                         "Galeria: Exposta em Pictures/${LocalPackageExporter.GALLERY_ALBUM_NAME}"
                     } else {
-                        "Galeria: Não salva na galeria do telefone"
+                        "Galeria: Apenas no app (use o botão Galeria para exportar)"
                     },
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
@@ -296,7 +380,14 @@ fun ResultPreviewScreen(
                 enabled = !isUploading,
                 modifier = Modifier.weight(1f)
             ) {
-                Text(if (isUploading) "Enviando..." else "Enviar Wi-Fi", fontSize = 12.sp)
+                val btnText = when (session.syncStatus) {
+                    SyncStatus.UPLOADING -> "Enviando..."
+                    SyncStatus.UPLOADED -> "Ver status"
+                    SyncStatus.SOLVED -> "Resolvido"
+                    SyncStatus.QUEUED -> "Na fila"
+                    else -> "Enviar Wi-Fi"
+                }
+                Text(btnText, fontSize = 12.sp)
             }
         }
 

@@ -86,6 +86,7 @@
   const PAGE_TO_HASH = {
     sky: "#/mapa",
     captures: "#/capturas",
+    stats: "#/estatisticas",
     system: "#/sistema",
   };
 
@@ -95,11 +96,13 @@
       isAdmin: false,
       loaded: false,
     },
-    currentPage: "sky", // "sky" | "captures" | "system"
+    currentPage: "sky", // "sky" | "captures" | "stats" | "system"
     captures: [],
+    prevCapturesById: new Map(),
     footprints: [],
     activeChunks: null,
     catalog: { constellations: [], objects: [] },
+    catalogLoadedFromEndpoint: false,
     lastStats: null,
     pendingOverlapsCount: 0,
     duplicateRemovableCount: 0,
@@ -116,12 +119,14 @@
     },
     lastCompletedCount: -1,
     lastMosaicVersion: null,
+    capturesVersion: null,
     viewPrefs: loadViewPrefs(),
     nightMode: false,
-    viewMode: "2d", // "2d" | "sphere"
+    viewMode: "2d", // "2d" | "sphere" | "timelapse"
     osdNeedsReload: false,
     osdReloadToken: null,
-    batchItems: [], // { key, imageFile, telemetryFile, status, detail }
+    dziMeta: null,
+    batchItems: [], // { key, imageFile, telemetryFile, status, detail, errorMsg }
     batchUploading: false,
     trackedReprocessJobId: null,
     lastNotifiedReprocessJobId: 0,
@@ -129,6 +134,63 @@
     reprocessActionLabel: "Reprocessamento",
     deletingCaptureIds: new Set(),
   };
+
+  // --- Modular Event Bus & Custom Overlay Renderers ---
+  const eventListeners = new Map();
+  function onEvent(name, fn) {
+    if (!eventListeners.has(name)) eventListeners.set(name, new Set());
+    eventListeners.get(name).add(fn);
+    return () => offEvent(name, fn);
+  }
+  function offEvent(name, fn) {
+    eventListeners.get(name)?.delete(fn);
+  }
+  function emitEvent(name, payload) {
+    const set = eventListeners.get(name);
+    if (!set) return;
+    for (const fn of Array.from(set)) {
+      try {
+        fn(payload);
+      } catch (err) {
+        console.error(`[StellarApp] Event '${name}' handler error:`, err);
+      }
+    }
+  }
+
+  const customOverlays = new Map(); // id -> { fn, layer, zIndex }
+  const customOverlayFlags = new Map(); // id -> { get, set }
+  function registerOverlayRenderer(id, fn, opts = {}) {
+    customOverlays.set(id, {
+      id,
+      fn,
+      layer: opts.layer === "under" ? "under" : "over",
+      zIndex: Number(opts.zIndex ?? 0),
+    });
+    redrawActiveOverlays();
+    return () => {
+      customOverlays.delete(id);
+      redrawActiveOverlays();
+    };
+  }
+  function registerOverlayFlag(id, getter, setter) {
+    customOverlayFlags.set(id, { get: getter, set: setter });
+  }
+  function runCustomOverlays(ctxObj, proj, layer) {
+    if (!customOverlays.size) return;
+    const list = Array.from(customOverlays.values())
+      .filter((o) => o.layer === layer)
+      .sort((a, b) => a.zIndex - b.zIndex);
+    for (const ov of list) {
+      try {
+        ctxObj.save();
+        ov.fn(ctxObj, proj, state);
+      } catch (err) {
+        console.error(`[StellarApp] Overlay '${ov.id}' error:`, err);
+      } finally {
+        ctxObj.restore();
+      }
+    }
+  }
 
   // --- Coordinate conversions matching mosaic_builder.py ---
   function pixelToRaDec(px, py) {
@@ -199,10 +261,10 @@
   // --- Initialize OpenSeadragon ---
   const viewer = OpenSeadragon({
     id: "osdViewer",
-    tileSources: "/mosaic_tiles/sky_mosaic.dzi",
+    tileSources: null,
     showNavigator: true,
     navigatorPosition: "TOP_RIGHT",
-    animationTime: 0.45,
+    animationTime: window.SkyUtil?.prefersReducedMotion?.() ? 0 : 0.45,
     blendTime: 0.08,
     minZoomImageRatio: 0.8,
     maxZoomPixelRatio: 3,
@@ -212,8 +274,65 @@
     crossOriginPolicy: "Anonymous",
   });
 
+  async function ensureDziMetadata(forceRefresh = false) {
+    if (state.dziMeta && !forceRefresh) return state.dziMeta;
+    const defaults = {
+      width: MOSAIC_W,
+      height: MOSAIC_H,
+      tileSize: 256,
+      tileOverlap: 0,
+      format: "jpg",
+      maxLevel: Math.ceil(Math.log2(Math.max(MOSAIC_W, MOSAIC_H))),
+    };
+    try {
+      const res = await fetch(`/mosaic_tiles/sky_mosaic.dzi?_=${Date.now()}`, { cache: "no-store" });
+      if (!res.ok) return state.dziMeta || defaults;
+      const txt = await res.text();
+      const tileSize = Number(txt.match(/TileSize="(\d+)"/i)?.[1]) || defaults.tileSize;
+      const tileOverlap = Number(txt.match(/Overlap="(\d+)"/i)?.[1] ?? defaults.tileOverlap);
+      const format = (txt.match(/Format="([a-z0-9]+)"/i)?.[1] || defaults.format).toLowerCase();
+      const width = Number(txt.match(/Width="(\d+)"/i)?.[1]) || defaults.width;
+      const height = Number(txt.match(/Height="(\d+)"/i)?.[1]) || defaults.height;
+      const maxLevel = Math.ceil(Math.log2(Math.max(width, height)));
+      state.dziMeta = { width, height, tileSize, tileOverlap, format, maxLevel };
+      return state.dziMeta;
+    } catch {
+      return state.dziMeta || defaults;
+    }
+  }
+
+  function makeVersionedTileSource(meta, versionToken) {
+    const vQuery = versionToken != null && String(versionToken) !== "" ? `?v=${encodeURIComponent(String(versionToken))}` : "";
+    const fmt = meta.format || "jpg";
+    return {
+      width: meta.width,
+      height: meta.height,
+      tileSize: meta.tileSize,
+      tileOverlap: meta.tileOverlap,
+      minLevel: 0,
+      maxLevel: meta.maxLevel,
+      getTileUrl(level, x, y) {
+        return `/mosaic_tiles/sky_mosaic_files/${level}/${x}_${y}.${fmt}${vQuery}`;
+      },
+    };
+  }
+
+  let osdOpenSeq = 0;
+  async function openVersionedMosaic(cacheToken, forceMeta = false, preserveView = null) {
+    const seq = ++osdOpenSeq;
+    const meta = await ensureDziMetadata(forceMeta);
+    if (seq !== osdOpenSeq) return;
+    if (preserveView && preserveView.center && preserveView.zoom) {
+      viewer.addOnceHandler("open", () => {
+        viewer.viewport.zoomTo(preserveView.zoom, null, true);
+        viewer.viewport.panTo(preserveView.center, true);
+      });
+    }
+    viewer.open(makeVersionedTileSource(meta, cacheToken));
+  }
+
   function reloadMosaicPreservingView(versionOverride = null, force = false) {
-    const ver = versionOverride || state.lastMosaicVersion || Date.now();
+    const ver = versionOverride != null ? versionOverride : (state.lastMosaicVersion ?? 0);
     const cacheToken = force ? `${ver}_${Date.now()}` : String(ver);
     if (sphereViewer) {
       sphereViewer.invalidateTiles(ver, force);
@@ -228,13 +347,7 @@
     const hadItem = viewer.world.getItemCount() > 0;
     const prevCenter = hadItem && viewer.viewport ? viewer.viewport.getCenter(true) : null;
     const prevZoom = hadItem && viewer.viewport ? viewer.viewport.getZoom(true) : null;
-    if (hadItem && prevCenter && prevZoom) {
-      viewer.addOnceHandler("open", () => {
-        viewer.viewport.zoomTo(prevZoom, null, true);
-        viewer.viewport.panTo(prevCenter, true);
-      });
-    }
-    viewer.open(`/mosaic_tiles/sky_mosaic.dzi?t=${encodeURIComponent(cacheToken)}`);
+    openVersionedMosaic(cacheToken, force, hadItem ? { center: prevCenter, zoom: prevZoom } : null);
   }
 
   // --- Core DOM references ---
@@ -253,9 +366,11 @@
 
   const pageSky = document.getElementById("pageSky");
   const pageCaptures = document.getElementById("pageCaptures");
+  const pageStats = document.getElementById("pageStats");
   const pageSystem = document.getElementById("pageSystem");
   const navTabSky = document.getElementById("navTabSky");
   const navTabCaptures = document.getElementById("navTabCaptures");
+  const navTabStats = document.getElementById("navTabStats");
   const navTabSystem = document.getElementById("navTabSystem");
   const navCapturesCount = document.getElementById("navCapturesCount");
   const navSystemDot = document.getElementById("navSystemDot");
@@ -707,7 +822,7 @@
       html += `
         <div class="fp-pick-item${isSelected ? " is-selected" : ""}${isHidden ? " is-hidden-layer" : ""}" data-cid="${escapeHtml(cid)}">
           <input type="checkbox" class="fp-pick-chk" ${isSelected ? "checked" : ""} aria-label="Selecionar ${escapeHtml(name)}" />
-          <img class="fp-pick-thumb" src="${thumbUrl}" alt="" />
+          <img class="fp-pick-thumb" src="${thumbUrl}" alt="" loading="lazy" decoding="async" />
           <div class="fp-pick-info">
             <div class="fp-pick-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
             <div class="fp-pick-meta">${escapeHtml(metaParts.join(" • ") || "Foto integrada")}</div>
@@ -945,7 +1060,11 @@
         onClickSky: (sky, modifiers) => {
           if (sky) handleSkyClick(sky.ra, sky.dec, modifiers);
         },
-        onViewChange: () => updateModeHudText(),
+        onViewChange: () => {
+          updateModeHudText();
+          emitEvent("viewchange");
+        },
+        onRenderOverlays: (ctxObj, proj, layer) => runCustomOverlays(ctxObj, proj, layer),
       })
     : null;
 
@@ -1122,8 +1241,12 @@
         onClickSky: (sky, modifiers) => {
           if (sky) handleSkyClick(sky.ra, sky.dec, modifiers);
         },
-        onViewChange: () => updateModeHudText(),
+        onViewChange: () => {
+          updateModeHudText();
+          emitEvent("viewchange");
+        },
         onStateChange: (ps) => renderTimelapseDock(ps),
+        onRenderOverlays: (ctxObj, proj, layer) => runCustomOverlays(ctxObj, proj, layer),
       })
     : null;
 
@@ -1328,17 +1451,19 @@
     } else {
       if (state.osdNeedsReload) {
         state.osdNeedsReload = false;
-        const ver = state.osdReloadToken || state.lastMosaicVersion || Date.now();
+        const ver = state.osdReloadToken || state.lastMosaicVersion || 0;
         state.osdReloadToken = null;
-        viewer.addOnceHandler("open", () => {
-          const p = raDecToPixel(cam.ra, cam.dec);
-          const vpCenter = viewer.viewport.imageToViewportCoordinates(p.x, p.y);
-          const zoomRatio = Math.min(24, Math.max(0.85, 360.0 / Math.max(4, cam.fov2dH)));
-          viewer.viewport.panTo(vpCenter, true);
-          viewer.viewport.zoomTo(zoomRatio, null, true);
-          drawOverlays();
+        ensureDziMetadata(false).then((meta) => {
+          viewer.addOnceHandler("open", () => {
+            const p = raDecToPixel(cam.ra, cam.dec);
+            const vpCenter = viewer.viewport.imageToViewportCoordinates(p.x, p.y);
+            const zoomRatio = Math.min(24, Math.max(0.85, 360.0 / Math.max(4, cam.fov2dH)));
+            viewer.viewport.panTo(vpCenter, true);
+            viewer.viewport.zoomTo(zoomRatio, null, true);
+            drawOverlays();
+          });
+          viewer.open(makeVersionedTileSource(meta, ver));
         });
-        viewer.open(`/mosaic_tiles/sky_mosaic.dzi?t=${encodeURIComponent(String(ver))}`);
       } else if (viewer.world.getItemCount() > 0 && viewer.viewport) {
         const p = raDecToPixel(cam.ra, cam.dec);
         const vpCenter = viewer.viewport.imageToViewportCoordinates(p.x, p.y);
@@ -1362,6 +1487,7 @@
       state.viewPrefs.viewMode = next;
       saveViewPrefs();
     }
+    emitEvent("viewchange");
   }
 
   btnMode2D.addEventListener("click", () => setViewMode("2d"));
@@ -1378,6 +1504,7 @@
       state.viewPrefs.sphereSubMode = "globe";
       saveViewPrefs();
       updateModeHudText();
+      emitEvent("viewchange");
     });
     btnSphereDome.addEventListener("click", () => {
       sphereViewer.setSubMode("dome");
@@ -1386,6 +1513,7 @@
       state.viewPrefs.sphereSubMode = "dome";
       saveViewPrefs();
       updateModeHudText();
+      emitEvent("viewchange");
     });
     document.getElementById("btnSphereZoomIn").addEventListener("click", () => sphereViewer.zoomBy(1.35));
     document.getElementById("btnSphereZoomOut").addEventListener("click", () => sphereViewer.zoomBy(1 / 1.35));
@@ -1485,28 +1613,11 @@
     }
   }
 
-  // --- Fast Polling for Reprocess Jobs ---
-  let fastRefreshTimer = null;
-  let fastRefreshTicks = 0;
-
-  function stopFastReprocessPolling() {
-    if (fastRefreshTimer) {
-      clearInterval(fastRefreshTimer);
-      fastRefreshTimer = null;
-    }
-    fastRefreshTicks = 0;
-  }
-
-  function startFastReprocessPolling() {
-    if (fastRefreshTimer) return;
-    fastRefreshTicks = 0;
-    fastRefreshTimer = setInterval(() => {
-      fastRefreshTicks++;
-      refreshAll();
-      if (fastRefreshTicks >= 420) {
-        stopFastReprocessPolling();
-      }
-    }, 700);
+  // --- Version Poller trigger helper (replaces legacy 700ms fast timer) ---
+  let versionPoller = null;
+  function triggerImmediateSync() {
+    if (versionPoller) versionPoller.checkNow();
+    else refreshAll();
   }
 
   async function requestMosaicReprocess(reasonLabel = "Reprocessamento", opts = {}) {
@@ -1567,8 +1678,8 @@
         busy: true,
       });
 
-      startFastReprocessPolling();
-      refreshAll();
+      triggerImmediateSync();
+      refreshStatsOnly();
       return true;
     } catch (err) {
       state.reprocessRequested = false;
@@ -1591,6 +1702,9 @@
           navigateTo("sky");
           requestAnimationFrame(() => locateOnSky(ra, dec, fov));
         },
+        onComparePair: (capA, capB) => {
+          if (duplicateComparator) duplicateComparator.openPair(capA, capB);
+        },
         onApplied: (result) => {
           if (result && result.reprocessing) {
             state.trackedReprocessJobId = result.reprocessJobId || -1;
@@ -1603,7 +1717,6 @@
               progress: "indeterminate",
               busy: true,
             });
-            startFastReprocessPolling();
           }
           refreshAll();
         },
@@ -1631,6 +1744,8 @@
   const duplicateCountBadge = document.getElementById("duplicateCountBadge");
   const duplicateComparator = window.DuplicateComparatorModal
     ? new window.DuplicateComparatorModal({
+        getCaptures: () => state.captures,
+        getIsAdmin: () => state.auth.isAdmin,
         onLocateOnMap: (ra, dec, fov) => {
           navigateTo("sky");
           requestAnimationFrame(() => locateOnSky(ra, dec, fov));
@@ -1648,7 +1763,6 @@
               progress: "indeterminate",
               busy: true,
             });
-            startFastReprocessPolling();
           } else if (deletedCount > 0) {
             upsertToast("dup_clean_ok", {
               kind: "ok",
@@ -1683,25 +1797,70 @@
     });
   }
 
-  // --- 2D Canvas Overlays (Sacred Coordinate & Projection Logic) ---
+  // --- 2D Canvas Overlays (HiDPI devicePixelRatio + Viewport Culling) ---
   function imgPtToScreen(px, py) {
     const vp = viewer.viewport.imageToViewportCoordinates(px, py);
     return viewer.viewport.pixelFromPoint(vp, true);
   }
 
+  let overlayCssW = 1;
+  let overlayCssH = 1;
+  let overlayDpr = 1;
+
   function resizeOverlayCanvas() {
-    const w = osdEl.clientWidth;
-    const h = osdEl.clientHeight;
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
+    const w = Math.max(1, osdEl.clientWidth);
+    const h = Math.max(1, osdEl.clientHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = Math.round(w * dpr);
+    const ch = Math.round(h * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+      canvas.style.width = `${w}px`;
+      canvas.style.height = `${h}px`;
     }
+    overlayCssW = w;
+    overlayCssH = h;
+    overlayDpr = dpr;
+  }
+
+  function get2dHorizontalFovDeg() {
+    if (!viewer.world.getItemCount() || !viewer.viewport) return 360.0;
+    const bounds = viewer.viewport.getBounds(true);
+    const imgBounds = viewer.viewport.viewportToImageRectangle(bounds);
+    const hDeg = (imgBounds.width / MOSAIC_W) * 360.0;
+    return Number.isFinite(hDeg) && hDeg > 0.1 ? Math.min(410, hDeg) : 360.0;
   }
 
   function drawOverlays() {
     resizeOverlayCanvas();
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const w = overlayCssW;
+    const h = overlayCssH;
+    ctx.setTransform(overlayDpr, 0, 0, overlayDpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
     if (!viewer.world.getItemCount()) return;
+
+    const proj2d = {
+      w,
+      h,
+      fovDeg: get2dHorizontalFovDeg(),
+      mode: "2d",
+      subMode: null,
+      wrapsRa: true,
+      nightMode: state.nightMode,
+      project: (ra, dec) => {
+        const p = raDecToPixel(ra, dec);
+        const s = imgPtToScreen(p.x, p.y);
+        return { x: s.x, y: s.y };
+      },
+      unproject: (sx, sy) => {
+        const vpPt = viewer.viewport.pointFromPixel(new OpenSeadragon.Point(sx, sy), true);
+        const imgPt = viewer.viewport.viewportToImageCoordinates(vpPt);
+        return pixelToRaDec(imgPt.x, imgPt.y);
+      },
+    };
+
+    runCustomOverlays(ctx, proj2d, "under");
 
     const showGrid = document.getElementById("chkGrid").checked;
     const showConst = document.getElementById("chkConstellations").checked;
@@ -1714,7 +1873,7 @@
     const dsoColor = state.nightMode ? "rgba(255, 90, 90, 0.85)" : "rgba(250, 204, 21, 0.85)";
     const footColor = state.nightMode ? "rgba(255, 50, 50, 0.75)" : "rgba(56, 189, 248, 0.78)";
 
-    // 1. Equatorial RA / Dec Grid
+    // 1. Equatorial RA / Dec Grid (viewport culled)
     if (showGrid) {
       ctx.save();
       ctx.strokeStyle = gridColor;
@@ -1727,14 +1886,15 @@
         const pBot = raDecToPixel(ra, -88);
         const s1 = imgPtToScreen(pTop.x, pTop.y);
         const s2 = imgPtToScreen(pBot.x, pBot.y);
+        if (Math.max(s1.x, s2.x) < -20 || Math.min(s1.x, s2.x) > w + 20) continue;
         ctx.beginPath();
-        ctx.moveTo(s1.x, s1.y);
-        ctx.lineTo(s2.x, s2.y);
+        ctx.moveTo(s1.x, Math.max(-10, s1.y));
+        ctx.lineTo(s2.x, Math.min(h + 10, s2.y));
         ctx.stroke();
 
         const pLbl = raDecToPixel(ra, 0);
         const sl = imgPtToScreen(pLbl.x, pLbl.y);
-        if (sl.x > 0 && sl.x < canvas.width && sl.y > 0 && sl.y < canvas.height) {
+        if (sl.x > 0 && sl.x < w - 24 && sl.y > 12 && sl.y < h - 8) {
           ctx.fillText(`${String(ra / 15).padStart(2, "0")}h`, sl.x + 3, sl.y - 4);
         }
       }
@@ -1744,20 +1904,21 @@
         const pRight = raDecToPixel(0.0, dec);
         const s1 = imgPtToScreen(pLeft.x, pLeft.y);
         const s2 = imgPtToScreen(pRight.x, pRight.y);
+        if (Math.max(s1.y, s2.y) < -20 || Math.min(s1.y, s2.y) > h + 20) continue;
         ctx.beginPath();
-        ctx.moveTo(s1.x, s1.y);
-        ctx.lineTo(s2.x, s2.y);
+        ctx.moveTo(Math.max(-10, s1.x), s1.y);
+        ctx.lineTo(Math.min(w + 10, s2.x), s2.y);
         ctx.stroke();
 
         const sl = imgPtToScreen(MOSAIC_W * 0.5, pLeft.y);
-        if (sl.y > 12 && sl.y < canvas.height - 12) {
-          ctx.fillText(`${dec >= 0 ? "+" : ""}${dec}°`, Math.max(12, Math.min(canvas.width - 45, sl.x)), sl.y - 4);
+        if (sl.y > 12 && sl.y < h - 12) {
+          ctx.fillText(`${dec >= 0 ? "+" : ""}${dec}°`, Math.max(12, Math.min(w - 45, sl.x)), sl.y - 4);
         }
       }
       ctx.restore();
     }
 
-    // 2. Constellations
+    // 2. Constellations (viewport culled)
     if (showConst && state.catalog?.constellations) {
       ctx.save();
       ctx.strokeStyle = constColor;
@@ -1773,6 +1934,14 @@
           const p2 = raDecToPixel(ra2, dec2);
           const s1 = imgPtToScreen(p1.x, p1.y);
           const s2 = imgPtToScreen(p2.x, p2.y);
+          if (
+            Math.max(s1.x, s2.x) < -20 ||
+            Math.min(s1.x, s2.x) > w + 20 ||
+            Math.max(s1.y, s2.y) < -20 ||
+            Math.min(s1.y, s2.y) > h + 20
+          ) {
+            continue;
+          }
           ctx.beginPath();
           ctx.moveTo(s1.x, s1.y);
           ctx.lineTo(s2.x, s2.y);
@@ -1781,7 +1950,7 @@
         if (con.center) {
           const pc = raDecToPixel(con.center[0], con.center[1]);
           const sc = imgPtToScreen(pc.x, pc.y);
-          if (sc.x > -40 && sc.x < canvas.width + 40 && sc.y > -20 && sc.y < canvas.height + 20) {
+          if (sc.x > -40 && sc.x < w + 40 && sc.y > -20 && sc.y < h + 20) {
             ctx.fillText(con.name, sc.x, sc.y);
           }
         }
@@ -1789,7 +1958,7 @@
       ctx.restore();
     }
 
-    // 3. Messier & NGC Deep-Sky Markers
+    // 3. Messier & NGC Deep-Sky Markers (viewport culled)
     if (showDso && state.catalog?.objects) {
       ctx.save();
       ctx.strokeStyle = dsoColor;
@@ -1800,7 +1969,7 @@
       for (const obj of state.catalog.objects) {
         const p = raDecToPixel(obj.ra, obj.dec);
         const s = imgPtToScreen(p.x, p.y);
-        if (s.x < -20 || s.x > canvas.width + 20 || s.y < -20 || s.y > canvas.height + 20) continue;
+        if (s.x < -24 || s.x > w + 24 || s.y < -24 || s.y > h + 24) continue;
 
         ctx.beginPath();
         if (obj.type === "GAL") {
@@ -1814,7 +1983,7 @@
       ctx.restore();
     }
 
-    // 4. Solved Capture Footprints
+    // 4. Solved Capture Footprints (viewport culled)
     if (showFoot && state.footprints.length > 0) {
       const selectedSet = new Set(state.selectedCaptureIds);
       if (state.selectedCaptureId) selectedSet.add(state.selectedCaptureId);
@@ -1846,6 +2015,19 @@
         }
         if (poly.length < 3) continue;
 
+        const screenPts = [];
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (let i = 0; i < poly.length; i++) {
+          const p = raDecToPixel(poly[i][0], poly[i][1]);
+          const s = imgPtToScreen(p.x, p.y);
+          screenPts.push(s);
+          if (s.x < minX) minX = s.x;
+          if (s.x > maxX) maxX = s.x;
+          if (s.y < minY) minY = s.y;
+          if (s.y > maxY) maxY = s.y;
+        }
+        if (maxX < -20 || minX > w + 20 || maxY < -20 || minY > h + 20) continue;
+
         const cid = fp.captureId;
         const isHov = cid === hoveredId || hoveredMapSet.has(cid);
         const isSel = selectedSet.has(cid);
@@ -1876,21 +2058,16 @@
 
         ctx.beginPath();
         let prevRa = poly[0][0];
-        const p0 = raDecToPixel(poly[0][0], poly[0][1]);
-        const s0 = imgPtToScreen(p0.x, p0.y);
-        ctx.moveTo(s0.x, s0.y);
+        ctx.moveTo(screenPts[0].x, screenPts[0].y);
 
         let wrapped = false;
         for (let i = 1; i < poly.length; i++) {
-          const [ra, dec] = poly[i];
+          const ra = poly[i][0];
+          const s = screenPts[i];
           if (Math.abs(ra - prevRa) > 180) {
             wrapped = true;
-            const p = raDecToPixel(ra, dec);
-            const s = imgPtToScreen(p.x, p.y);
             ctx.moveTo(s.x, s.y);
           } else {
-            const p = raDecToPixel(ra, dec);
-            const s = imgPtToScreen(p.x, p.y);
             ctx.lineTo(s.x, s.y);
           }
           prevRa = ra;
@@ -1904,6 +2081,8 @@
       ctx.setLineDash([]);
       ctx.restore();
     }
+
+    runCustomOverlays(ctx, proj2d, "over");
   }
 
   function redrawActiveOverlays() {
@@ -1916,8 +2095,14 @@
     }
   }
 
-  viewer.addHandler("open", drawOverlays);
-  viewer.addHandler("update-viewport", drawOverlays);
+  viewer.addHandler("open", () => {
+    drawOverlays();
+    emitEvent("osdopen");
+  });
+  viewer.addHandler("update-viewport", () => {
+    drawOverlays();
+    emitEvent("viewchange");
+  });
   viewer.addHandler("animation", drawOverlays);
   window.addEventListener("resize", redrawActiveOverlays);
 
@@ -1943,6 +2128,7 @@
       } else {
         redrawActiveOverlays();
       }
+      emitEvent("overlaychange");
     });
   });
 
@@ -1987,12 +2173,18 @@
   function pageFromHash(hash) {
     const h = String(hash || "").toLowerCase();
     if (h === "#/capturas" || h === "#capturas") return "captures";
+    if (h === "#/estatisticas" || h === "#estatisticas" || h === "#/stats") return "stats";
     if (h === "#/sistema" || h === "#sistema") return "system";
     return "sky";
   }
 
+  function isShareLinkHash(hash) {
+    const h = String(hash || "");
+    return /^#(?:ra=|dec=|fov=|mode=|overlays=)/i.test(h);
+  }
+
   function navigateTo(page, { updateHash = true } = {}) {
-    let target = page === "captures" || page === "system" ? page : "sky";
+    let target = page === "captures" || page === "stats" || page === "system" ? page : "sky";
     if (target === "system" && !state.auth.isAdmin) {
       target = "sky";
       updateHash = true;
@@ -2001,22 +2193,32 @@
 
     if (pageSky) pageSky.classList.toggle("hidden", target !== "sky");
     if (pageCaptures) pageCaptures.classList.toggle("hidden", target !== "captures");
+    if (pageStats) pageStats.classList.toggle("hidden", target !== "stats");
     if (pageSystem) pageSystem.classList.toggle("hidden", target !== "system");
 
     if (navTabSky) navTabSky.classList.toggle("active", target === "sky");
     if (navTabCaptures) navTabCaptures.classList.toggle("active", target === "captures");
+    if (navTabStats) navTabStats.classList.toggle("active", target === "stats");
     if (navTabSystem) navTabSystem.classList.toggle("active", target === "system");
 
     if (updateHash) {
       const desiredHash = PAGE_TO_HASH[target] || "#/mapa";
-      if (window.location.hash !== desiredHash) {
-        window.history.replaceState(null, "", desiredHash);
+      if (target !== "sky" || !isShareLinkHash(window.location.hash)) {
+        if (window.location.hash !== desiredHash) {
+          window.history.replaceState(null, "", desiredHash);
+        }
       }
     }
 
     if (capturesPage) {
       capturesPage.setActive(target === "captures");
     }
+
+    if (target === "system" && state.auth.isAdmin) {
+      pollHipsStatusOnce();
+    }
+
+    emitEvent("pagechange", target);
 
     if (target === "sky") {
       requestAnimationFrame(() => {
@@ -2036,10 +2238,12 @@
 
   if (navTabSky) navTabSky.addEventListener("click", () => navigateTo("sky"));
   if (navTabCaptures) navTabCaptures.addEventListener("click", () => navigateTo("captures"));
+  if (navTabStats) navTabStats.addEventListener("click", () => navigateTo("stats"));
   if (navTabSystem) navTabSystem.addEventListener("click", () => navigateTo("system"));
 
   window.addEventListener("hashchange", () => {
     navigateTo(pageFromHash(window.location.hash), { updateHash: false });
+    emitEvent("hashchange", window.location.hash);
   });
 
   // --- Captures Page Controller Wiring ---
@@ -2061,6 +2265,9 @@
             if (state.auth.isAdmin && duplicateComparator) {
               duplicateComparator.open();
             }
+          },
+          onOpenOverlapsComparator: () => {
+            if (duplicateComparator) duplicateComparator.openOverlaps();
           },
           onOpenUploadModal: () => openUploadModal(),
           onOpenBatchModal: () => openBatchModal(),
@@ -2206,17 +2413,18 @@
     lightboxMeta.textContent = parts.join("  |  ") || cap.status;
     lightboxImg.src = `/captures/${encodeURIComponent(cap.captureId)}/${encodeURIComponent(fileToShow)}`;
     lightbox.classList.remove("hidden");
+    emitEvent("lightbox:open", cap);
   }
 
-  document.getElementById("btnCloseLightbox").addEventListener("click", () => {
+  function closeLightbox() {
     lightbox.classList.add("hidden");
     lightboxImg.src = "";
-  });
+    emitEvent("lightbox:close");
+  }
+
+  document.getElementById("btnCloseLightbox").addEventListener("click", closeLightbox);
   lightbox.addEventListener("click", (e) => {
-    if (e.target === lightbox) {
-      lightbox.classList.add("hidden");
-      lightboxImg.src = "";
-    }
+    if (e.target === lightbox) closeLightbox();
   });
 
   // --- Admin Auth UI & Strict Role Guarding ---
@@ -2225,12 +2433,19 @@
   const authModalSubtitle = document.getElementById("authModalSubtitle");
   const authSetupNotice = document.getElementById("authSetupNotice");
   const authForm = document.getElementById("authForm");
+  const authSetupTokenGroup = document.getElementById("authSetupTokenGroup");
+  const authSetupToken = document.getElementById("authSetupToken");
   const authPasswordLabel = document.getElementById("authPasswordLabel");
   const authPassword = document.getElementById("authPassword");
   const authConfirmGroup = document.getElementById("authConfirmGroup");
   const authConfirmPassword = document.getElementById("authConfirmPassword");
   const authStatus = document.getElementById("authStatus");
   const btnAuthSubmit = document.getElementById("btnAuthSubmit");
+
+  function isLoopbackHost() {
+    const h = String(window.location.hostname || "").toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+  }
 
   function openAuthModal(mode = null) {
     if (!authModal) return;
@@ -2239,27 +2454,35 @@
     authForm.reset();
 
     if (isSetup) {
+      const needToken = !isLoopbackHost();
       authModalTitle.textContent = "Configuração Inicial do Administrador";
-      authModalSubtitle.textContent = "Crie a senha de administrador para liberar upload, camadas e diagnóstico";
-      authPasswordLabel.textContent = "Nova Senha de Administrador (mín. 6 caracteres)";
+      authModalSubtitle.textContent = "Crie a senha de administrador (mín. 10 caracteres) para liberar upload, camadas e diagnóstico";
+      authPasswordLabel.textContent = "Nova Senha de Administrador (mín. 10 caracteres)";
       authPassword.setAttribute("autocomplete", "new-password");
+      authPassword.minLength = 10;
       authSetupNotice.classList.remove("hidden");
       authConfirmGroup.classList.remove("hidden");
       authConfirmPassword.required = true;
+      authConfirmPassword.minLength = 10;
+      if (authSetupTokenGroup) authSetupTokenGroup.classList.toggle("hidden", !needToken);
+      if (authSetupToken) authSetupToken.required = needToken;
       btnAuthSubmit.textContent = "Definir Senha e Entrar";
     } else {
       authModalTitle.textContent = "Acesso Administrativo";
       authModalSubtitle.textContent = "Entre com a senha de administrador para gerenciar capturas, camadas e sistema";
       authPasswordLabel.textContent = "Senha de Administrador";
       authPassword.setAttribute("autocomplete", "current-password");
+      authPassword.removeAttribute("minlength");
       authSetupNotice.classList.add("hidden");
       authConfirmGroup.classList.add("hidden");
       authConfirmPassword.required = false;
+      if (authSetupTokenGroup) authSetupTokenGroup.classList.add("hidden");
+      if (authSetupToken) authSetupToken.required = false;
       btnAuthSubmit.textContent = "Entrar";
     }
 
     authModal.classList.remove("hidden");
-    requestAnimationFrame(() => authPassword.focus());
+    requestAnimationFrame(() => (isSetup && !isLoopbackHost() && authSetupToken ? authSetupToken : authPassword).focus());
   }
 
   function closeAuthModal() {
@@ -2362,12 +2585,22 @@
     const pwd = authPassword.value || "";
     const isSetup = state.auth.setupRequired === true;
 
-    if (pwd.length < 6) {
-      authStatus.textContent = "A senha deve ter pelo menos 6 caracteres.";
-      return;
-    }
-    if (isSetup && pwd !== (authConfirmPassword.value || "")) {
-      authStatus.textContent = "A confirmação de senha não confere.";
+    if (isSetup) {
+      if (!isLoopbackHost() && authSetupToken && !authSetupToken.value.trim()) {
+        authStatus.textContent = "Informe o código de configuração exibido no servidor.";
+        authSetupToken.focus();
+        return;
+      }
+      if (pwd.length < 10) {
+        authStatus.textContent = "A nova senha de administrador deve ter pelo menos 10 caracteres.";
+        return;
+      }
+      if (pwd !== (authConfirmPassword.value || "")) {
+        authStatus.textContent = "A confirmação de senha não confere.";
+        return;
+      }
+    } else if (!pwd.length) {
+      authStatus.textContent = "Informe a senha de administrador.";
       return;
     }
 
@@ -2376,10 +2609,13 @@
 
     try {
       const endpoint = isSetup ? "/api/auth/setup" : "/api/auth/login";
+      const payload = isSetup
+        ? { password: pwd, setupToken: (authSetupToken?.value || "").trim() || undefined }
+        : { password: pwd };
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: pwd }),
+        body: JSON.stringify(payload),
       });
 
       const body = await res.json().catch(() => ({}));
@@ -2393,6 +2629,7 @@
       state.lastCompletedCount = -1; // Force overlap/tile sync on elevation
       closeAuthModal();
       applyAuthUi();
+      emitEvent("authchange", state.auth);
       await refreshAll();
 
       upsertToast("auth_ok", {
@@ -2701,8 +2938,8 @@
       const newPwd = document.getElementById("newPassword").value || "";
       const confPwd = document.getElementById("confirmNewPassword").value || "";
 
-      if (newPwd.length < 6) {
-        changePasswordStatus.textContent = "A nova senha deve ter pelo menos 6 caracteres.";
+      if (newPwd.length < 10) {
+        changePasswordStatus.textContent = "A nova senha deve ter pelo menos 10 caracteres.";
         return;
       }
       if (newPwd !== confPwd) {
@@ -2756,6 +2993,7 @@
       }
       state.lastCompletedCount = -1;
       applyAuthUi();
+      emitEvent("authchange", state.auth);
       navigateTo("sky");
       await refreshAll();
       upsertToast("logout_ok", {
@@ -2767,32 +3005,337 @@
     });
   }
 
-  // --- Main Polling & Data Sync ---
+  // --- HiPS / HEALPix Export (Admin) ---
+  const btnExportHips = document.getElementById("btnExportHips");
+  const hipsStatusBox = document.getElementById("hipsStatusBox");
+  const hipsStatusTitle = document.getElementById("hipsStatusTitle");
+  const hipsStatusMeta = document.getElementById("hipsStatusMeta");
+  const hipsProgressFill = document.getElementById("hipsProgressFill");
+  const hipsStatusPhase = document.getElementById("hipsStatusPhase");
+  const hipsOpenLink = document.getElementById("hipsOpenLink");
+  let hipsPollTimer = null;
+
+  function renderHipsStatus(data) {
+    if (!hipsStatusBox || !data) return;
+    const st = String(data.state || "idle").toLowerCase();
+    if (st === "idle") {
+      hipsStatusBox.classList.add("hidden");
+      if (btnExportHips) btnExportHips.disabled = false;
+      return;
+    }
+    hipsStatusBox.classList.remove("hidden");
+    const pct = Math.max(0, Math.min(100, Math.round(Number(data.progressPct ?? (st === "completed" ? 100 : 0)))));
+    if (hipsProgressFill) {
+      hipsProgressFill.style.width = `${pct}%`;
+      hipsProgressFill.classList.toggle("indeterminate", st === "running" && pct <= 2);
+    }
+    if (hipsStatusTitle) {
+      hipsStatusTitle.textContent =
+        st === "running"
+          ? `Exportando HiPS (${pct}%)`
+          : st === "completed"
+            ? "Exportação HiPS concluída"
+            : "Erro na exportação HiPS";
+    }
+    const metaParts = [];
+    if (data.maxOrder != null) metaParts.push(`Order ${data.maxOrder}`);
+    if (data.tileCount != null) metaParts.push(`${data.tileCount} tiles`);
+    if (hipsStatusMeta) hipsStatusMeta.textContent = metaParts.join(" • ");
+    if (hipsStatusPhase) {
+      hipsStatusPhase.textContent =
+        st === "error"
+          ? (data.errorMessage || "Falha inesperada na geração HiPS.")
+          : (data.phase || (st === "completed" ? "Pronto para abrir em /hips/index.html" : "Gerando pirâmide HEALPix..."));
+    }
+    if (hipsOpenLink) hipsOpenLink.classList.toggle("hidden", st !== "completed");
+    if (btnExportHips) btnExportHips.disabled = st === "running";
+  }
+
+  function stopHipsPolling() {
+    if (hipsPollTimer) {
+      clearTimeout(hipsPollTimer);
+      hipsPollTimer = null;
+    }
+  }
+
+  async function pollHipsStatusOnce() {
+    const res = await window.SkyUtil.fetchJson("/api/mosaic/export-hips/status", { cache: "no-store" });
+    if (res.notFound || !res.ok || !res.data) return null;
+    renderHipsStatus(res.data);
+    if (String(res.data.state || "").toLowerCase() === "running") {
+      stopHipsPolling();
+      hipsPollTimer = setTimeout(pollHipsStatusOnce, 1500);
+    }
+    return res.data;
+  }
+
+  if (btnExportHips) {
+    btnExportHips.addEventListener("click", async () => {
+      if (!state.auth.isAdmin || btnExportHips.disabled) return;
+      btnExportHips.disabled = true;
+      const res = await window.SkyUtil.fetchJson("/api/mosaic/export-hips", { method: "POST" });
+      if (res.status === 401) {
+        btnExportHips.disabled = false;
+        await fetchAuthStatus();
+        return;
+      }
+      if (res.notFound) {
+        btnExportHips.disabled = false;
+        upsertToast("hips_unavail", {
+          kind: "warn",
+          title: "Exportação HiPS indisponível",
+          detail: "Este servidor ainda não habilitou o endpoint /api/mosaic/export-hips.",
+          autoHideMs: 5000,
+        });
+        return;
+      }
+      if (!res.ok) {
+        btnExportHips.disabled = false;
+        upsertToast("hips_err", {
+          kind: "err",
+          title: "Falha ao iniciar exportação HiPS",
+          detail: window.SkyUtil.friendlyHttpError(res.status, res.error),
+          autoHideMs: 6000,
+        });
+        return;
+      }
+      renderHipsStatus({ state: "running", phase: "Enfileirado no motor científico...", progressPct: 2 });
+      upsertToast("hips_start", {
+        kind: "info",
+        title: "Exportação HiPS iniciada",
+        detail: "Gerando tiles HEALPix em segundo plano...",
+        autoHideMs: 4000,
+      });
+      stopHipsPolling();
+      hipsPollTimer = setTimeout(pollHipsStatusOnce, 1200);
+    });
+  }
+
+  // --- Main Polling & Data Sync (with AbortController in-flight guard) ---
+  let refreshAbortCtrl = null;
+  let statsAbortCtrl = null;
+
+  async function loadDeepSkyCatalogOnce() {
+    if (state.catalogLoadedFromEndpoint) return;
+    const res = await window.SkyUtil.fetchJson("/api/catalog/deepsky");
+    if (res.ok && res.data && (Array.isArray(res.data.objects) || Array.isArray(res.data.constellations))) {
+      state.catalog = res.data;
+      state.catalogLoadedFromEndpoint = true;
+      emitEvent("catalog", state.catalog);
+      redrawActiveOverlays();
+    }
+  }
+
+  function applyStatsPayload(st, capsLenForBadge = null) {
+    if (!st) return { shouldRefreshOverlaps: false };
+    state.lastStats = st;
+    const rs = st.reprocessStatus || null;
+    const reprocessRunning =
+      st.activeJob === "REPROCESS_MOSAIC" ||
+      (rs && (rs.state === "queued" || rs.state === "running"));
+
+    if (topSkySummary) {
+      const count = st.completedCaptures ?? 0;
+      const cov = Number(st.skyCoveragePct || 0).toFixed(3);
+      topSkySummary.textContent = `${count} ${count === 1 ? "foto" : "fotos"} • ${cov}% do céu`;
+    }
+    if (navCapturesCount) {
+      navCapturesCount.textContent = String(
+        capsLenForBadge != null ? capsLenForBadge : (state.captures.length || st.completedCaptures || 0)
+      );
+    }
+
+    if (navSystemDot) {
+      navSystemDot.className = "system-dot " + (
+        st.pythonEngineOnline === false
+          ? "offline"
+          : (reprocessRunning || st.engineBusy || (st.processingCaptures || 0) > 0)
+            ? "busy"
+            : "online"
+      );
+    }
+
+    let shouldRefreshOverlaps = false;
+    let reprocessJustCompleted = false;
+
+    if (state.auth.isAdmin) {
+      renderSystemDashboard(st, reprocessRunning);
+
+      if (st.pythonEngineOnline === false) {
+        if (state.trackedReprocessJobId !== null) {
+          state.trackedReprocessJobId = null;
+          upsertToast("reprocess", {
+            kind: "err",
+            title: "Motor científico Python offline",
+            detail: "Não foi possível concluir o reprocessamento do mosaico.",
+            autoHideMs: 7000,
+          });
+        }
+        setReprocessButtonBusy(false);
+      } else if (reprocessRunning) {
+        setReprocessButtonBusy(true, "Reprocessando...");
+        if (rs && rs.jobId && state.trackedReprocessJobId === null) {
+          state.trackedReprocessJobId = rs.jobId;
+        }
+        const pct =
+          rs && rs.totalCaptures > 0 && rs.state === "running"
+            ? Math.min(96, Math.round((rs.processedCaptures / rs.totalCaptures) * 85) + 8)
+            : "indeterminate";
+        upsertToast("reprocess", {
+          kind: "info",
+          title: state.reprocessActionLabel === "Exclusão"
+            ? "Atualizando mosaico após exclusão..."
+            : state.reprocessActionLabel === "Camadas"
+              ? "Aplicando configuração de camadas..."
+              : "Reprocessando mosaico...",
+          detail: rs?.phase || "Reconstruindo chunks e pirâmide de tiles...",
+          progress: pct,
+          busy: true,
+        });
+      } else {
+        if (!state.reprocessRequested) {
+          setReprocessButtonBusy(false);
+        }
+
+        if (
+          rs &&
+          state.trackedReprocessJobId !== null &&
+          (state.trackedReprocessJobId === -1 || rs.jobId >= state.trackedReprocessJobId) &&
+          rs.jobId > state.lastNotifiedReprocessJobId
+        ) {
+          if (rs.state === "completed") {
+            state.lastNotifiedReprocessJobId = rs.jobId;
+            state.trackedReprocessJobId = null;
+            reprocessJustCompleted = true;
+
+            const covPct = Number(rs.skyCoveragePct ?? st.skyCoveragePct ?? 0).toFixed(2);
+            const detailParts = [];
+            if (rs.processedCaptures > 0) {
+              detailParts.push(`${rs.processedCaptures} foto(s) no mosaico • ${covPct}% do céu`);
+            } else {
+              detailParts.push("Nenhuma foto visível no mosaico.");
+            }
+            if (rs.skippedCaptures > 0) {
+              detailParts.push(`${rs.skippedCaptures} ignorada(s)`);
+            }
+            upsertToast("reprocess", {
+              kind: "ok",
+              title: state.reprocessActionLabel === "Exclusão"
+                ? "Mosaico atualizado após exclusão!"
+                : "Mosaico reprocessado com sucesso!",
+              detail: detailParts.join(" • "),
+              progress: 100,
+              autoHideMs: 5000,
+            });
+            state.reprocessActionLabel = "Reprocessamento";
+          } else if (rs.state === "error") {
+            state.lastNotifiedReprocessJobId = rs.jobId;
+            state.trackedReprocessJobId = null;
+            upsertToast("reprocess", {
+              kind: "err",
+              title: "Erro ao reprocessar mosaico",
+              detail: rs.errorMessage || "Ocorreu uma falha inesperada no motor científico.",
+              autoHideMs: 8000,
+            });
+            state.reprocessActionLabel = "Reprocessamento";
+          }
+        }
+      }
+    }
+
+    const isInitial = state.lastCompletedCount === -1;
+    const mosaicVer = Number(st.mosaicVersion || 0);
+    const versionChanged =
+      !isInitial &&
+      mosaicVer > 0 &&
+      mosaicVer !== state.lastMosaicVersion;
+    const completedChanged =
+      !isInitial && st.completedCaptures !== state.lastCompletedCount;
+
+    if (state.auth.isAdmin && (isInitial || completedChanged || reprocessJustCompleted)) {
+      shouldRefreshOverlaps = true;
+    }
+
+    if (mosaicVer > 0) {
+      state.lastMosaicVersion = mosaicVer;
+    }
+    state.lastCompletedCount = st.completedCaptures;
+
+    if (reprocessJustCompleted) {
+      reloadMosaicPreservingView(rs?.mosaicVersion || mosaicVer || Date.now(), true);
+      emitEvent("mosaicversion", state.lastMosaicVersion);
+    } else if (!reprocessRunning) {
+      if (versionChanged || (completedChanged && st.completedCaptures >= 0)) {
+        reloadMosaicPreservingView(mosaicVer || Date.now(), st.completedCaptures === 0);
+        emitEvent("mosaicversion", state.lastMosaicVersion);
+      } else if (isInitial) {
+        if (viewer.world.getItemCount() === 0) {
+          openVersionedMosaic(mosaicVer || 0, false);
+        }
+        if (sphereViewer && mosaicVer > 0) {
+          sphereViewer.invalidateTiles(mosaicVer);
+        }
+      }
+    }
+
+    return { shouldRefreshOverlaps };
+  }
+
+  async function refreshStatsOnly() {
+    if (statsAbortCtrl) statsAbortCtrl.abort();
+    const ctrl = new AbortController();
+    statsAbortCtrl = ctrl;
+    try {
+      const res = await fetch("/api/observatory/stats", { signal: ctrl.signal });
+      if (!res.ok) return;
+      const st = await res.json();
+      if (ctrl.signal.aborted) return;
+      const { shouldRefreshOverlaps } = applyStatsPayload(st);
+      if (state.auth.isAdmin && shouldRefreshOverlaps) {
+        if (photoConfig) photoConfig.refreshOverlapBadge();
+        if (duplicateComparator) duplicateComparator.refreshDuplicateBadge();
+      }
+    } catch (err) {
+      if (err?.name !== "AbortError") console.error("Stats refresh error:", err);
+    } finally {
+      if (statsAbortCtrl === ctrl) statsAbortCtrl = null;
+    }
+  }
+
   async function refreshAll() {
+    if (refreshAbortCtrl) refreshAbortCtrl.abort();
+    const ctrl = new AbortController();
+    refreshAbortCtrl = ctrl;
     try {
       const [statsRes, capsRes, overlaysRes] = await Promise.all([
-        fetch("/api/observatory/stats"),
-        fetch("/api/captures"),
-        fetch("/api/observatory/overlays"),
+        fetch("/api/observatory/stats", { signal: ctrl.signal }),
+        fetch("/api/captures", { signal: ctrl.signal }),
+        fetch("/api/observatory/overlays", { signal: ctrl.signal }),
       ]);
+      if (ctrl.signal.aborted) return;
 
       const st = statsRes.ok ? await statsRes.json() : null;
       const caps = capsRes.ok ? await capsRes.json() : null;
       const ov = overlaysRes.ok ? await overlaysRes.json() : null;
-
-      let shouldRefreshOverlaps = false;
+      if (ctrl.signal.aborted) return;
 
       if (caps) {
+        const prevById = state.prevCapturesById;
+        const nextById = new Map();
+        for (const c of caps) nextById.set(c.captureId, c);
         state.captures = caps;
+        state.prevCapturesById = nextById;
         if (timelapseViewer) {
           timelapseViewer.setCaptures(caps);
         }
+        emitEvent("captures", { captures: caps, prevById, capturesVersion: state.capturesVersion });
       }
 
-      // Apply overlays & activeChunks BEFORE any mosaic tile reload so Sphere Viewer
-      // always requests the exact newly published chunks.
       if (ov) {
-        if (ov.catalog) state.catalog = ov.catalog;
+        if (ov.catalog && !state.catalogLoadedFromEndpoint) {
+          state.catalog = ov.catalog;
+          emitEvent("catalog", state.catalog);
+        }
         state.footprints = prepareFootprints(ov.footprints || []);
         const validFpIds = new Set(state.footprints.map((f) => f.captureId));
         for (const id of Array.from(state.selectedCaptureIds)) {
@@ -2818,186 +3361,17 @@
         redrawActiveOverlays();
       }
 
-      if (st) {
-        state.lastStats = st;
-        const rs = st.reprocessStatus || null;
-        const reprocessRunning =
-          st.activeJob === "REPROCESS_MOSAIC" ||
-          (rs && (rs.state === "queued" || rs.state === "running"));
-
-        // Public topbar summary pill & captures badge
-        if (topSkySummary) {
-          const count = st.completedCaptures ?? 0;
-          const cov = Number(st.skyCoveragePct || 0).toFixed(3);
-          topSkySummary.textContent = `${count} ${count === 1 ? "foto" : "fotos"} • ${cov}% do céu`;
-        }
-        if (navCapturesCount) {
-          navCapturesCount.textContent = String(
-            caps ? caps.length : (st.completedCaptures ?? 0)
-          );
-        }
-
-        // System status dot (admin-only)
-        if (navSystemDot) {
-          navSystemDot.className = "system-dot " + (
-            st.pythonEngineOnline === false
-              ? "offline"
-              : (reprocessRunning || st.engineBusy || (st.processingCaptures || 0) > 0)
-                ? "busy"
-                : "online"
-          );
-        }
-
-        if (state.auth.isAdmin) {
-          renderSystemDashboard(st, reprocessRunning);
-
-          // Live reprocess button & notification status tracking
-          let reprocessJustCompleted = false;
-          if (st.pythonEngineOnline === false) {
-            if (state.trackedReprocessJobId !== null) {
-              state.trackedReprocessJobId = null;
-              stopFastReprocessPolling();
-              upsertToast("reprocess", {
-                kind: "err",
-                title: "Motor científico Python offline",
-                detail: "Não foi possível concluir o reprocessamento do mosaico.",
-                autoHideMs: 7000,
-              });
-            }
-            setReprocessButtonBusy(false);
-          } else if (reprocessRunning) {
-            setReprocessButtonBusy(true, "Reprocessando...");
-            startFastReprocessPolling();
-            if (rs && rs.jobId && state.trackedReprocessJobId === null) {
-              state.trackedReprocessJobId = rs.jobId;
-            }
-            const pct =
-              rs && rs.totalCaptures > 0 && rs.state === "running"
-                ? Math.min(96, Math.round((rs.processedCaptures / rs.totalCaptures) * 85) + 8)
-                : "indeterminate";
-            upsertToast("reprocess", {
-              kind: "info",
-              title: state.reprocessActionLabel === "Exclusão"
-                ? "Atualizando mosaico após exclusão..."
-                : state.reprocessActionLabel === "Camadas"
-                  ? "Aplicando configuração de camadas..."
-                  : "Reprocessando mosaico...",
-              detail: rs?.phase || "Reconstruindo chunks e pirâmide de tiles...",
-              progress: pct,
-              busy: true,
-            });
-          } else {
-            if (!state.reprocessRequested) {
-              setReprocessButtonBusy(false);
-            }
-
-            if (
-              rs &&
-              state.trackedReprocessJobId !== null &&
-              (state.trackedReprocessJobId === -1 || rs.jobId >= state.trackedReprocessJobId) &&
-              rs.jobId > state.lastNotifiedReprocessJobId
-            ) {
-              if (rs.state === "completed") {
-                state.lastNotifiedReprocessJobId = rs.jobId;
-                state.trackedReprocessJobId = null;
-                stopFastReprocessPolling();
-                reprocessJustCompleted = true;
-
-                const covPct = Number(rs.skyCoveragePct ?? st.skyCoveragePct ?? 0).toFixed(2);
-                const detailParts = [];
-                if (rs.processedCaptures > 0) {
-                  detailParts.push(`${rs.processedCaptures} foto(s) no mosaico • ${covPct}% do céu`);
-                } else {
-                  detailParts.push("Nenhuma foto visível no mosaico.");
-                }
-                if (rs.skippedCaptures > 0) {
-                  detailParts.push(`${rs.skippedCaptures} ignorada(s)`);
-                }
-                upsertToast("reprocess", {
-                  kind: "ok",
-                  title: state.reprocessActionLabel === "Exclusão"
-                    ? "Mosaico atualizado após exclusão!"
-                    : "Mosaico reprocessado com sucesso!",
-                  detail: detailParts.join(" • "),
-                  progress: 100,
-                  autoHideMs: 5000,
-                });
-                state.reprocessActionLabel = "Reprocessamento";
-              } else if (rs.state === "error") {
-                state.lastNotifiedReprocessJobId = rs.jobId;
-                state.trackedReprocessJobId = null;
-                stopFastReprocessPolling();
-                upsertToast("reprocess", {
-                  kind: "err",
-                  title: "Erro ao reprocessar mosaico",
-                  detail: rs.errorMessage || "Ocorreu uma falha inesperada no motor científico.",
-                  autoHideMs: 8000,
-                });
-                state.reprocessActionLabel = "Reprocessamento";
-              }
-            } else if (state.trackedReprocessJobId === null) {
-              stopFastReprocessPolling();
-            }
-          }
-
-          const isInitial = state.lastCompletedCount === -1;
-          const versionChanged =
-            !isInitial &&
-            st.mosaicVersion > 0 &&
-            st.mosaicVersion !== state.lastMosaicVersion;
-          const completedChanged =
-            !isInitial && st.completedCaptures !== state.lastCompletedCount;
-
-          if (isInitial || completedChanged || reprocessJustCompleted) {
-            shouldRefreshOverlaps = true;
-          }
-
-          if (st.mosaicVersion > 0) {
-            state.lastMosaicVersion = st.mosaicVersion;
-          }
-          state.lastCompletedCount = st.completedCaptures;
-
-          if (reprocessJustCompleted) {
-            reloadMosaicPreservingView(rs?.mosaicVersion || st.mosaicVersion || Date.now(), true);
-          } else if (!reprocessRunning) {
-            if (versionChanged || (completedChanged && st.completedCaptures >= 0)) {
-              reloadMosaicPreservingView(st.mosaicVersion || Date.now(), st.completedCaptures === 0);
-            } else if (isInitial && sphereViewer && st.mosaicVersion > 0) {
-              sphereViewer.invalidateTiles(st.mosaicVersion);
-            }
-          }
-        } else {
-          // Public visitor mosaic version check (never touch overlaps or admin toasts)
-          const isInitial = state.lastCompletedCount === -1;
-          const versionChanged =
-            !isInitial &&
-            st.mosaicVersion > 0 &&
-            st.mosaicVersion !== state.lastMosaicVersion;
-          const completedChanged =
-            !isInitial && st.completedCaptures !== state.lastCompletedCount;
-
-          if (st.mosaicVersion > 0) {
-            state.lastMosaicVersion = st.mosaicVersion;
-          }
-          state.lastCompletedCount = st.completedCaptures;
-
-          if (versionChanged || (completedChanged && st.completedCaptures >= 0)) {
-            reloadMosaicPreservingView(st.mosaicVersion || Date.now(), st.completedCaptures === 0);
-          } else if (isInitial && sphereViewer && st.mosaicVersion > 0) {
-            sphereViewer.invalidateTiles(st.mosaicVersion);
-          }
-        }
-      }
-
+      const { shouldRefreshOverlaps } = applyStatsPayload(st, caps ? caps.length : null);
       syncCapturesPage();
 
-      // Strictly gate /api/captures/overlaps and /api/captures/duplicates on admin session
       if (state.auth.isAdmin && shouldRefreshOverlaps) {
         if (photoConfig) photoConfig.refreshOverlapBadge();
         if (duplicateComparator) duplicateComparator.refreshDuplicateBadge();
       }
     } catch (err) {
-      console.error("Refresh error:", err);
+      if (err?.name !== "AbortError") console.error("Refresh error:", err);
+    } finally {
+      if (refreshAbortCtrl === ctrl) refreshAbortCtrl = null;
     }
   }
 
@@ -3010,25 +3384,58 @@
     if (sphereViewer) sphereViewer.setNightMode(state.nightMode);
     if (timelapseViewer) timelapseViewer.setNightMode(state.nightMode);
     redrawActiveOverlays();
+    emitEvent("nightmode", state.nightMode);
   });
 
-  // --- Single Upload Modal (Admin-only) ---
+  // --- Single Upload Modal (Admin-only, XHR progress + friendly pt-BR errors) ---
   const modal = document.getElementById("uploadModal");
   const uploadStatus = document.getElementById("uploadStatus");
+  const uploadProgressWrap = document.getElementById("uploadProgressWrap");
+  const uploadProgressFill = document.getElementById("uploadProgressFill");
+  const btnSubmitUpload = document.getElementById("btnSubmitUpload");
+  let singleUploading = false;
 
   function openUploadModal() {
     if (!state.auth.isAdmin) return;
     uploadStatus.textContent = "";
+    if (uploadProgressWrap) uploadProgressWrap.classList.add("hidden");
+    if (uploadProgressFill) uploadProgressFill.style.width = "0%";
     modal.classList.remove("hidden");
   }
 
   document.getElementById("btnUploadModal").addEventListener("click", openUploadModal);
-  document.getElementById("btnCloseModal").addEventListener("click", () => modal.classList.add("hidden"));
-  document.getElementById("btnCancelUpload").addEventListener("click", () => modal.classList.add("hidden"));
+  document.getElementById("btnCloseModal").addEventListener("click", () => {
+    if (!singleUploading) modal.classList.add("hidden");
+  });
+  document.getElementById("btnCancelUpload").addEventListener("click", () => {
+    if (!singleUploading) modal.classList.add("hidden");
+  });
+
+  function xhrUploadForm(url, formData, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) {
+          onProgress(ev.loaded, ev.total);
+        }
+      };
+      xhr.onload = () => {
+        let json = null;
+        try {
+          json = JSON.parse(xhr.responseText || "null");
+        } catch {}
+        resolve({ status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, json, text: xhr.responseText || "" });
+      };
+      xhr.onerror = () => reject(new Error("Falha de rede ao enviar arquivo."));
+      xhr.onabort = () => reject(new Error("Envio cancelado."));
+      xhr.send(formData);
+    });
+  }
 
   document.getElementById("uploadForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!state.auth.isAdmin) return;
+    if (!state.auth.isAdmin || singleUploading) return;
     const imgInput = document.getElementById("fileImage");
     const telInput = document.getElementById("fileTelemetry");
     if (!imgInput.files.length) return;
@@ -3039,23 +3446,41 @@
       fd.append("telemetry.json", telInput.files[0]);
     }
 
+    singleUploading = true;
+    if (btnSubmitUpload) btnSubmitUpload.disabled = true;
+    if (uploadProgressWrap) uploadProgressWrap.classList.remove("hidden");
+    if (uploadProgressFill) uploadProgressFill.style.width = "0%";
     uploadStatus.textContent = "Enviando para o motor científico...";
-    const res = await fetch("/api/captures/upload", { method: "POST", body: fd });
-    if (res.status === 401) {
-      modal.classList.add("hidden");
-      await fetchAuthStatus();
-      return;
-    }
-    if (res.ok) {
-      uploadStatus.textContent = "Recebido! Resolvendo astrometria em segundo plano...";
-      e.target.reset();
-      setTimeout(() => {
+
+    try {
+      const res = await xhrUploadForm("/api/captures/upload", fd, (loaded, total) => {
+        const pct = Math.min(100, Math.round((loaded / Math.max(1, total)) * 100));
+        if (uploadProgressFill) uploadProgressFill.style.width = `${pct}%`;
+        uploadStatus.textContent = `Enviando... ${pct}% (${formatBytes(loaded)} / ${formatBytes(total)})`;
+      });
+
+      if (res.status === 401) {
         modal.classList.add("hidden");
-        refreshAll();
-      }, 800);
-    } else {
-      const txt = await res.text();
-      uploadStatus.textContent = `Erro: ${txt}`;
+        await fetchAuthStatus();
+        return;
+      }
+      if (res.ok) {
+        if (uploadProgressFill) uploadProgressFill.style.width = "100%";
+        uploadStatus.textContent = "Recebido! Resolvendo astrometria em segundo plano...";
+        e.target.reset();
+        setTimeout(() => {
+          modal.classList.add("hidden");
+          triggerImmediateSync();
+        }, 700);
+      } else {
+        const msg = window.SkyUtil.friendlyHttpError(res.status, res.json?.error || (res.text && res.text.length < 180 ? res.text : null));
+        uploadStatus.textContent = `Erro: ${msg}`;
+      }
+    } catch (err) {
+      uploadStatus.textContent = `Erro: ${err?.message || "Falha de comunicação com o servidor."}`;
+    } finally {
+      singleUploading = false;
+      if (btnSubmitUpload) btnSubmitUpload.disabled = false;
     }
   });
 
@@ -3127,6 +3552,24 @@
     renderBatchList();
   }
 
+  const batchRowMap = new Map(); // key -> { row, badge }
+
+  function updateBatchItemRow(it) {
+    const entry = batchRowMap.get(it.key);
+    if (!entry) return;
+    const badgeLabel =
+      it.status === "pending"
+        ? it.detail
+        : it.status === "uploading"
+          ? "Enviando..."
+          : it.status === "queued"
+            ? "Na fila"
+            : "Erro";
+    entry.badge.className = `batch-file-badge batch-badge-${it.status}`;
+    entry.badge.textContent = badgeLabel;
+    entry.badge.title = it.errorMsg || badgeLabel;
+  }
+
   function renderBatchList() {
     const items = state.batchItems;
     if (!items.length) {
@@ -3135,6 +3578,7 @@
       btnClearBatch.classList.add("hidden");
       btnSubmitBatch.disabled = true;
       batchFileList.innerHTML = "";
+      batchRowMap.clear();
       return;
     }
 
@@ -3144,24 +3588,30 @@
     btnClearBatch.classList.toggle("hidden", state.batchUploading);
     btnSubmitBatch.disabled = state.batchUploading;
 
-    batchFileList.innerHTML = "";
+    const currentKeys = new Set();
     for (const it of items) {
+      currentKeys.add(it.key);
+      if (batchRowMap.has(it.key)) {
+        updateBatchItemRow(it);
+        continue;
+      }
       const row = document.createElement("div");
       row.className = "batch-file-row";
-      const badgeLabel =
-        it.status === "pending"
-          ? it.detail
-          : it.status === "uploading"
-            ? "Enviando..."
-            : it.status === "queued"
-              ? "Na fila"
-              : "Erro";
       row.innerHTML = `
         <span class="batch-file-name" title="${escapeHtml(it.imageFile.name)}">${escapeHtml(it.imageFile.name)}</span>
         <span class="batch-file-size">${formatBytes(it.imageFile.size)}</span>
-        <span class="batch-file-badge batch-badge-${it.status}">${escapeHtml(badgeLabel)}</span>
+        <span class="batch-file-badge"></span>
       `;
+      const badge = row.querySelector(".batch-file-badge");
+      batchRowMap.set(it.key, { row, badge });
+      updateBatchItemRow(it);
       batchFileList.appendChild(row);
+    }
+    for (const [k, entry] of Array.from(batchRowMap.entries())) {
+      if (!currentKeys.has(k)) {
+        entry.row.remove();
+        batchRowMap.delete(k);
+      }
     }
   }
 
@@ -3245,7 +3695,8 @@
         const idx = cursor++;
         const item = queue[idx];
         item.status = "uploading";
-        renderBatchList();
+        item.errorMsg = "";
+        updateBatchItemRow(item);
 
         const fd = new FormData();
         fd.append("image", item.imageFile);
@@ -3258,16 +3709,20 @@
           if (res.status === 401) {
             unauthorized = true;
             item.status = "error";
+            item.errorMsg = "Sessão administrativa expirada.";
             errCount++;
           } else if (res.ok) {
             item.status = "queued";
             okCount++;
           } else {
+            const errJson = await res.json().catch(() => null);
             item.status = "error";
+            item.errorMsg = window.SkyUtil.friendlyHttpError(res.status, errJson?.error);
             errCount++;
           }
-        } catch {
+        } catch (err) {
           item.status = "error";
+          item.errorMsg = err?.message || "Falha de rede.";
           errCount++;
         }
 
@@ -3275,7 +3730,7 @@
         const pct = Math.round((completed / total) * 100);
         batchProgressFill.style.width = `${pct}%`;
         batchStatus.textContent = `Enviando ${completed} / ${total} fotos (${okCount} na fila${errCount ? `, ${errCount} falha(s)` : ""})...`;
-        renderBatchList();
+        updateBatchItemRow(item);
       }
     }
 
@@ -3287,10 +3742,10 @@
       return;
     }
     batchStatus.textContent = errCount
-      ? `Concluído: ${okCount} foto(s) enviada(s), ${errCount} falha(s).`
+      ? `Concluído: ${okCount} foto(s) enviada(s), ${errCount} falha(s). Passe o mouse em "Erro" para detalhes.`
       : `Lote enviado (${okCount}/${total})! Resolvendo astrometria e montando mosaico em segundo plano...`;
     renderBatchList();
-    refreshAll();
+    triggerImmediateSync();
 
     if (errCount === 0) {
       setTimeout(() => {
@@ -3329,12 +3784,221 @@
     }
   }
 
+  // --- Public StellarApp API for Modular Feature Scripts ---
+  function getExportCanvases() {
+    if (state.viewMode === "sphere" && sphereViewer) {
+      sphereViewer.renderNowForExport();
+      return {
+        baseCanvas: sphereViewer.glCanvas,
+        overlayCanvas: sphereViewer.overlayCanvas,
+        w: sphereViewer.glCanvas.width,
+        h: sphereViewer.glCanvas.height,
+        nightMode: state.nightMode,
+      };
+    }
+    if (state.viewMode === "timelapse" && timelapseViewer) {
+      timelapseViewer.renderNowForExport();
+      return {
+        baseCanvas: timelapseViewer.glCanvas,
+        overlayCanvas: timelapseViewer.overlayCanvas,
+        w: timelapseViewer.glCanvas.width,
+        h: timelapseViewer.glCanvas.height,
+        nightMode: state.nightMode,
+      };
+    }
+    drawOverlays();
+    const osdCanvas = viewer.drawer?.canvas || osdEl.querySelector("canvas");
+    return {
+      baseCanvas: osdCanvas,
+      overlayCanvas: canvas,
+      w: canvas.width,
+      h: canvas.height,
+      nightMode: state.nightMode,
+    };
+  }
+
+  function getView() {
+    const cam = captureCurrentCameraForSync();
+    return {
+      ra: cam.ra,
+      dec: cam.dec,
+      fov: state.viewMode === "sphere" ? cam.fovSphere : cam.fov2dH,
+      mode: state.viewMode,
+      sphereSubMode: sphereViewer ? sphereViewer.subMode : state.viewPrefs.sphereSubMode,
+    };
+  }
+
+  function setSphereSubMode(sub, persist = true) {
+    if (!sphereViewer) return;
+    const next = sub === "dome" ? "dome" : "globe";
+    sphereViewer.setSubMode(next);
+    if (btnSphereGlobe) btnSphereGlobe.classList.toggle("active", next === "globe");
+    if (btnSphereDome) btnSphereDome.classList.toggle("active", next === "dome");
+    if (persist) {
+      state.viewPrefs.sphereSubMode = next;
+      saveViewPrefs();
+    }
+    updateModeHudText();
+    emitEvent("viewchange");
+  }
+
+  function flyToSky(ra, dec, fov = 35, opts = {}) {
+    if (opts.mode && opts.mode !== state.viewMode) {
+      setViewMode(opts.mode, { persist: opts.persist !== false });
+    }
+    if (opts.sphereSubMode && state.viewMode === "sphere") {
+      setSphereSubMode(opts.sphereSubMode, opts.persist !== false);
+    }
+    if (state.currentPage !== "sky") {
+      navigateTo("sky");
+    }
+    const apply = () => {
+      if (state.viewMode === "sphere" && sphereViewer) {
+        if (opts.instant) sphereViewer.setView(ra, dec, fov);
+        else sphereViewer.flyTo(ra, dec, fov, opts.durationMs ?? 520);
+        updateModeHudText();
+      } else if (state.viewMode === "timelapse" && timelapseViewer) {
+        if (opts.instant) timelapseViewer.setView(ra, dec, fov);
+        else timelapseViewer.flyTo(ra, dec, fov, opts.durationMs ?? 480);
+        updateModeHudText();
+      } else if (viewer.world.getItemCount() > 0 && viewer.viewport) {
+        const p = raDecToPixel(ra, dec);
+        const vpCenter = viewer.viewport.imageToViewportCoordinates(p.x, p.y);
+        const zoomRatio = Math.min(24, Math.max(0.85, 360.0 / Math.max(4, fov || 35)));
+        const imm = Boolean(opts.instant || window.SkyUtil?.prefersReducedMotion?.());
+        viewer.viewport.panTo(vpCenter, imm);
+        viewer.viewport.zoomTo(zoomRatio, null, imm);
+      } else {
+        viewer.addOnceHandler("open", () => flyToSky(ra, dec, fov, { ...opts, instant: true }));
+      }
+      if (opts.popupLabel) {
+        showInspectPopup(ra, dec, opts.popupLabel);
+      }
+      emitEvent("viewchange");
+    };
+    requestAnimationFrame(apply);
+  }
+
+  function getOverlayFlags() {
+    const flags = {
+      grid: Boolean(document.getElementById("chkGrid")?.checked),
+      const: Boolean(document.getElementById("chkConstellations")?.checked),
+      dso: Boolean(document.getElementById("chkDso")?.checked),
+      footprints: Boolean(document.getElementById("chkFootprints")?.checked),
+    };
+    for (const [k, acc] of customOverlayFlags.entries()) {
+      flags[k] = Boolean(acc.get());
+    }
+    return flags;
+  }
+
+  function setOverlayFlags(map) {
+    if (!map || typeof map !== "object") return;
+    const std = [
+      ["grid", "chkGrid"],
+      ["const", "chkConstellations"],
+      ["dso", "chkDso"],
+      ["footprints", "chkFootprints"],
+    ];
+    for (const [key, id] of std) {
+      if (key in map) {
+        const el = document.getElementById(id);
+        if (el) el.checked = Boolean(map[key]);
+      }
+    }
+    saveCurrentFilterCheckboxes();
+    for (const [k, acc] of customOverlayFlags.entries()) {
+      if (k in map && acc.set) acc.set(Boolean(map[k]));
+    }
+    redrawActiveOverlays();
+    emitEvent("overlaychange");
+  }
+
+  window.StellarApp = {
+    getState: () => ({
+      currentPage: state.currentPage,
+      viewMode: state.viewMode,
+      sphereSubMode: sphereViewer ? sphereViewer.subMode : state.viewPrefs.sphereSubMode,
+      nightMode: state.nightMode,
+      isAdmin: state.auth.isAdmin,
+      captures: state.captures,
+      footprints: state.footprints,
+      catalog: state.catalog,
+      lastStats: state.lastStats,
+      mosaicVersion: state.lastMosaicVersion,
+      capturesVersion: state.capturesVersion,
+    }),
+    getCaptures: () => state.captures,
+    getCatalog: () => state.catalog,
+    getView,
+    flyTo: flyToSky,
+    setViewMode,
+    setSphereSubMode,
+    navigateTo,
+    getOverlayFlags,
+    setOverlayFlags,
+    registerOverlayRenderer,
+    registerOverlayFlag,
+    requestRedraw: redrawActiveOverlays,
+    on: onEvent,
+    off: offEvent,
+    emit: emitEvent,
+    toast: upsertToast,
+    dismissToast,
+    openLightbox,
+    showInspectPopup,
+    openComparatorPair: (capA, capB) => duplicateComparator?.openPair(capA, capB),
+    openComparatorOverlaps: (cid) => duplicateComparator?.openOverlaps(cid),
+    getExportCanvases,
+    getVersionPoller: () => versionPoller,
+    refreshAll,
+  };
+
   async function boot() {
     applyInitialViewPrefs();
     await fetchAuthStatus();
     navigateTo(pageFromHash(window.location.hash), { updateHash: true });
-    await refreshAll();
-    setInterval(refreshAll, 3000);
+    loadDeepSkyCatalogOnce();
+
+    if (window.VersionPoller) {
+      versionPoller = new window.VersionPoller({
+        intervalMs: 2000,
+        legacyIntervalMs: 3000,
+        onChange: async (next, prev) => {
+          state.capturesVersion = next.capturesVersion;
+          if (!prev || prev.capturesVersion !== next.capturesVersion) {
+            if (next.mosaicVersion > 0 && state.lastMosaicVersion === null) {
+              state.lastMosaicVersion = next.mosaicVersion;
+            }
+            await refreshAll();
+          } else if (prev.mosaicVersion !== next.mosaicVersion) {
+            state.lastMosaicVersion = next.mosaicVersion;
+            reloadMosaicPreservingView(next.mosaicVersion, false);
+            emitEvent("mosaicversion", next.mosaicVersion);
+            await refreshStatsOnly();
+          } else if (prev.engineBusy !== next.engineBusy) {
+            await refreshStatsOnly();
+          }
+        },
+        onTick: (next) => {
+          if (next.engineBusy || state.trackedReprocessJobId !== null) {
+            refreshStatsOnly();
+          }
+        },
+        onLegacyTick: () => refreshAll(),
+      });
+      await versionPoller.checkNow();
+      versionPoller.start();
+    } else {
+      await refreshAll();
+    }
+
+    // Ensure OSD has a mosaic open even if /api/version & stats returned mosaicVersion=0
+    if (viewer.world.getItemCount() === 0 && state.viewMode === "2d") {
+      openVersionedMosaic(state.lastMosaicVersion || 0, false);
+    }
+
+    emitEvent("ready");
   }
 
   boot();

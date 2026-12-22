@@ -76,6 +76,8 @@
       this.onLocateOnMap = typeof options.onLocateOnMap === "function" ? options.onLocateOnMap : () => {};
       this.onDuplicateCountUpdate =
         typeof options.onDuplicateCountUpdate === "function" ? options.onDuplicateCountUpdate : () => {};
+      this.getCaptures = typeof options.getCaptures === "function" ? options.getCaptures : () => [];
+      this.getIsAdmin = typeof options.getIsAdmin === "function" ? options.getIsAdmin : () => false;
 
       this.modalEl = document.getElementById("duplicateModal");
       this.isOpen = false;
@@ -83,9 +85,15 @@
       this.isDeleting = false;
       this.confirmingBatchDelete = false;
 
-      this.mode = "exact"; // exact | pixel
+      this.mode = "exact"; // exact | pixel | overlaps
       this.scanResult = null;
       this.groups = [];
+      this.customPair = null; // optional injected pair [capA, capB]
+
+      // Transient detection state (for overlapping pairs)
+      this.showTransients = true;
+      this.transientsCache = new Map(); // "idA|idB" -> { status, overlapPct, candidates, error }
+      this.selectedTransientIndex = -1;
 
       // Per-group user state
       this.keepByGroup = new Map();       // groupId -> captureId kept
@@ -139,10 +147,17 @@
         btnZoomIn: q("btnDupZoomIn"),
         btnZoomOut: q("btnDupZoomOut"),
         btnZoomReset: q("btnDupZoomReset"),
+        btnTransients: q("btnDupTransients"),
         btnLocate: q("btnDupLocateMap"),
         stageWrap: q("dupStageWrap"),
         canvas: q("dupCompareCanvas"),
+        transientsBar: q("dupTransientsBar"),
+        transientsStatus: q("dupTransientsStatus"),
+        transientsList: q("dupTransientsList"),
         stageOverlay: q("dupStageOverlay"),
+        quickSelectBar: this.modalEl.querySelector(".dup-quick-select"),
+        pairBtnsWrap: this.modalEl.querySelector(".dup-pair-btns"),
+        modalTitle: q("dupModalTitle"),
         btnSwapKeep: q("btnDupPromoteB"),
         btnToggleDeleteB: q("btnDupToggleDeleteB"),
         diffTableWrap: q("dupDiffTableWrap"),
@@ -160,12 +175,25 @@
 
       this._refs.modeBtns.forEach((btn) => {
         btn.addEventListener("click", () => {
-          const nextMode = btn.dataset.dupMode === "pixel" ? "pixel" : "exact";
+          const raw = btn.dataset.dupMode;
+          const nextMode = raw === "pixel" ? "pixel" : raw === "overlaps" ? "overlaps" : "exact";
           if (this.mode === nextMode || this.isLoading || this.isDeleting) return;
           this.mode = nextMode;
+          this.customPair = null;
           this._syncModeButtons();
           this.scan();
         });
+      });
+
+      this._refs.btnTransients?.addEventListener("click", () => {
+        this.showTransients = !this.showTransients;
+        this._refs.btnTransients.classList.toggle("active", this.showTransients);
+        const pair = this._getActivePair();
+        if (this.showTransients && pair?.keep && pair?.candidate) {
+          this._loadTransientsForPair(pair.keep.capture, pair.candidate.capture);
+        }
+        this._renderTransientsBar();
+        this._drawStage();
       });
 
       this._refs.btnRescan?.addEventListener("click", () => {
@@ -352,10 +380,41 @@
       } catch {}
     }
 
-    async open() {
+    async open(modeOverride = null) {
       if (!this.modalEl) return;
       this.isOpen = true;
       this._resetConfirm();
+      if (modeOverride && ["exact", "pixel", "overlaps"].includes(modeOverride)) {
+        this.mode = modeOverride;
+      } else if (!this.getIsAdmin()) {
+        this.mode = "overlaps";
+      }
+      this.customPair = null;
+      this.modalEl.classList.remove("hidden");
+      this._syncModeButtons();
+      this._syncViewModeButtons();
+      await this.scan();
+    }
+
+    async openOverlaps(preferredCaptureId = null) {
+      if (!this.modalEl) return;
+      this.isOpen = true;
+      this._resetConfirm();
+      this.mode = "overlaps";
+      this.customPair = null;
+      this.modalEl.classList.remove("hidden");
+      this._syncModeButtons();
+      this._syncViewModeButtons();
+      await this.scan(preferredCaptureId);
+    }
+
+    async openPair(capA, capB) {
+      if (!this.modalEl || !capA || !capB) return;
+      this.isOpen = true;
+      this._resetConfirm();
+      this.mode = "overlaps";
+      this.customPair = [capA, capB];
+      this.compareMode = "split";
       this.modalEl.classList.remove("hidden");
       this._syncModeButtons();
       this._syncViewModeButtons();
@@ -370,55 +429,312 @@
       this.modalEl.classList.add("hidden");
     }
 
-    async scan() {
+    _makeOverlapGroup(gid, capA, capB, overlapPct) {
+      const pct = Math.max(1, Math.min(100, Math.round(Number(overlapPct) || 0)));
+      return {
+        groupId: gid,
+        primaryKind: "OVERLAP",
+        primaryBadge: `${pct}% sobrep.`,
+        maxSimilarityPct: pct,
+        recommendedKeepId: capA.captureId,
+        members: [
+          {
+            capture: capA,
+            diskSizeBytes: Number(capA.fileSizeBytes || 0),
+            similarityPct: pct,
+            matchBadge: `Sobreposição ${pct}%`,
+            exactSha256Match: false,
+            sha256Short: "",
+            recommendationReason: "Foto A (referência do par sobreposto)",
+          },
+          {
+            capture: capB,
+            diskSizeBytes: Number(capB.fileSizeBytes || 0),
+            similarityPct: pct,
+            matchBadge: `Sobreposição ${pct}%`,
+            exactSha256Match: false,
+            sha256Short: "",
+            recommendationReason: `Sobrepõe ~${pct}% com ${getDisplayName(capA)}`,
+          },
+        ],
+      };
+    }
+
+    async _scanOverlaps(preferredCaptureId = null) {
+      const caps = this.getCaptures() || [];
+      const capById = new Map(caps.map((c) => [c.captureId, c]));
+      const groups = [];
+      let gid = 1;
+      const seenPair = new Set();
+      const pairKey = (a, b) => (a <= b ? `${a}|${b}` : `${b}|${a}`);
+
+      if (this.customPair && this.customPair.length === 2) {
+        const [ca, cb] = this.customPair;
+        seenPair.add(pairKey(ca.captureId, cb.captureId));
+        groups.push(this._makeOverlapGroup(gid++, ca, cb, 50));
+      }
+
+      // 1. Try server /api/captures/overlaps first
+      let gotServer = false;
+      try {
+        const res = await fetch("/api/captures/overlaps");
+        if (res.ok) {
+          const data = await res.json();
+          const pairs = Array.isArray(data?.pairs) ? data.pairs : [];
+          gotServer = true;
+          for (const p of pairs) {
+            const ca = capById.get(p.captureIdA);
+            const cb = capById.get(p.captureIdB);
+            if (!ca || !cb) continue;
+            const k = pairKey(ca.captureId, cb.captureId);
+            if (seenPair.has(k)) {
+              // Update pct if customPair matched
+              const existing = groups[0];
+              if (existing && this.customPair && pairKey(existing.members[0].capture.captureId, existing.members[1].capture.captureId) === k) {
+                const pct = Math.round(Number(p.maxOverlapPct || p.overlapPct || 50));
+                existing.primaryBadge = `${pct}% sobrep.`;
+                existing.maxSimilarityPct = pct;
+                existing.members[1].similarityPct = pct;
+                existing.members[1].matchBadge = `Sobreposição ${pct}%`;
+              }
+              continue;
+            }
+            seenPair.add(k);
+            groups.push(this._makeOverlapGroup(gid++, ca, cb, p.maxOverlapPct ?? p.overlapPct ?? 25));
+          }
+        }
+      } catch {}
+
+      // 2. Client-side fallback for visitors (or if endpoint unavailable) using SkyUtil.footprintOverlap
+      if (!gotServer && window.SkyUtil) {
+        const solved = caps.filter((c) => c.status === "COMPLETED" && c.footprintJson);
+        const fps = solved.map((c) => ({ cap: c, fp: window.SkyUtil.prepareFootprint(c.footprintJson, c.solvedRaDeg, c.solvedDecDeg) })).filter((x) => x.fp);
+        for (let i = 0; i < fps.length && groups.length < 40; i++) {
+          for (let j = i + 1; j < fps.length && groups.length < 40; j++) {
+            const k = pairKey(fps[i].cap.captureId, fps[j].cap.captureId);
+            if (seenPair.has(k)) continue;
+            const ov = window.SkyUtil.footprintOverlap(fps[i].fp, fps[j].fp, 14);
+            if (ov && Math.max(ov.pctOfA, ov.pctOfB) >= 5) {
+              seenPair.add(k);
+              groups.push(this._makeOverlapGroup(gid++, fps[i].cap, fps[j].cap, Math.max(ov.pctOfA, ov.pctOfB)));
+            }
+          }
+        }
+      }
+
+      this.scanResult = {
+        mode: "overlaps",
+        totalCapturesScanned: caps.length,
+        removableCapturesCount: 0,
+        reclaimableBytes: 0,
+        groups,
+      };
+      this.groups = groups;
+      this.keepByGroup.clear();
+      this.selectedForDelete.clear();
+      this.ignoredGroups.clear();
+      this.multiSelectMode = false;
+      this.selectedTransientIndex = -1;
+
+      for (const g of this.groups) {
+        this.keepByGroup.set(g.groupId, g.recommendedKeepId);
+      }
+
+      let pickGroup = this.groups[0] || null;
+      if (preferredCaptureId) {
+        const found = this.groups.find((g) => g.members.some((m) => m.capture.captureId === preferredCaptureId));
+        if (found) pickGroup = found;
+      }
+      if (pickGroup) {
+        this._selectGroup(pickGroup.groupId, false);
+      } else {
+        this.activeGroupId = null;
+        this.compareCandidateId = null;
+      }
+    }
+
+    async scan(preferredCaptureId = null) {
       this.isLoading = true;
       this._resetConfirm();
       if (this._refs.subtitle) {
         this._refs.subtitle.textContent =
-          this.mode === "pixel"
-            ? "Analisando arquivos SHA-256 idênticos e conteúdo pixel a pixel exato..."
-            : "Analisando arquivos 100% idênticos bit a bit (SHA-256)...";
+          this.mode === "overlaps"
+            ? "Buscando pares de capturas sobrepostas para comparação visual e transientes..."
+            : this.mode === "pixel"
+              ? "Analisando arquivos SHA-256 idênticos e conteúdo pixel a pixel exato..."
+              : "Analisando arquivos 100% idênticos bit a bit (SHA-256)...";
       }
       if (this._refs.groupList) {
-        this._refs.groupList.innerHTML = `<div class="dup-empty-side">Analisando capturas em busca de fotos 100% idênticas...</div>`;
+        this._refs.groupList.innerHTML = `<div class="dup-empty-side">${
+          this.mode === "overlaps"
+            ? "Analisando capturas sobrepostas..."
+            : "Analisando capturas em busca de fotos 100% idênticas..."
+        }</div>`;
       }
 
       try {
-        const res = await fetch(`/api/captures/duplicates?mode=${encodeURIComponent(this.mode)}`);
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const data = await res.json();
-        this.scanResult = data;
-        this.groups = Array.isArray(data.groups) ? data.groups : [];
-        this.onDuplicateCountUpdate(Number(data.removableCapturesCount || 0));
-
-        this.keepByGroup.clear();
-        this.selectedForDelete.clear();
-        this.ignoredGroups.clear();
-        this.multiSelectMode = false;
-
-        for (const g of this.groups) {
-          const keepId = g.recommendedKeepId || g.members?.[0]?.capture?.captureId;
-          if (keepId) this.keepByGroup.set(g.groupId, keepId);
-        }
-
-        if (this.groups.length > 0) {
-          this._selectGroup(this.groups[0].groupId, false);
+        if (this.mode === "overlaps") {
+          await this._scanOverlaps(preferredCaptureId);
         } else {
-          this.activeGroupId = null;
-          this.compareCandidateId = null;
+          const res = await fetch(`/api/captures/duplicates?mode=${encodeURIComponent(this.mode)}`);
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          const data = await res.json();
+          this.scanResult = data;
+          this.groups = Array.isArray(data.groups) ? data.groups : [];
+          this.onDuplicateCountUpdate(Number(data.removableCapturesCount || 0));
+
+          this.keepByGroup.clear();
+          this.selectedForDelete.clear();
+          this.ignoredGroups.clear();
+          this.multiSelectMode = false;
+
+          for (const g of this.groups) {
+            const keepId = g.recommendedKeepId || g.members?.[0]?.capture?.captureId;
+            if (keepId) this.keepByGroup.set(g.groupId, keepId);
+          }
+
+          if (this.groups.length > 0) {
+            this._selectGroup(this.groups[0].groupId, false);
+          } else {
+            this.activeGroupId = null;
+            this.compareCandidateId = null;
+          }
         }
       } catch (err) {
         this.scanResult = null;
         this.groups = [];
         if (this._refs.subtitle) {
-          this._refs.subtitle.textContent = `Falha ao analisar duplicadas: ${err?.message || "Erro desconhecido"}`;
+          this._refs.subtitle.textContent = `Falha ao analisar: ${err?.message || "Erro desconhecido"}`;
         }
       } finally {
         this.isLoading = false;
         this._renderAll();
       }
+    }
+
+    async _loadTransientsForPair(capA, capB) {
+      if (!capA?.captureId || !capB?.captureId) return;
+      const key = `${capA.captureId}|${capB.captureId}`;
+      const existing = this.transientsCache.get(key);
+      if (existing && (existing.status === "loading" || existing.status === "done" || existing.status === "notfound")) {
+        this._renderTransientsBar();
+        return;
+      }
+      this.transientsCache.set(key, { status: "loading", candidates: [], overlapPct: null, error: null });
+      this._renderTransientsBar();
+
+      const res = await (window.SkyUtil
+        ? window.SkyUtil.fetchJson(
+            `/api/transients?a=${encodeURIComponent(capA.captureId)}&b=${encodeURIComponent(capB.captureId)}`
+          )
+        : fetch(`/api/transients?a=${encodeURIComponent(capA.captureId)}&b=${encodeURIComponent(capB.captureId)}`)
+            .then(async (r) => ({ ok: r.ok, notFound: r.status === 404, data: r.ok ? await r.json() : null, error: `HTTP ${r.status}` }))
+            .catch((e) => ({ ok: false, notFound: false, data: null, error: e.message })));
+
+      if (res.notFound) {
+        this.transientsCache.set(key, { status: "notfound", candidates: [], overlapPct: null, error: "Endpoint de transientes indisponível neste servidor." });
+      } else if (!res.ok || !res.data) {
+        this.transientsCache.set(key, { status: "error", candidates: [], overlapPct: null, error: res.error || "Falha ao detectar transientes." });
+      } else {
+        this.transientsCache.set(key, {
+          status: "done",
+          overlapPct: res.data.overlapPct ?? null,
+          candidates: Array.isArray(res.data.candidates) ? res.data.candidates : [],
+          error: null,
+        });
+      }
+      if (this.isOpen) {
+        this._renderTransientsBar();
+        this._drawStage();
+      }
+    }
+
+    _getActiveTransientsEntry() {
+      const pair = this._getActivePair();
+      if (!pair?.keep?.capture || !pair?.candidate?.capture) return null;
+      const key = `${pair.keep.capture.captureId}|${pair.candidate.capture.captureId}`;
+      return this.transientsCache.get(key) || null;
+    }
+
+    _renderTransientsBar() {
+      const bar = this._refs.transientsBar;
+      const statusEl = this._refs.transientsStatus;
+      const listEl = this._refs.transientsList;
+      const btn = this._refs.btnTransients;
+      const pair = this._getActivePair();
+      const eligible = Boolean(
+        pair?.keep?.capture &&
+        pair?.candidate?.capture &&
+        (this.mode === "overlaps" || (pair.keep.capture.status === "COMPLETED" && pair.candidate.capture.status === "COMPLETED"))
+      );
+      if (btn) {
+        btn.classList.toggle("hidden", !eligible);
+        btn.classList.toggle("active", this.showTransients);
+      }
+      if (!bar || !statusEl || !listEl) return;
+      if (!eligible || !this.showTransients) {
+        bar.classList.add("hidden");
+        return;
+      }
+      bar.classList.remove("hidden");
+      const entry = this._getActiveTransientsEntry();
+      listEl.innerHTML = "";
+      if (!entry || entry.status === "loading") {
+        statusEl.textContent = "Analisando candidatos a transientes (apareceu / desapareceu / variou)...";
+        return;
+      }
+      if (entry.status === "notfound" || entry.status === "error") {
+        statusEl.textContent = entry.error || "Detecção de transientes indisponível.";
+        return;
+      }
+      const cands = entry.candidates || [];
+      if (!cands.length) {
+        statusEl.textContent = "Nenhum transiente significativo detectado neste par.";
+        return;
+      }
+      const kindLabel = (k) => (k === "appeared" ? "Apareceu" : k === "disappeared" ? "Desapareceu" : "Variou");
+      statusEl.textContent = `${cands.length} candidato(s) a transiente:`;
+      cands.slice(0, 30).forEach((c, idx) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = `dup-transient-chip kind-${escapeHtml(c.kind || "varied")}`;
+        const dm = c.deltaMag != null && Number.isFinite(Number(c.deltaMag)) ? ` Δm ${Number(c.deltaMag).toFixed(1)}` : "";
+        const snr = c.snr != null && Number.isFinite(Number(c.snr)) ? ` SNR ${Number(c.snr).toFixed(1)}` : "";
+        chip.textContent = `#${idx + 1} ${kindLabel(c.kind)}${dm}${snr}`;
+        chip.title = `RA ${Number(c.ra || 0).toFixed(3)}°, Dec ${Number(c.dec || 0).toFixed(3)}° — clique para centralizar`;
+        chip.addEventListener("click", () => {
+          this.selectedTransientIndex = idx;
+          this._focusTransientCandidate(c);
+        });
+        listEl.appendChild(chip);
+      });
+    }
+
+    _focusTransientCandidate(cand) {
+      const pair = this._getActivePair();
+      if (!pair?.keep?.capture || !this._refs.stageWrap) return;
+      const capA = pair.keep.capture;
+      const imgA = this._imageCache.get(capA.captureId);
+      if (!imgA || !imgA.naturalWidth) return;
+      const cssW = this._refs.stageWrap.clientWidth || 640;
+      const cssH = this._refs.stageWrap.clientHeight || 290;
+      const boxW = this.compareMode === "side" ? Math.floor(cssW / 2) - 1 : cssW;
+      const refW = Number(capA.wcsImageWidth || capA.imageWidth || imgA.naturalWidth);
+      const refH = Number(capA.wcsImageHeight || capA.imageHeight || imgA.naturalHeight);
+      const tx = Number(cand.xA ?? cand.xB);
+      const ty = Number(cand.yA ?? cand.yB);
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) return;
+      const nx = (tx / Math.max(1, refW)) - 0.5;
+      const ny = (ty / Math.max(1, refH)) - 0.5;
+      this.zoom = Math.max(this.zoom, 4.0);
+      const baseScale = Math.min((boxW - 12) / imgA.naturalWidth, (cssH - 12) / imgA.naturalHeight);
+      const drawW = imgA.naturalWidth * baseScale * this.zoom;
+      const drawH = imgA.naturalHeight * baseScale * this.zoom;
+      this.panX = -nx * drawW;
+      this.panY = -ny * drawH;
+      this._drawStage();
     }
 
     _applySuggestedSelection(onlyExact) {
@@ -564,9 +880,28 @@
     }
 
     _syncModeButtons() {
+      const isAdmin = this.getIsAdmin();
       this._refs.modeBtns.forEach((btn) => {
-        btn.classList.toggle("active", btn.dataset.dupMode === this.mode);
+        const m = btn.dataset.dupMode;
+        const hideAdminOnly = !isAdmin && m !== "overlaps";
+        btn.classList.toggle("hidden", hideAdminOnly);
+        btn.classList.toggle("active", m === this.mode);
       });
+      const isOverlaps = this.mode === "overlaps";
+      if (this._refs.modalTitle) {
+        this._refs.modalTitle.textContent = isOverlaps
+          ? "Comparador de Sobreposições & Transientes"
+          : "Comparador & Limpeza de Fotos Duplicadas";
+      }
+      if (this._refs.quickSelectBar) {
+        this._refs.quickSelectBar.classList.toggle("hidden", isOverlaps || !isAdmin);
+      }
+      if (this._refs.pairBtnsWrap) {
+        this._refs.pairBtnsWrap.classList.toggle("hidden", isOverlaps || !isAdmin);
+      }
+      if (this._refs.btnCleanSelected) {
+        this._refs.btnCleanSelected.classList.toggle("hidden", isOverlaps || !isAdmin);
+      }
       if (this._refs.btnSelectExact) {
         this._refs.btnSelectExact.classList.toggle("hidden", this.mode !== "pixel");
       }
@@ -597,6 +932,13 @@
       if (!this.scanResult) return;
       const total = Number(this.scanResult.totalCapturesScanned || 0);
       const gCount = this.groups.length;
+      if (this.mode === "overlaps") {
+        this._refs.subtitle.textContent =
+          gCount === 0
+            ? `Nenhum par de capturas sobrepostas encontrado nas ${total} capturas.`
+            : `${gCount} par(es) sobreposto(s) — use Cortina, Blink e Transientes para inspecionar mudanças entre épocas.`;
+        return;
+      }
       if (gCount === 0) {
         this._refs.subtitle.textContent = `Nenhuma foto duplicada detectada nas ${total} capturas analisadas.`;
         return;
@@ -615,13 +957,18 @@
       if (!listEl) return;
 
       if (this.groups.length === 0) {
-        listEl.innerHTML = `
-          <div class="dup-empty-side">
-            <div class="dup-empty-icon">✓</div>
-            <strong>Acervo sem duplicatas!</strong>
-            <span>Nenhuma foto 100% idêntica encontrada (${this.mode === "pixel" ? "Arquivo SHA-256 ou Pixels Exatos" : "Arquivo SHA-256"}). Fotos diferentes da mesma região do céu não são misturadas aqui — use <em>⚙ Camadas</em> para gerenciá-las.</span>
-          </div>
-        `;
+        listEl.innerHTML =
+          this.mode === "overlaps"
+            ? `<div class="dup-empty-side">
+                 <div class="dup-empty-icon">⇄</div>
+                 <strong>Sem sobreposições</strong>
+                 <span>Quando duas capturas cobrirem a mesma região do céu, compare-as lado a lado, com cortina, blink e detecção de transientes aqui.</span>
+               </div>`
+            : `<div class="dup-empty-side">
+                 <div class="dup-empty-icon">✓</div>
+                 <strong>Acervo sem duplicatas!</strong>
+                 <span>Nenhuma foto 100% idêntica encontrada (${this.mode === "pixel" ? "Arquivo SHA-256 ou Pixels Exatos" : "Arquivo SHA-256"}). Use a aba <em>Sobreposições &amp; Transientes</em> para comparar fotos diferentes da mesma região do céu.</span>
+               </div>`;
         return;
       }
 
@@ -672,7 +1019,7 @@
           const sizeTxt = formatBytes(m.diskSizeBytes || cap.fileSizeBytes || 0);
 
           row.innerHTML = `
-            <img class="dup-member-thumb" src="${escapeHtml(getThumbUrl(cap))}" alt="" loading="lazy" />
+            <img class="dup-member-thumb" src="${escapeHtml(getThumbUrl(cap))}" alt="" loading="lazy" decoding="async" />
             <div class="dup-member-info">
               <div class="dup-member-name" title="${escapeHtml(getDisplayName(cap))}">${escapeHtml(getDisplayName(cap))}</div>
               <div class="dup-member-meta">${escapeHtml(fmt)}${escapeHtml(bits)} • ${escapeHtml(sizeTxt)} • ${escapeHtml(cap.status)}</div>
@@ -698,7 +1045,12 @@
           });
 
           const actionsEl = row.querySelector(".dup-member-actions");
-          if (isKeep) {
+          if (this.mode === "overlaps") {
+            const tag = document.createElement("span");
+            tag.className = "dup-keep-tag";
+            tag.textContent = isKeep ? "Foto A" : "Foto B";
+            actionsEl.appendChild(tag);
+          } else if (isKeep) {
             const keepTag = document.createElement("span");
             keepTag.className = "dup-keep-tag";
             keepTag.title = m.recommendationReason || "Foto escolhida para permanecer no acervo";
@@ -748,37 +1100,41 @@
           membersWrap.appendChild(row);
         }
 
-        const groupFoot = document.createElement("div");
-        groupFoot.className = "dup-group-foot";
-        const ignoreBtn = document.createElement("button");
-        ignoreBtn.type = "button";
-        ignoreBtn.className = "btn-mini";
-        ignoreBtn.textContent = isIgnored ? "Reativar Grupo" : "Manter Ambas (Ignorar)";
-        ignoreBtn.addEventListener("click", () => {
-          this._resetConfirm();
-          if (isIgnored) {
-            this.ignoredGroups.delete(g.groupId);
-            if (this.multiSelectMode) {
+        if (this.mode !== "overlaps") {
+          const groupFoot = document.createElement("div");
+          groupFoot.className = "dup-group-foot";
+          const ignoreBtn = document.createElement("button");
+          ignoreBtn.type = "button";
+          ignoreBtn.className = "btn-mini";
+          ignoreBtn.textContent = isIgnored ? "Reativar Grupo" : "Manter Ambas (Ignorar)";
+          ignoreBtn.addEventListener("click", () => {
+            this._resetConfirm();
+            if (isIgnored) {
+              this.ignoredGroups.delete(g.groupId);
+              if (this.multiSelectMode) {
+                for (const m of g.members || []) {
+                  const cid = m.capture?.captureId;
+                  if (cid && cid !== keepId) this.selectedForDelete.add(cid);
+                }
+              } else if (g.groupId === this.activeGroupId && this.compareCandidateId && this.compareCandidateId !== keepId) {
+                this.selectedForDelete.clear();
+                this.selectedForDelete.add(this.compareCandidateId);
+              }
+            } else {
+              this.ignoredGroups.add(g.groupId);
               for (const m of g.members || []) {
                 const cid = m.capture?.captureId;
-                if (cid && cid !== keepId) this.selectedForDelete.add(cid);
+                if (cid) this.selectedForDelete.delete(cid);
               }
-            } else if (g.groupId === this.activeGroupId && this.compareCandidateId && this.compareCandidateId !== keepId) {
-              this.selectedForDelete.clear();
-              this.selectedForDelete.add(this.compareCandidateId);
             }
-          } else {
-            this.ignoredGroups.add(g.groupId);
-            for (const m of g.members || []) {
-              const cid = m.capture?.captureId;
-              if (cid) this.selectedForDelete.delete(cid);
-            }
-          }
-          this._renderAll();
-        });
-        groupFoot.appendChild(ignoreBtn);
-        card.appendChild(membersWrap);
-        card.appendChild(groupFoot);
+            this._renderAll();
+          });
+          groupFoot.appendChild(ignoreBtn);
+          card.appendChild(membersWrap);
+          card.appendChild(groupFoot);
+        } else {
+          card.appendChild(membersWrap);
+        }
 
         listEl.appendChild(card);
       }
@@ -860,6 +1216,11 @@
 
       this._renderDiffTable(keep, candidate);
       this._ensurePairImagesLoaded(capA, capB);
+      if (this.mode === "overlaps" && this.showTransients) {
+        this._loadTransientsForPair(capA, capB);
+      } else {
+        this._renderTransientsBar();
+      }
       this._drawStage();
     }
 
@@ -1008,12 +1369,13 @@
       const imgA = this._imageCache.get(capA.captureId);
       const imgB = this._imageCache.get(capB.captureId);
 
-      const drawContained = (img, boxX, boxY, boxW, boxH, label, badgeColor) => {
+      const drawContained = (img, cap, sideKey, boxX, boxY, boxW, boxH, label, badgeColor) => {
         ctx.save();
         ctx.beginPath();
         ctx.rect(boxX, boxY, boxW, boxH);
         ctx.clip();
 
+        let imgRect = null;
         if (!img || !img.complete || img.naturalWidth <= 0 || img._failed) {
           ctx.fillStyle = "#8ca0bd";
           ctx.font = "12px Segoe UI, sans-serif";
@@ -1027,6 +1389,57 @@
           const cy = boxY + boxH / 2 + this.panY;
           ctx.imageSmoothingEnabled = this.zoom < 3.0;
           ctx.drawImage(img, cx - drawW / 2, cy - drawH / 2, drawW, drawH);
+          imgRect = {
+            x: cx - drawW / 2,
+            y: cy - drawH / 2,
+            w: drawW,
+            h: drawH,
+            refW: Number(cap?.wcsImageWidth || cap?.imageWidth || img.naturalWidth),
+            refH: Number(cap?.wcsImageHeight || cap?.imageHeight || img.naturalHeight),
+          };
+        }
+
+        // Overlay transient candidate markers when enabled
+        const trEntry = this.showTransients ? this._getActiveTransientsEntry() : null;
+        if (imgRect && trEntry && trEntry.status === "done" && trEntry.candidates.length > 0) {
+          trEntry.candidates.forEach((cand, idx) => {
+            const px = sideKey === "A" ? cand.xA : cand.xB;
+            const py = sideKey === "A" ? cand.yA : cand.yB;
+            if (!Number.isFinite(Number(px)) || !Number.isFinite(Number(py))) return;
+            const sx = imgRect.x + (Number(px) / Math.max(1, imgRect.refW)) * imgRect.w;
+            const sy = imgRect.y + (Number(py) / Math.max(1, imgRect.refH)) * imgRect.h;
+            const isSel = idx === this.selectedTransientIndex;
+            const r = isSel ? 12 : 8;
+            ctx.save();
+            ctx.lineWidth = isSel ? 2.4 : 1.6;
+            if (cand.kind === "appeared") {
+              ctx.strokeStyle = "#22c55e";
+              ctx.beginPath();
+              ctx.arc(sx, sy, r, 0, Math.PI * 2);
+              ctx.stroke();
+            } else if (cand.kind === "disappeared") {
+              ctx.strokeStyle = "#ef4444";
+              ctx.setLineDash([4, 3]);
+              ctx.beginPath();
+              ctx.arc(sx, sy, r, 0, Math.PI * 2);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            } else {
+              ctx.strokeStyle = "#facc15";
+              ctx.beginPath();
+              ctx.moveTo(sx, sy - r);
+              ctx.lineTo(sx + r, sy);
+              ctx.lineTo(sx, sy + r);
+              ctx.lineTo(sx - r, sy);
+              ctx.closePath();
+              ctx.stroke();
+            }
+            ctx.font = "700 10px Consolas, monospace";
+            ctx.fillStyle = ctx.strokeStyle;
+            ctx.textAlign = "left";
+            ctx.fillText(`#${idx + 1}`, sx + r + 3, sy + 3);
+            ctx.restore();
+          });
         }
 
         if (label) {
@@ -1046,33 +1459,37 @@
       };
 
       const isMarkedB = this.selectedForDelete.has(capB.captureId);
-      const labelA = `★ A (Manter): ${getDisplayName(capA)}`;
-      const labelB = `${isMarkedB ? "🗑 " : ""}B (Comparada): ${getDisplayName(capB)}`;
+      const labelA =
+        this.mode === "overlaps"
+          ? `A: ${getDisplayName(capA)}`
+          : `★ A (Manter): ${getDisplayName(capA)}`;
+      const labelB =
+        this.mode === "overlaps"
+          ? `B: ${getDisplayName(capB)}`
+          : `${isMarkedB ? "🗑 " : ""}B (Comparada): ${getDisplayName(capB)}`;
 
       if (this.compareMode === "side") {
         const halfW = Math.floor(cssW / 2);
-        drawContained(imgA, 0, 0, halfW - 1, cssH, labelA, "#22c55e");
-        drawContained(imgB, halfW + 1, 0, cssW - halfW - 1, cssH, labelB, isMarkedB ? "#ef4444" : "#38bdf8");
+        drawContained(imgA, capA, "A", 0, 0, halfW - 1, cssH, labelA, "#22c55e");
+        drawContained(imgB, capB, "B", halfW + 1, 0, cssW - halfW - 1, cssH, labelB, isMarkedB ? "#ef4444" : "#38bdf8");
         ctx.fillStyle = "#1e2d45";
         ctx.fillRect(halfW - 1, 0, 2, cssH);
       } else if (this.compareMode === "split") {
         const splitX = Math.round(cssW * this.splitRatio);
-        // Full box coordinates for both so they overlay pixel-aligned!
         ctx.save();
         ctx.beginPath();
         ctx.rect(0, 0, splitX, cssH);
         ctx.clip();
-        drawContained(imgA, 0, 0, cssW, cssH, null, "#22c55e");
+        drawContained(imgA, capA, "A", 0, 0, cssW, cssH, null, "#22c55e");
         ctx.restore();
 
         ctx.save();
         ctx.beginPath();
         ctx.rect(splitX, 0, cssW - splitX, cssH);
         ctx.clip();
-        drawContained(imgB, 0, 0, cssW, cssH, null, "#ef4444");
+        drawContained(imgB, capB, "B", 0, 0, cssW, cssH, null, "#ef4444");
         ctx.restore();
 
-        // Split handle line
         ctx.strokeStyle = "#38bdf8";
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -1090,15 +1507,15 @@
         ctx.textAlign = "center";
         ctx.fillText("↔", splitX, cssH / 2 + 4);
 
-        // Corner labels
         drawContainedLabelOnly(ctx, 8, 8, labelA, "#22c55e");
         drawContainedLabelOnly(ctx, cssW - 8, 8, labelB, isMarkedB ? "#ef4444" : "#38bdf8", true);
       } else {
-        // Blink comparator
         const activeImg = this.blinkShowB ? imgB : imgA;
+        const activeCap = this.blinkShowB ? capB : capA;
+        const activeSide = this.blinkShowB ? "B" : "A";
         const activeLbl = this.blinkShowB ? `[BLINK: FOTO B] ${labelB}` : `[BLINK: FOTO A] ${labelA}`;
         const activeCol = this.blinkShowB ? (isMarkedB ? "#ef4444" : "#38bdf8") : "#22c55e";
-        drawContained(activeImg, 0, 0, cssW, cssH, activeLbl, activeCol);
+        drawContained(activeImg, activeCap, activeSide, 0, 0, cssW, cssH, activeLbl, activeCol);
       }
 
       if (this.zoom > 1.01) {
@@ -1115,6 +1532,14 @@
     }
 
     _renderFooter() {
+      if (this.mode === "overlaps") {
+        if (this._refs.footerSummary) {
+          this._refs.footerSummary.textContent =
+            "Modo inspeção de sobreposição • Use Lado a Lado, Cortina A | B ou Blink para detectar asteroides, variáveis e mudanças.";
+        }
+        if (this._refs.btnCancelConfirm) this._refs.btnCancelConfirm.classList.add("hidden");
+        return;
+      }
       const count = this.selectedForDelete.size;
       let totalBytes = 0;
       for (const g of this.groups) {

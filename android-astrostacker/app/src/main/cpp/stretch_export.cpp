@@ -329,7 +329,7 @@ bool exportAutoStretchPreviewJpeg(
                          validMask.rows == linearBgr32f.rows &&
                          validMask.cols == linearBgr32f.cols;
 
-    // Sample scene luminance to distinguish dark night sky from Moon / twilight / daylight scenes
+    // Sample scene luminance to distinguish dark night sky from twilight / daylight scenes
     std::vector<float> lumSamples;
     lumSamples.reserve((linearBgr32f.rows / 4 + 1) * (linearBgr32f.cols / 4 + 1));
     for (int y = 0; y < linearBgr32f.rows; y += 4) {

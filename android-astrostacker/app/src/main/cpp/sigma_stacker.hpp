@@ -34,12 +34,21 @@ struct StackConfig {
     std::vector<float> lensShadingMap;
     int lensShadingCols = 0;
     int lensShadingRows = 0;
+
+    // Optional master dark frame (packed RAW16) subtracted before hot-pixel filtering
+    std::string masterDarkPath;
+    float masterDarkBlackLevel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool hasMasterDark = false;
 };
 
 struct StackResult {
     bool success = false;
+    bool cancelled = false;
     int alignedFrames = 0;
     int skippedFrames = 0;
+    int starCount = 0;
+    float medianFwhmPx = 0.0f;
+    bool darkSubtracted = false;
     std::string message;
 };
 

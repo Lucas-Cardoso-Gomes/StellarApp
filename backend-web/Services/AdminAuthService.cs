@@ -7,31 +7,55 @@ using System.Security.Cryptography;
 using System.Text;
 using AstroObservatory.Data;
 using AstroObservatory.Models;
+using Microsoft.EntityFrameworkCore;
 
 namespace AstroObservatory.Services;
 
 public sealed class AdminAuthService
 {
     public const string SessionCookieName = "astro_admin_session";
+    public const int MinNewPasswordLength = 10;
+
     private const string PasswordHashKey = "admin_password_hash";
     private const string SessionSecretKey = "admin_session_secret";
+    private const string EnvPasswordFingerprintKey = "admin_env_password_fp";
+    private const string PasswordGenerationKey = "admin_password_generation";
 
-    private const int Pbkdf2Iterations = 100_000;
+    private const int Pbkdf2Iterations = 600_000;
     private const int SaltSizeBytes = 16;
     private const int HashSizeBytes = 32;
     private const int SessionSecretSizeBytes = 32;
-    private const int PasswordVersionHexLength = 16;
+    private const int SessionIdSizeBytes = 16;
     private static readonly TimeSpan SessionLifetime = TimeSpan.FromDays(14);
+
+    // Unambiguous subset of A-Z2-9 (matches ^[A-Z2-9]{8}$ per contract §2)
+    private const string SetupTokenAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    private const int SetupTokenLength = 8;
 
     private const int MaxFailedAttempts = 8;
     private static readonly TimeSpan RateLimitWindow = TimeSpan.FromMinutes(5);
 
+    private readonly AppPaths _paths;
+    private readonly ILogger<AdminAuthService> _logger;
     private readonly object _stateLock = new();
     private readonly SemaphoreSlim _dbWriteLock = new(1, 1);
-    private readonly ConcurrentDictionary<string, List<DateTimeOffset>> _failedAttemptsByIp = new(StringComparer.Ordinal);
+
+    private readonly object _rateLimitLock = new();
+    private readonly Dictionary<string, List<DateTimeOffset>> _failedAttemptsByIp = new(StringComparer.Ordinal);
+
+    // Server-side revocable session store mirrored in SQLite AdminSessions table (sid -> expUnixSec)
+    private readonly ConcurrentDictionary<string, long> _activeSessions = new(StringComparer.Ordinal);
 
     private string? _passwordHash;
+    private string _passwordGeneration = "1";
     private byte[] _sessionSecret = Array.Empty<byte>();
+    private string? _setupToken;
+
+    public AdminAuthService(AppPaths paths, ILogger<AdminAuthService> logger)
+    {
+        _paths = paths;
+        _logger = logger;
+    }
 
     public bool IsSetupRequired
     {
@@ -51,6 +75,7 @@ public sealed class AdminAuthService
         {
             bool dirty = false;
 
+            // 1. Session signing secret
             var secretRec = db.AdminSettings.Find(SessionSecretKey);
             byte[]? parsedSecret = null;
             if (secretRec is not null && !string.IsNullOrWhiteSpace(secretRec.Value))
@@ -72,20 +97,88 @@ public sealed class AdminAuthService
             if (parsedSecret is null)
             {
                 parsedSecret = RandomNumberGenerator.GetBytes(SessionSecretSizeBytes);
-                var secretB64 = Convert.ToBase64String(parsedSecret);
-                UpsertSettingSync(db, SessionSecretKey, secretB64, secretRec);
+                UpsertSettingSync(db, SessionSecretKey, Convert.ToBase64String(parsedSecret), secretRec);
                 dirty = true;
             }
 
+            // 2. Password generation (bumped only on actual password changes, not on transparent PBKDF2 upgrades)
+            var genRec = db.AdminSettings.Find(PasswordGenerationKey);
+            string effectiveGen = !string.IsNullOrWhiteSpace(genRec?.Value) ? genRec.Value : "1";
+            if (genRec is null || string.IsNullOrWhiteSpace(genRec.Value))
+            {
+                UpsertSettingSync(db, PasswordGenerationKey, effectiveGen, genRec);
+                dirty = true;
+            }
+
+            // 3. Password hash + ASTRO_ADMIN_PASSWORD fingerprint check
             var pwdRec = db.AdminSettings.Find(PasswordHashKey);
+            var envFpRec = db.AdminSettings.Find(EnvPasswordFingerprintKey);
             var envPassword = Environment.GetEnvironmentVariable("ASTRO_ADMIN_PASSWORD");
             string? effectiveHash = pwdRec?.Value;
+            bool revokeAllSessions = false;
 
             if (!string.IsNullOrEmpty(envPassword))
             {
-                effectiveHash = HashPassword(envPassword);
-                UpsertSettingSync(db, PasswordHashKey, effectiveHash, pwdRec);
+                var envFp = ComputeEnvFingerprint(envPassword, parsedSecret);
+                bool envChanged = !string.Equals(envFpRec?.Value, envFp, StringComparison.Ordinal);
+
+                if (string.IsNullOrWhiteSpace(effectiveHash))
+                {
+                    effectiveHash = HashPassword(envPassword);
+                    UpsertSettingSync(db, PasswordHashKey, effectiveHash, pwdRec);
+                    UpsertSettingSync(db, EnvPasswordFingerprintKey, envFp, envFpRec);
+                    dirty = true;
+                }
+                else if (envChanged)
+                {
+                    // If upgrading from a previous version where envFp wasn't recorded yet,
+                    // avoid rehashing / invalidating sessions if the existing hash already matches envPassword.
+                    if (envFpRec is null && VerifyPasswordHash(envPassword, effectiveHash, out _))
+                    {
+                        UpsertSettingSync(db, EnvPasswordFingerprintKey, envFp, envFpRec);
+                        dirty = true;
+                    }
+                    else
+                    {
+                        effectiveHash = HashPassword(envPassword);
+                        effectiveGen = NextGeneration(effectiveGen);
+                        UpsertSettingSync(db, PasswordHashKey, effectiveHash, pwdRec);
+                        UpsertSettingSync(db, EnvPasswordFingerprintKey, envFp, envFpRec);
+                        UpsertSettingSync(db, PasswordGenerationKey, effectiveGen, db.AdminSettings.Find(PasswordGenerationKey));
+                        revokeAllSessions = true;
+                        dirty = true;
+                    }
+                }
+                // If envFp matches, do NOT rehash and do NOT overwrite any UI-changed password.
+            }
+            else if (envFpRec is not null)
+            {
+                db.AdminSettings.Remove(envFpRec);
                 dirty = true;
+            }
+
+            // 4. Prune expired sessions and hydrate in-memory active session cache
+            var nowUtc = DateTime.UtcNow;
+            if (revokeAllSessions)
+            {
+                db.Database.ExecuteSqlRaw("DELETE FROM \"AdminSessions\";");
+                _activeSessions.Clear();
+            }
+            else
+            {
+                var expired = db.AdminSessions.Where(s => s.ExpiresUtc <= nowUtc).ToList();
+                if (expired.Count > 0)
+                {
+                    db.AdminSessions.RemoveRange(expired);
+                    dirty = true;
+                }
+
+                _activeSessions.Clear();
+                foreach (var s in db.AdminSessions.AsNoTracking().Where(s => s.ExpiresUtc > nowUtc).ToList())
+                {
+                    var expUnix = new DateTimeOffset(DateTime.SpecifyKind(s.ExpiresUtc, DateTimeKind.Utc)).ToUnixTimeSeconds();
+                    _activeSessions[s.SessionId] = expUnix;
+                }
             }
 
             if (dirty)
@@ -93,16 +186,47 @@ public sealed class AdminAuthService
                 db.SaveChanges();
             }
 
+            string? generatedSetupToken = null;
+            if (string.IsNullOrWhiteSpace(effectiveHash))
+            {
+                generatedSetupToken = GenerateSetupToken();
+                WriteSetupTokenFile(generatedSetupToken);
+                LogSetupTokenBanner(generatedSetupToken);
+            }
+            else
+            {
+                TryDeleteSetupTokenFile();
+            }
+
             lock (_stateLock)
             {
                 _sessionSecret = parsedSecret;
                 _passwordHash = string.IsNullOrWhiteSpace(effectiveHash) ? null : effectiveHash;
+                _passwordGeneration = effectiveGen;
+                _setupToken = generatedSetupToken;
             }
         }
         finally
         {
             _dbWriteLock.Release();
         }
+    }
+
+    public bool VerifySetupToken(string? providedToken)
+    {
+        if (string.IsNullOrWhiteSpace(providedToken)) return false;
+
+        string? expected;
+        lock (_stateLock)
+        {
+            expected = _setupToken;
+        }
+        if (string.IsNullOrWhiteSpace(expected)) return false;
+
+        var normalized = providedToken.Trim().ToUpperInvariant();
+        var a = Encoding.UTF8.GetBytes(normalized);
+        var b = Encoding.UTF8.GetBytes(expected);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
     }
 
     public async Task<bool> TrySetupPasswordAsync(ObservatoryDbContext db, string password)
@@ -126,7 +250,10 @@ public sealed class AdminAuthService
             lock (_stateLock)
             {
                 _passwordHash = newHash;
+                _setupToken = null;
             }
+
+            TryDeleteSetupTokenFile();
             return true;
         }
         finally
@@ -135,20 +262,49 @@ public sealed class AdminAuthService
         }
     }
 
-    public async Task UpdatePasswordAsync(ObservatoryDbContext db, string newPassword)
+    /// <summary>
+    /// Updates the admin password, bumps password generation, revokes all prior sessions,
+    /// and creates a fresh session for the current request context.
+    /// </summary>
+    public async Task UpdatePasswordAndRotateSessionsAsync(
+        ObservatoryDbContext db,
+        HttpContext ctx,
+        string newPassword)
     {
         await _dbWriteLock.WaitAsync();
         try
         {
             var newHash = HashPassword(newPassword);
-            var existing = await db.AdminSettings.FindAsync(PasswordHashKey);
-            UpsertSettingSync(db, PasswordHashKey, newHash, existing);
+            string nextGen;
+            byte[] secret;
+            lock (_stateLock)
+            {
+                nextGen = NextGeneration(_passwordGeneration);
+                secret = _sessionSecret;
+            }
+
+            var existingPwd = await db.AdminSettings.FindAsync(PasswordHashKey);
+            UpsertSettingSync(db, PasswordHashKey, newHash, existingPwd);
+
+            var existingGen = await db.AdminSettings.FindAsync(PasswordGenerationKey);
+            UpsertSettingSync(db, PasswordGenerationKey, nextGen, existingGen);
+
+            await db.Database.ExecuteSqlRawAsync("DELETE FROM \"AdminSessions\";");
+            _activeSessions.Clear();
+
+            var (sid, expiresUtc, expUnix) = CreateSessionRecord(db);
             await db.SaveChangesAsync();
+
+            _activeSessions[sid] = expUnix;
 
             lock (_stateLock)
             {
                 _passwordHash = newHash;
+                _passwordGeneration = nextGen;
+                _setupToken = null;
             }
+
+            AppendSessionCookie(ctx, sid, expUnix, nextGen, secret);
         }
         finally
         {
@@ -156,7 +312,11 @@ public sealed class AdminAuthService
         }
     }
 
-    public bool VerifyCurrentPassword(string? password)
+    /// <summary>
+    /// Verifies the password against the stored hash. If valid and stored with fewer than
+    /// 600,000 PBKDF2 iterations, transparently upgrades the stored hash without revoking sessions.
+    /// </summary>
+    public async Task<bool> VerifyCurrentPasswordAsync(ObservatoryDbContext db, string? password)
     {
         if (string.IsNullOrEmpty(password)) return false;
 
@@ -167,32 +327,108 @@ public sealed class AdminAuthService
         }
 
         if (string.IsNullOrWhiteSpace(storedHash)) return false;
-        return VerifyPasswordHash(password, storedHash);
+        if (!VerifyPasswordHash(password, storedHash, out bool needsRehash))
+            return false;
+
+        if (needsRehash)
+        {
+            await _dbWriteLock.WaitAsync();
+            try
+            {
+                string? currentHash;
+                lock (_stateLock)
+                {
+                    currentHash = _passwordHash;
+                }
+
+                // Only upgrade if the hash hasn't been changed concurrently by another request
+                if (string.Equals(currentHash, storedHash, StringComparison.Ordinal))
+                {
+                    var upgradedHash = HashPassword(password);
+                    var existing = await db.AdminSettings.FindAsync(PasswordHashKey);
+                    UpsertSettingSync(db, PasswordHashKey, upgradedHash, existing);
+                    await db.SaveChangesAsync();
+
+                    lock (_stateLock)
+                    {
+                        _passwordHash = upgradedHash;
+                    }
+
+                    _logger.LogInformation("Upgraded admin password hash to PBKDF2-SHA256 ({Iterations} iterations).", Pbkdf2Iterations);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to transparently upgrade admin password hash iterations.");
+            }
+            finally
+            {
+                _dbWriteLock.Release();
+            }
+        }
+
+        return true;
     }
 
-    public void SetSessionCookie(HttpContext ctx)
+    public async Task CreateSessionAsync(HttpContext ctx, ObservatoryDbContext db)
     {
-        string? passwordHash;
-        byte[] secret;
-        lock (_stateLock)
+        await _dbWriteLock.WaitAsync();
+        try
         {
-            passwordHash = _passwordHash;
-            secret = _sessionSecret;
+            string? passwordHash;
+            string gen;
+            byte[] secret;
+            lock (_stateLock)
+            {
+                passwordHash = _passwordHash;
+                gen = _passwordGeneration;
+                secret = _sessionSecret;
+            }
+
+            if (string.IsNullOrWhiteSpace(passwordHash) || secret.Length == 0)
+            {
+                throw new InvalidOperationException("Admin authentication is not initialized.");
+            }
+
+            var (sid, _, expUnix) = CreateSessionRecord(db);
+            await db.SaveChangesAsync();
+
+            _activeSessions[sid] = expUnix;
+            AppendSessionCookie(ctx, sid, expUnix, gen, secret);
+        }
+        finally
+        {
+            _dbWriteLock.Release();
+        }
+    }
+
+    public async Task RevokeCurrentSessionAsync(HttpContext ctx, ObservatoryDbContext db)
+    {
+        if (TryExtractVerifiedSessionId(ctx, out var sid))
+        {
+            _activeSessions.TryRemove(sid, out _);
+
+            await _dbWriteLock.WaitAsync();
+            try
+            {
+                var existing = await db.AdminSessions.FindAsync(sid);
+                if (existing is not null)
+                {
+                    db.AdminSessions.Remove(existing);
+                    await db.SaveChangesAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to delete revoked session from database.");
+            }
+            finally
+            {
+                _dbWriteLock.Release();
+            }
         }
 
-        if (string.IsNullOrWhiteSpace(passwordHash) || secret.Length == 0)
-        {
-            throw new InvalidOperationException("Admin authentication is not initialized.");
-        }
-
-        var expUnix = DateTimeOffset.UtcNow.Add(SessionLifetime).ToUnixTimeSeconds()
-            .ToString(CultureInfo.InvariantCulture);
-        var pwdVer = ComputePasswordVersion(passwordHash);
-        var payload = $"{expUnix}.{pwdVer}";
-        var sigBytes = ComputeHmac(payload, secret);
-        var token = $"{payload}.{Base64UrlEncode(sigBytes)}";
-
-        ctx.Response.Cookies.Append(SessionCookieName, token, BuildCookieOptions(ctx, includeMaxAge: true));
+        ClearSessionCookie(ctx);
     }
 
     public void ClearSessionCookie(HttpContext ctx)
@@ -202,6 +438,69 @@ public sealed class AdminAuthService
 
     public bool IsAdmin(HttpContext ctx)
     {
+        if (!TryExtractVerifiedSessionId(ctx, out var sid))
+            return false;
+
+        if (!_activeSessions.TryGetValue(sid, out var storedExpUnix))
+            return false;
+
+        if (storedExpUnix <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+        {
+            _activeSessions.TryRemove(sid, out _);
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Atomically checks the per-IP rate limit and records this attempt in a single lock.
+    /// Returns false if the caller is currently rate-limited (429).
+    /// Call <see cref="ClearFailedAttempts"/> on authentication success.
+    /// </summary>
+    public bool TryAcquireAuthAttempt(HttpContext ctx)
+    {
+        var key = GetClientIpKey(ctx);
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now - RateLimitWindow;
+
+        lock (_rateLimitLock)
+        {
+            if (!_failedAttemptsByIp.TryGetValue(key, out var attempts))
+            {
+                attempts = new List<DateTimeOffset>();
+                _failedAttemptsByIp[key] = attempts;
+            }
+
+            attempts.RemoveAll(t => t <= cutoff);
+            if (attempts.Count >= MaxFailedAttempts)
+            {
+                return false;
+            }
+
+            attempts.Add(now);
+
+            if (_failedAttemptsByIp.Count > 512)
+            {
+                PruneStaleRateLimitBucketsLocked(cutoff);
+            }
+
+            return true;
+        }
+    }
+
+    public void ClearFailedAttempts(HttpContext ctx)
+    {
+        var key = GetClientIpKey(ctx);
+        lock (_rateLimitLock)
+        {
+            _failedAttemptsByIp.Remove(key);
+        }
+    }
+
+    private bool TryExtractVerifiedSessionId(HttpContext ctx, out string sessionId)
+    {
+        sessionId = string.Empty;
         if (!ctx.Request.Cookies.TryGetValue(SessionCookieName, out var token) ||
             string.IsNullOrWhiteSpace(token))
         {
@@ -209,10 +508,12 @@ public sealed class AdminAuthService
         }
 
         string? passwordHash;
+        string currentGen;
         byte[] secret;
         lock (_stateLock)
         {
             passwordHash = _passwordHash;
+            currentGen = _passwordGeneration;
             secret = _sessionSecret;
         }
 
@@ -222,11 +523,15 @@ public sealed class AdminAuthService
         }
 
         var parts = token.Split('.');
-        if (parts.Length != 3) return false;
+        if (parts.Length != 4) return false;
 
-        var expStr = parts[0];
-        var pwdVer = parts[1];
-        var sigStr = parts[2];
+        var sid = parts[0];
+        var expStr = parts[1];
+        var genStr = parts[2];
+        var sigStr = parts[3];
+
+        if (string.IsNullOrWhiteSpace(sid) || sid.Length > 64)
+            return false;
 
         if (!long.TryParse(expStr, NumberStyles.None, CultureInfo.InvariantCulture, out var expUnix))
             return false;
@@ -237,7 +542,7 @@ public sealed class AdminAuthService
         if (!TryBase64UrlDecode(sigStr, out var providedSig))
             return false;
 
-        var payload = $"{expStr}.{pwdVer}";
+        var payload = $"{sid}.{expStr}.{genStr}";
         var expectedSig = ComputeHmac(payload, secret);
         if (providedSig.Length != expectedSig.Length ||
             !CryptographicOperations.FixedTimeEquals(providedSig, expectedSig))
@@ -245,49 +550,97 @@ public sealed class AdminAuthService
             return false;
         }
 
-        var expectedPwdVerBytes = Encoding.UTF8.GetBytes(ComputePasswordVersion(passwordHash));
-        var providedPwdVerBytes = Encoding.UTF8.GetBytes(pwdVer);
-        return expectedPwdVerBytes.Length == providedPwdVerBytes.Length &&
-               CryptographicOperations.FixedTimeEquals(providedPwdVerBytes, expectedPwdVerBytes);
-    }
-
-    public bool IsRateLimited(HttpContext ctx)
-    {
-        var key = GetClientIpKey(ctx);
-        if (!_failedAttemptsByIp.TryGetValue(key, out var attempts))
+        var expectedGenBytes = Encoding.UTF8.GetBytes(currentGen);
+        var providedGenBytes = Encoding.UTF8.GetBytes(genStr);
+        if (expectedGenBytes.Length != providedGenBytes.Length ||
+            !CryptographicOperations.FixedTimeEquals(providedGenBytes, expectedGenBytes))
+        {
             return false;
+        }
 
-        var cutoff = DateTimeOffset.UtcNow - RateLimitWindow;
-        lock (attempts)
+        sessionId = sid;
+        return true;
+    }
+
+    private static (string SessionId, DateTime ExpiresUtc, long ExpUnix) CreateSessionRecord(ObservatoryDbContext db)
+    {
+        var sid = Convert.ToHexString(RandomNumberGenerator.GetBytes(SessionIdSizeBytes)).ToLowerInvariant();
+        var nowUtc = DateTime.UtcNow;
+        var expiresUtc = nowUtc.Add(SessionLifetime);
+        var expUnix = new DateTimeOffset(expiresUtc, TimeSpan.Zero).ToUnixTimeSeconds();
+
+        db.AdminSessions.Add(new AdminSessionRecord
         {
-            attempts.RemoveAll(t => t <= cutoff);
-            return attempts.Count >= MaxFailedAttempts;
+            SessionId = sid,
+            CreatedUtc = nowUtc,
+            ExpiresUtc = expiresUtc
+        });
+
+        return (sid, expiresUtc, expUnix);
+    }
+
+    private static void AppendSessionCookie(
+        HttpContext ctx,
+        string sid,
+        long expUnix,
+        string gen,
+        byte[] secret)
+    {
+        var expStr = expUnix.ToString(CultureInfo.InvariantCulture);
+        var payload = $"{sid}.{expStr}.{gen}";
+        var sigBytes = ComputeHmac(payload, secret);
+        var token = $"{payload}.{Base64UrlEncode(sigBytes)}";
+
+        ctx.Response.Cookies.Append(SessionCookieName, token, BuildCookieOptions(ctx, includeMaxAge: true));
+    }
+
+    private static string GenerateSetupToken()
+    {
+        var chars = new char[SetupTokenLength];
+        for (int i = 0; i < SetupTokenLength; i++)
+        {
+            chars[i] = SetupTokenAlphabet[RandomNumberGenerator.GetInt32(SetupTokenAlphabet.Length)];
+        }
+        return new string(chars);
+    }
+
+    private void WriteSetupTokenFile(string token)
+    {
+        try
+        {
+            File.WriteAllText(_paths.SetupTokenPath, token + Environment.NewLine, Encoding.ASCII);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not write setup token file {Path}", _paths.SetupTokenPath);
         }
     }
 
-    public void RecordFailedAttempt(HttpContext ctx)
+    private void TryDeleteSetupTokenFile()
     {
-        var key = GetClientIpKey(ctx);
-        var now = DateTimeOffset.UtcNow;
-        var cutoff = now - RateLimitWindow;
-
-        var attempts = _failedAttemptsByIp.GetOrAdd(key, _ => new List<DateTimeOffset>());
-        lock (attempts)
+        try
         {
-            attempts.RemoveAll(t => t <= cutoff);
-            attempts.Add(now);
+            if (File.Exists(_paths.SetupTokenPath))
+            {
+                File.Delete(_paths.SetupTokenPath);
+            }
         }
-
-        if (_failedAttemptsByIp.Count > 512)
+        catch (Exception ex)
         {
-            PruneStaleRateLimitBuckets(cutoff);
+            _logger.LogDebug(ex, "Could not delete setup token file {Path}", _paths.SetupTokenPath);
         }
     }
 
-    public void ClearFailedAttempts(HttpContext ctx)
+    private void LogSetupTokenBanner(string token)
     {
-        var key = GetClientIpKey(ctx);
-        _failedAttemptsByIp.TryRemove(key, out _);
+        _logger.LogWarning(
+            "========================================================================\n" +
+            "  SETUP TOKEN DE ADMINISTRADOR: {Token}\n" +
+            "  Salvo em: {Path}\n" +
+            "  Obrigatorio para definir a primeira senha via rede local (LAN).\n" +
+            "========================================================================",
+            token,
+            _paths.SetupTokenPath);
     }
 
     private static readonly object LocalPrefixCacheLock = new();
@@ -330,6 +683,25 @@ public sealed class AdminAuthService
         }
 
         return false;
+    }
+
+    public static string GetClientIpKey(HttpContext ctx)
+    {
+        var ip = ctx.Connection.RemoteIpAddress;
+        if (ip is null) return "unknown";
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+
+        // Bucket non-loopback IPv6 addresses by /64 subnet prefix to prevent rotation across a /64 block
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6 && !IPAddress.IsLoopback(ip))
+        {
+            var bytes = ip.GetAddressBytes();
+            if (bytes.Length == 16)
+            {
+                return $"v6_64:{Convert.ToHexString(bytes.AsSpan(0, 8))}";
+            }
+        }
+
+        return ip.ToString();
     }
 
     private static bool IsSameLocalIpv6Prefix64(byte[] ipv6Bytes)
@@ -406,8 +778,9 @@ public sealed class AdminAuthService
         return $"pbkdf2_sha256${Pbkdf2Iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
     }
 
-    private static bool VerifyPasswordHash(string password, string storedHash)
+    private static bool VerifyPasswordHash(string password, string storedHash, out bool needsRehash)
     {
+        needsRehash = false;
         var parts = storedHash.Split('$');
         if (parts.Length != 4 || !string.Equals(parts[0], "pbkdf2_sha256", StringComparison.Ordinal))
             return false;
@@ -427,8 +800,13 @@ public sealed class AdminAuthService
                 HashAlgorithmName.SHA256,
                 expectedHash.Length);
 
-            return actualHash.Length == expectedHash.Length &&
-                   CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);
+            bool ok = actualHash.Length == expectedHash.Length &&
+                      CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);
+            if (ok && iterations < Pbkdf2Iterations)
+            {
+                needsRehash = true;
+            }
+            return ok;
         }
         catch (FormatException)
         {
@@ -436,10 +814,19 @@ public sealed class AdminAuthService
         }
     }
 
-    private static string ComputePasswordVersion(string passwordHash)
+    private static string ComputeEnvFingerprint(string envPassword, byte[] secret)
     {
-        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(passwordHash));
-        return Convert.ToHexString(digest)[..PasswordVersionHexLength].ToLowerInvariant();
+        var mac = ComputeHmac($"env_pwd:{envPassword}", secret);
+        return Convert.ToHexString(mac).ToLowerInvariant();
+    }
+
+    private static string NextGeneration(string currentGen)
+    {
+        if (long.TryParse(currentGen, NumberStyles.None, CultureInfo.InvariantCulture, out var num))
+        {
+            return (num + 1).ToString(CultureInfo.InvariantCulture);
+        }
+        return DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
     }
 
     private static byte[] ComputeHmac(string payload, byte[] secret)
@@ -496,37 +883,20 @@ public sealed class AdminAuthService
         }
     }
 
-    private static string GetClientIpKey(HttpContext ctx)
+    private void PruneStaleRateLimitBucketsLocked(DateTimeOffset cutoff)
     {
-        var ip = ctx.Connection.RemoteIpAddress;
-        if (ip is null) return "unknown";
-        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
-
-        // Bucket non-loopback IPv6 addresses by /64 subnet prefix to prevent brute-force rotation across a /64 block
-        if (ip.AddressFamily == AddressFamily.InterNetworkV6 && !IPAddress.IsLoopback(ip))
-        {
-            var bytes = ip.GetAddressBytes();
-            if (bytes.Length == 16)
-            {
-                return $"v6_64:{Convert.ToHexString(bytes.AsSpan(0, 8))}";
-            }
-        }
-
-        return ip.ToString();
-    }
-
-    private void PruneStaleRateLimitBuckets(DateTimeOffset cutoff)
-    {
+        var toRemove = new List<string>();
         foreach (var kvp in _failedAttemptsByIp)
         {
-            lock (kvp.Value)
+            kvp.Value.RemoveAll(t => t <= cutoff);
+            if (kvp.Value.Count == 0)
             {
-                kvp.Value.RemoveAll(t => t <= cutoff);
-                if (kvp.Value.Count == 0)
-                {
-                    _failedAttemptsByIp.TryRemove(kvp.Key, out _);
-                }
+                toRemove.Add(kvp.Key);
             }
+        }
+        foreach (var key in toRemove)
+        {
+            _failedAttemptsByIp.Remove(key);
         }
     }
 

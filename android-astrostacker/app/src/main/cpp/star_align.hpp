@@ -10,7 +10,11 @@ struct StarCentroid {
     float y;
     float flux;
     float peak;
+    float fwhmPx = 0.0f;
 };
+
+/** Computes median FWHM (in pixels) across detected stars (0.0f if none). */
+float computeMedianFwhm(const std::vector<StarCentroid>& stars);
 
 /**
  * Detects point-source stars on a linear CV_32FC3 (BGR) image using
@@ -34,7 +38,7 @@ bool computeHomographyTriangleRansac(
 
 /**
  * Prepares a compact (~512px max side) CV_32FC1 luminance proxy for fallback
- * phase-correlation alignment on non-starfield targets (e.g. Moon, twilight, test scenes).
+ * phase-correlation alignment on non-starfield targets (e.g. twilight, landscape, test scenes).
  */
 cv::Mat buildAlignmentProxy(const cv::Mat& linearBgr32f);
 
