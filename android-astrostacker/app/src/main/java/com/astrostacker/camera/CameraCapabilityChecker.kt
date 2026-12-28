@@ -6,34 +6,89 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.os.Build
+import android.util.Log
 import android.util.Size
 import com.astrostacker.data.model.CameraCapabilitiesInfo
+import com.astrostacker.data.model.CameraStops
+import com.astrostacker.sensors.CelestialTelemetryCollector
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 class CameraCapabilityChecker(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
+    /** Count of OEM auxiliary sensors hidden from third-party apps by OS firmware policy (if detected). */
+    @Volatile
+    var restrictedOemAuxCount: Int = 0
+        private set
+
     /**
-     * Inspects ALL back-facing cameras (including openable physical camera IDs exposed behind
-     * logical multi-cameras on Android 9+) and returns them ranked with the best astrophotography
-     * RAW camera first (compatible -> longest manual exposure -> brightest aperture -> largest RAW).
+     * Identifies ALL accessible cameras on the phone (Back, Front, External USB, Monochrome/Aux,
+     * Logical Multi-Cameras, physical sub-cameras behind logical multi-cameras, and direct numeric
+     * Camera2 IDs allowed by CameraService) and orders them with the best Back RAW astro sensor #1.
      */
-    fun inspectAllBackRawCameras(): List<CameraCapabilitiesInfo> {
-        val candidateIds = linkedSetOf<String>()
-        for (id in cameraManager.cameraIdList) {
-            candidateIds.add(id)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                runCatching {
-                    val chars = cameraManager.getCameraCharacteristics(id)
-                    if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
-                        for (physId in chars.physicalCameraIds) {
-                            // Only include physical IDs that are directly openable in cameraIdList
-                            if (cameraManager.cameraIdList.contains(physId)) {
-                                candidateIds.add(physId)
+    fun inspectAllCameras(): List<CameraCapabilitiesInfo> {
+        val officialList = runCatching { cameraManager.cameraIdList.toList() }.getOrDefault(emptyList())
+        val officialSet = officialList.toSet()
+
+        val probeIds = linkedSetOf<String>().apply {
+            addAll(officialList)
+            // Also probe numeric IDs 0..15 directly in case OEM omits openable aux/logical cameras from cameraIdList
+            for (numId in 0..15) {
+                add(numId.toString())
+            }
+        }
+
+        val discovered = LinkedHashMap<String, Pair<CameraCapabilitiesInfo, Set<String>>>()
+        var blockedCount = 0
+
+        for (id in probeIds) {
+            try {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val inspected = inspectCameraCharacteristics(
+                    displayId = id,
+                    openCameraId = id,
+                    physicalCameraId = null,
+                    chars = chars,
+                    isDirectlyListed = id in officialSet
+                )
+                if (inspected != null) {
+                    discovered[id] = inspected
+                }
+            } catch (e: Exception) {
+                // Count IDs below reported physical camera count that the OEM HAL hides via aux packagelist
+                val n = id.toIntOrNull()
+                if (n != null && n in 0..4 && id !in officialSet) {
+                    Log.i("CameraCapabilityChecker", "Camera ID $id hidden/restricted by OS CameraService: ${e.javaClass.simpleName}: ${e.message}")
+                    blockedCount++
+                }
+            }
+        }
+
+        // For any openable LOGICAL_MULTI_CAMERA, also expose its underlying physical sub-cameras
+        // via Android 9+ OutputConfiguration.setPhysicalCameraId() if not already directly discovered!
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val logicalEntries = discovered.values.filter { it.first.isLogicalMultiCamera && it.second.isNotEmpty() }.toList()
+            for ((logicalInfo, physIds) in logicalEntries) {
+                for (physId in physIds) {
+                    if (!discovered.containsKey(physId)) {
+                        runCatching {
+                            val physChars = cameraManager.getCameraCharacteristics(physId)
+                            val sub = inspectCameraCharacteristics(
+                                displayId = "$physId (L${logicalInfo.openCameraId})",
+                                openCameraId = logicalInfo.openCameraId,
+                                physicalCameraId = physId,
+                                chars = physChars,
+                                isDirectlyListed = logicalInfo.isDirectlyListed
+                            )
+                            if (sub != null) {
+                                discovered[sub.first.cameraId] = sub
                             }
                         }
                     }
@@ -41,29 +96,193 @@ class CameraCapabilityChecker(context: Context) {
             }
         }
 
-        val results = mutableListOf<CameraCapabilitiesInfo>()
-        for (cameraId in candidateIds) {
-            val info = runCatching { inspectSingleBackCamera(cameraId) }.getOrNull()
-            if (info != null) {
-                results.add(info)
-            }
+        // Detect how many total physical cameras hardware reports vs how many CameraService exposed
+        val reportedPhysNum = readReportedPhysicalCameraCount()
+        val physicalDiscoveredIds = discovered.values
+            .filter { !it.first.isLogicalMultiCamera }
+            .map { it.first.physicalCameraId ?: it.first.openCameraId }
+            .toSet()
+        restrictedOemAuxCount = if (reportedPhysNum > physicalDiscoveredIds.size) {
+            (reportedPhysNum - physicalDiscoveredIds.size).coerceAtLeast(0)
+        } else {
+            0
         }
 
-        return results.sortedWith(
-            compareByDescending<CameraCapabilitiesInfo> { it.isFullyCompatible }
+        // Omit redundant LOGICAL_MULTI_CAMERA virtual wrappers (e.g. Motorola ID 4) whenever
+        // their underlying physical sensors are already exposed directly.
+        val results = discovered.values
+            .filter { (info, physIds) ->
+                !info.isLogicalMultiCamera || physIds.isEmpty() || physIds.none { it in physicalDiscoveredIds }
+            }
+            .map { it.first }
+        val sorted = results.sortedWith(
+            // Primary Back RGB RAW physical lenses first (ID 0 Main 23mm -> ID 3 Ultrawide 14mm)
+            compareByDescending<CameraCapabilitiesInfo> {
+                it.lensFacing == CameraCharacteristics.LENS_FACING_BACK &&
+                    it.isRawSupported &&
+                    !it.isMonochrome &&
+                    !it.isLogicalMultiCamera
+            }
+                .thenByDescending { it.isRawSupported && !it.isMonochrome && !it.isLogicalMultiCamera }
                 .thenByDescending { it.isRawSupported }
-                .thenByDescending { it.exposureRangeNs.last }
+                .thenByDescending { !it.isLogicalMultiCamera }
+                .thenByDescending { !it.isMonochrome }
+                .thenByDescending { it.hasOisHardware }
+                .thenByDescending { it.astroEtendueScore }
                 .thenBy { it.aperture }
                 .thenByDescending { it.rawSize.width.toLong() * it.rawSize.height.toLong() }
+                .thenByDescending { it.effectiveMaxExposureNs }
+        ).toMutableList()
+
+        // Synthesize Multi-Camera Wide-FOV + High-Resolution-Center Fusion mode whenever 2+
+        // distinct-focal-length Back RGB RAW physical sensors exist (e.g. 14mm Ultrawide + 23mm Main [+ Tele])
+        val fusionEntry = buildMultiCameraFusionEntry(sorted)
+        if (fusionEntry != null) {
+            val insertIdx = if (sorted.isNotEmpty()) 1 else 0
+            sorted.add(insertIdx, fusionEntry)
+        }
+        return sorted
+    }
+
+    private fun buildMultiCameraFusionEntry(cameras: List<CameraCapabilitiesInfo>): CameraCapabilitiesInfo? {
+        val rawBackPhysical = cameras.filter {
+            it.lensFacing == CameraCharacteristics.LENS_FACING_BACK &&
+                it.isRawSupported &&
+                !it.isMonochrome &&
+                !it.isLogicalMultiCamera &&
+                !it.isMultiCameraFusion
+        }.sortedBy { it.focalLength35mm() }
+
+        if (rawBackPhysical.size < 2) return null
+
+        val distinctLenses = mutableListOf<CameraCapabilitiesInfo>()
+        for (cam in rawBackPhysical) {
+            val eq = cam.focalLength35mm()
+            val prev = distinctLenses.lastOrNull()
+            if (prev == null || eq >= prev.focalLength35mm() * 1.18) {
+                distinctLenses.add(cam)
+            } else if (cam.astroEtendueScore > prev.astroEtendueScore) {
+                distinctLenses[distinctLenses.lastIndex] = cam
+            }
+        }
+        if (distinctLenses.size < 2) return null
+
+        val widest = distinctLenses.first()
+        val narrowest = distinctLenses.last()
+
+        val wideTanX = (widest.sensorWidthMm * 0.5f) / widest.focalLengthMm.coerceAtLeast(0.5f)
+        val wideTanY = (widest.sensorHeightMm * 0.5f) / widest.focalLengthMm.coerceAtLeast(0.5f)
+        val narTanX = (narrowest.sensorWidthMm * 0.5f) / narrowest.focalLengthMm.coerceAtLeast(0.5f)
+        val narTanY = (narrowest.sensorHeightMm * 0.5f) / narrowest.focalLengthMm.coerceAtLeast(0.5f)
+        val innerWRatio = (narTanX / wideTanX.coerceAtLeast(1e-4f)).coerceIn(0.12f, 0.92f)
+        val innerHRatio = (narTanY / wideTanY.coerceAtLeast(1e-4f)).coerceIn(0.12f, 0.92f)
+
+        val minExpNs = distinctLenses.maxOf { it.exposureRangeNs.first }
+        val maxNativeExpNs = max(minExpNs, distinctLenses.minOf { it.exposureRangeNs.last })
+        val allMotoPro = distinctLenses.all { it.supportsMotoProExposure }
+        val minVendorMaxNs = if (allMotoPro) distinctLenses.minOf { it.vendorMaxExposureNs } else 0L
+        val minIso = distinctLenses.maxOf { it.isoRange.first }
+        val maxIso = max(minIso, distinctLenses.minOf { it.isoRange.last })
+        val maxAnalog = distinctLenses.minOf { it.maxAnalogIso }.coerceIn(minIso, maxIso)
+        val maxMinFocus = distinctLenses.maxOf { it.minFocusDistance }
+        val bestHyperfocal = narrowest.hyperfocalDistance.takeIf { it > 0f } ?: widest.hyperfocalDistance
+
+        val widestEq = widest.focalLength35mm().roundToInt()
+        val narrowestEq = narrowest.focalLength35mm().roundToInt()
+        val fovW = CelestialTelemetryCollector.computeFovDeg(
+            widest.sensorWidthMm.toDouble(),
+            widest.focalLengthMm.toDouble()
+        ).roundToInt()
+        val fovH = CelestialTelemetryCollector.computeFovDeg(
+            widest.sensorHeightMm.toDouble(),
+            widest.focalLengthMm.toDouble()
+        ).roundToInt()
+
+        val effectiveMaxSec = (
+            if (allMotoPro && minVendorMaxNs > maxNativeExpNs) {
+                minOf(minVendorMaxNs, 32_000_000_000L)
+            } else {
+                maxNativeExpNs
+            }
+            ) / 1_000_000_000.0f
+
+        val chips = distinctLenses.mapNotNull { it.sensorModelName.takeIf(String::isNotBlank) }
+            .joinToString("+")
+        val focalChain = distinctLenses.joinToString(" + ") { "${it.focalLength35mm().roundToInt()}mm" }
+
+        val customLabel = if (distinctLenses.size == 2) {
+            "FUSÃO MULTI-LENTE • Amplo ${widestEq}mm + Centro HD ${narrowestEq}mm"
+        } else {
+            "FUSÃO MULTI-LENTE (${distinctLenses.size}×) • $focalChain"
+        }
+        val customSpecs = buildString {
+            append(
+                String.format(
+                    Locale.US,
+                    "FOV %d°×%d° + Centro HD %dmm f/%.1f",
+                    fovW,
+                    fovH,
+                    narrowestEq,
+                    narrowest.aperture
+                )
+            )
+            if (chips.isNotBlank()) append(" ($chips)")
+            append(" • RAW 16-bit • máx ${CameraStops.formatExposure(effectiveMaxSec)}")
+        }
+        val badgeLabel = String.format(
+            Locale.US,
+            "CENTRO HD (%dmm f/%.1f)",
+            narrowestEq,
+            narrowest.aperture
+        )
+
+        // Uses widest physical lens for live viewfinder framing while storing all member camera IDs
+        return widest.copy(
+            cameraId = CameraCapabilitiesInfo.MULTI_CAMERA_FUSION_ID,
+            exposureRangeNs = minExpNs..maxNativeExpNs,
+            isoRange = minIso..maxIso,
+            maxAnalogIso = maxAnalog,
+            minFocusDistance = maxMinFocus,
+            hyperfocalDistance = bestHyperfocal,
+            vendorMaxExposureNs = minVendorMaxNs,
+            supportsMotoProExposure = allMotoPro,
+            isMultiCameraFusion = true,
+            fusionMemberIds = distinctLenses.map { it.cameraId },
+            fusionInnerWidthRatio = innerWRatio,
+            fusionInnerHeightRatio = innerHRatio,
+            fusionCustomLabel = customLabel,
+            fusionCustomSpecs = customSpecs,
+            fusionCenterBadgeLabel = badgeLabel
         )
     }
 
-    fun inspectBackRawCamera(): CameraCapabilitiesInfo? = inspectAllBackRawCameras().firstOrNull()
+    fun inspectAllBackRawCameras(): List<CameraCapabilitiesInfo> = inspectAllCameras()
 
-    private fun inspectSingleBackCamera(cameraId: String): CameraCapabilitiesInfo? {
-            val chars = cameraManager.getCameraCharacteristics(cameraId)
+    fun inspectBackRawCamera(): CameraCapabilitiesInfo? {
+        val all = inspectAllCameras()
+        return all.firstOrNull {
+            !it.isMultiCameraFusion &&
+                it.lensFacing == CameraCharacteristics.LENS_FACING_BACK &&
+                it.isRawSupported &&
+                !it.isMonochrome
+        } ?: all.firstOrNull { !it.isMultiCameraFusion && it.isRawSupported }
+            ?: all.firstOrNull()
+    }
+
+    private fun inspectCameraCharacteristics(
+        displayId: String,
+        openCameraId: String,
+        physicalCameraId: String?,
+        chars: CameraCharacteristics,
+        isDirectlyListed: Boolean
+    ): Pair<CameraCapabilitiesInfo, Set<String>>? {
             val facing = chars.get(CameraCharacteristics.LENS_FACING)
-            if (facing != CameraCharacteristics.LENS_FACING_BACK) return null
+                ?: CameraCharacteristics.LENS_FACING_BACK
+
+            val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+                ?: CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+            val isMono = cfa == CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_MONO ||
+                cfa == CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_NIR
 
             val hwLevel = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL) ?: -1
             val hwSupported = hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
@@ -116,17 +335,29 @@ class CameraCapabilityChecker(context: Context) {
             val isoRangeRaw = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             val minIso = max(isoRangeRaw?.lower ?: 50, 25)
             val maxIso = min(isoRangeRaw?.upper ?: 6400, 12800)
-            val maxAnalogIso = (chars.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)
-                ?: min(maxIso, 1600)).coerceIn(minIso, max(minIso, maxIso))
+            val reportedMaxAnalog = chars.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)
+                ?: min(maxIso, 1600)
+            // Many Qualcomm/Motorola HALs set SENSOR_MAX_ANALOG_SENSITIVITY == maxSensitivity (e.g. 25500),
+            // hiding the digital-gain threshold where dynamic range collapses. Clamp unrealistic values to 16x base ISO.
+            val realisticAnalogCeiling = if (
+                reportedMaxAnalog >= 6400 ||
+                (isoRangeRaw != null && reportedMaxAnalog >= isoRangeRaw.upper)
+            ) {
+                min(1600, max(800, minIso * 16))
+            } else {
+                reportedMaxAnalog
+            }
+            val maxAnalogIso = realisticAnalogCeiling.coerceIn(minIso, max(minIso, maxIso))
 
             val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10.0f
+            val hyperfocalDist = chars.get(CameraCharacteristics.LENS_INFO_HYPERFOCAL_DISTANCE) ?: 0.0f
+            val focusCalMode = chars.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)
+                ?: CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE
+            val focusApproximate = focusCalMode != CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED
             val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
             val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
             val physicalSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
             val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-
-            val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
-                ?: CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
 
             val blPattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
             val blackLevel = FloatArray(4) { idx ->
@@ -139,6 +370,7 @@ class CameraCapabilityChecker(context: Context) {
 
             val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
             val supportsOisOff = oisModes.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+            val hasOisHardware = oisModes.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
 
             val hotPixelModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
             val supportsHotPixelHq = hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
@@ -157,9 +389,25 @@ class CameraCapabilityChecker(context: Context) {
             val pixelArray = chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
             val tsSource = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
                 ?: CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN
+            val lensShadingApplied = chars.get(CameraCharacteristics.SENSOR_INFO_LENS_SHADING_APPLIED) == true
 
-            return CameraCapabilitiesInfo(
-                cameraId = cameraId,
+            val aeCompRangeRaw = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val aeCompRange = aeCompRangeRaw?.let { it.lower..it.upper } ?: (0..0)
+            val aeCompStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+
+            val vendorMaxExpNs = inspectVendorMaxExposureNs(chars)
+            val supportsMotoProExp = vendorMaxExpNs > maxExpNs && isMotoProExposureSupported()
+            val sensorModel = inspectVendorSensorName(chars)
+
+            val isLogicalMulti = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+            val logicalPhysIds: Set<String> = if (isLogicalMulti && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { chars.physicalCameraIds.toSet() }.getOrDefault(emptySet())
+            } else {
+                emptySet()
+            }
+
+            val info = CameraCapabilitiesInfo(
+                cameraId = displayId,
                 isRawSupported = rawSupported && rawSize.width > 0 && rawSize.height > 0,
                 hardwareLevelSupported = hwSupported,
                 hardwareLevelLabel = hwLabel,
@@ -181,17 +429,140 @@ class CameraCapabilityChecker(context: Context) {
                 sensorOrientation = sensorOrientation,
                 postRawBoostRange = postRawRange,
                 supportsOisOff = supportsOisOff,
+                hasOisHardware = hasOisHardware,
                 supportsHotPixelHighQuality = supportsHotPixelHq,
                 supportsHotPixelFast = supportsHotPixelFast,
-                supportsLensShadingMap = supportsLensShadingMap,
+                supportsLensShadingMap = supportsLensShadingMap && !lensShadingApplied,
                 lowestFpsRange = lowestFps,
-                daylightWbGains = colorCal.wbGains,
-                cameraToLinearSrgbMatrix = colorCal.wbCameraToLinearSrgb,
-                hasColorCalibration = colorCal.valid,
+                daylightWbGains = if (isMono) floatArrayOf(1f, 1f, 1f) else colorCal.wbGains,
+                cameraToLinearSrgbMatrix = if (isMono) {
+                    floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+                } else {
+                    colorCal.wbCameraToLinearSrgb
+                },
+                hasColorCalibration = !isMono && colorCal.valid,
                 pixelArrayWidth = pixelArray?.width ?: 0,
                 pixelArrayHeight = pixelArray?.height ?: 0,
-                timestampRealtime = tsSource == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+                timestampRealtime = tsSource == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME,
+                lensShadingApplied = lensShadingApplied,
+                hyperfocalDistance = hyperfocalDist,
+                focusCalibrationApproximate = focusApproximate,
+                reportedMaxAnalogIso = reportedMaxAnalog,
+                vendorMaxExposureNs = vendorMaxExpNs,
+                supportsMotoProExposure = supportsMotoProExp,
+                aeCompensationRange = aeCompRange,
+                aeCompensationStepEv = aeCompStep,
+                openCameraId = openCameraId,
+                physicalCameraId = physicalCameraId,
+                lensFacing = facing,
+                sensorModelName = sensorModel,
+                isMonochrome = isMono,
+                isLogicalMultiCamera = isLogicalMulti,
+                isDirectlyListed = isDirectlyListed
             )
+            Log.i(
+                "CameraCapabilityChecker",
+                "Camera $displayId (${info.lensLabel} | ${info.specsSummary}): listed=$isDirectlyListed, " +
+                    "nativeMax=${info.nativeMaxExposureSeconds}s, vendorMaxNs=$vendorMaxExpNs, " +
+                    "supportsMotoPro=$supportsMotoProExp, effectiveMax=${info.maxExposureSeconds}s"
+            )
+            return info to logicalPhysIds
+    }
+
+    /**
+     * Reads OEM vendor long-exposure range keys from CameraCharacteristics
+     * (e.g. Motorola `com.lenovo.moto.sensor.info.exposureTimeRange` = [96000, 32000000000]).
+     * Note: Motorola does not list 0x80d00003 in `availableCharacteristicsKeys` (`chars.keys`),
+     * so we must also query the direct `CameraCharacteristics.Key<LongArray>` constructor on API 29+.
+     */
+    private fun inspectVendorMaxExposureNs(chars: CameraCharacteristics): Long {
+        var best = 0L
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val directVendorRangeNames = listOf(
+                "com.lenovo.moto.sensor.info.exposureTimeRange",
+                "org.codeaurora.qcamera3.iso_exp_priority.exposure_time_range"
+            )
+            for (tagName in directVendorRangeNames) {
+                runCatching {
+                    val key = CameraCharacteristics.Key(tagName, LongArray::class.java)
+                    val arr = chars.get(key)
+                    if (arr != null && arr.size >= 2) {
+                        best = max(best, arr[1])
+                    }
+                }
+            }
+        }
+        runCatching {
+            for (key in chars.keys) {
+                val name = key.name
+                if (name != CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE.name &&
+                    name.contains("exposureTimeRange", ignoreCase = true)
+                ) {
+                    @Suppress("UNCHECKED_CAST")
+                    val v = runCatching { chars.get(key as CameraCharacteristics.Key<Any>) }.getOrNull()
+                    when (v) {
+                        is LongArray -> if (v.size >= 2) best = max(best, v[1])
+                        is IntArray -> if (v.size >= 2) best = max(best, v[1].toLong())
+                        is android.util.Range<*> -> {
+                            val u = (v.upper as? Number)?.toLong() ?: 0L
+                            best = max(best, u)
+                        }
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    /**
+     * Checks whether Motorola/Qualcomm Pro-Mode AEC priority vendor tags (`com.lenovo.moto.control.exp_pri`
+     * and `com.lenovo.moto.control.iso_pri`) are registered in the device's HAL vendor tag table.
+     * On non-Motorola devices, `CaptureRequest.Key(name, type)` throws `IllegalArgumentException`.
+     */
+    private fun isMotoProExposureSupported(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            CaptureRequest.Key("com.lenovo.moto.control.exp_pri", Long::class.javaObjectType)
+            CaptureRequest.Key("com.lenovo.moto.control.iso_pri", Long::class.javaObjectType)
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Reads OEM hardware sensor chip name when exposed (e.g. `com.lenovo.moto.sensor.info.name`
+     * = "mot_ov50a" -> "OV50A", "mot_ov32b40" -> "OV32B40", "mot_s5kjn1" -> "S5KJN1").
+     */
+    private fun inspectVendorSensorName(chars: CameraCharacteristics): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val tagCandidates = listOf(
+                "com.lenovo.moto.sensor.info.name",
+                "org.codeaurora.qcamera3.sensor_meta_data.sensor_name"
+            )
+            for (tag in tagCandidates) {
+                val bytes = runCatching {
+                    chars.get(CameraCharacteristics.Key(tag, ByteArray::class.java))
+                }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val zeroIdx = bytes.indexOf(0.toByte()).let { if (it >= 0) it else bytes.size }
+                    val rawStr = String(bytes, 0, zeroIdx, Charsets.UTF_8).trim()
+                    if (rawStr.isNotBlank()) {
+                        return rawStr
+                            .removePrefix("mot_")
+                            .removePrefix("qcom_")
+                            .uppercase()
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
+    private fun readReportedPhysicalCameraCount(): Int {
+        return runCatching {
+            val proc = Runtime.getRuntime().exec(arrayOf("getprop", "persist.vendor.camera.physical.num"))
+            val txt = proc.inputStream.bufferedReader().use { it.readText().trim() }
+            txt.toIntOrNull() ?: 0
+        }.getOrDefault(0)
     }
 
     private data class ColorCalibration(

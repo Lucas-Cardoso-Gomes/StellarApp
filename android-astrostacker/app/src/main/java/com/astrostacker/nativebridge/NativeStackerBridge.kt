@@ -1,5 +1,6 @@
 package com.astrostacker.nativebridge
 
+import com.astrostacker.data.model.RawCalibrationMetrics
 import java.nio.ByteBuffer
 
 fun interface StackProgressCallback {
@@ -90,4 +91,84 @@ object NativeStackerBridge {
         outputPreviewJpgPath: String,
         stretchMode: Int
     ): Boolean
+
+    /**
+     * Fuses 2+ calibrated linear 16-bit TIFF layers ordered from widest FOV (index 0) to
+     * narrowest / highest-resolution core (index N-1) into a single super-resolved linear TIFF
+     * and stretched preview JPEG.
+     * outMetrics[6]: [outWidth, outHeight, fusedLayers, alignInliers, starCount, medianFwhmPx].
+     */
+    external fun nativeFuseMultiCameraTiffs(
+        layerTiffPaths: Array<String>,
+        focalLengthsMm: FloatArray,
+        sensorWidthsMm: FloatArray,
+        sensorHeightsMm: FloatArray,
+        sensorOrientations: IntArray,
+        outputTiffPath: String,
+        outputPreviewJpgPath: String,
+        stretchMode: Int,
+        outMetrics: FloatArray?,
+        progressCallback: StackProgressCallback?
+    ): Boolean
+
+    /** Returns detected hardware accelerators (Hexagon cDSP / Adreno OpenCL / NNAPI / NEON SIMD). */
+    external fun nativeGetHardwareAcceleratorInfo(): String
+
+    /**
+     * Hardware-accelerated (OpenCL GPU + NNAPI Spatial ConvNet + SIMD) RAW calibration probe.
+     * Populates outMetrics[20] and returns the active accelerator label (empty string on failure).
+     */
+    external fun nativeAnalyzeRawCalibrationFile(
+        rawPath: String,
+        width: Int,
+        height: Int,
+        cfaPattern: Int,
+        blackLevel: FloatArray,
+        whiteLevel: Float,
+        outMetrics: FloatArray
+    ): String
+
+    fun analyzeRawCalibrationFrame(
+        rawPath: String,
+        width: Int,
+        height: Int,
+        cfaPattern: Int,
+        blackLevel: FloatArray,
+        whiteLevel: Float
+    ): RawCalibrationMetrics? {
+        val m = FloatArray(20)
+        val accel = nativeAnalyzeRawCalibrationFile(
+            rawPath = rawPath,
+            width = width,
+            height = height,
+            cfaPattern = cfaPattern,
+            blackLevel = blackLevel,
+            whiteLevel = whiteLevel,
+            outMetrics = m
+        )
+        if (accel.isBlank()) return null
+        return RawCalibrationMetrics(
+            blackFloorAdu = m[0],
+            whiteCeilingAdu = m[1],
+            effectiveWhiteLevel = m[2],
+            skyMedianLinear = m[3],
+            skyP90Linear = m[4],
+            frameP999Linear = m[5],
+            skyNoiseSigmaLinear = m[6],
+            totalSaturatedPct = m[7],
+            skySaturatedPct = m[8],
+            headroomStops = m[9],
+            starCount = m[10].toInt().coerceAtLeast(0),
+            medianFwhmPx = m[11],
+            sharpnessEnergy = m[12],
+            npuSkyScore = m[13],
+            npuHighlightScore = m[14],
+            npuSharpnessScore = m[15],
+            npuHorizonGlare = m[16],
+            npuRecommendedEvShift = m[17],
+            npuOverallScore = m[18],
+            inferenceTimeMs = m[19],
+            acceleratorUsed = accel
+        )
+    }
 }

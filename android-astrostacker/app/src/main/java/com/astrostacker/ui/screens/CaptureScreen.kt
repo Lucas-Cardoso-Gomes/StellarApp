@@ -13,6 +13,7 @@ import android.view.View
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,6 +62,8 @@ import com.astrostacker.astro.MosaicPlanMode
 import com.astrostacker.astro.MosaicPlanState
 import com.astrostacker.astro.SkyGuidanceEngine
 import com.astrostacker.astro.SkyGuidanceState
+import com.astrostacker.data.model.CalibrationPhase
+import com.astrostacker.data.model.CalibrationUiState
 import com.astrostacker.data.model.CameraCapabilitiesInfo
 import com.astrostacker.data.model.CameraStops
 import com.astrostacker.data.model.CaptureSettings
@@ -89,6 +92,7 @@ fun CaptureScreen(
     availableCameras: List<CameraCapabilitiesInfo>,
     settings: CaptureSettings,
     intervalState: IntervalometerState,
+    calibrationState: CalibrationUiState,
     pointing: LivePointingState,
     liveFeedback: LiveCameraFeedback,
     cameraError: String?,
@@ -100,7 +104,9 @@ fun CaptureScreen(
     mosaicPlan: MosaicPlanState,
     compassCalibration: CompassCalibration,
     incompleteSessions: List<IncompleteSessionInfo>,
+    restrictedOemAuxCount: Int = 0,
     onSelectCamera: (String) -> Unit,
+    onRefreshCameras: () -> Unit = {},
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onExposureChange: (Float) -> Unit,
@@ -114,6 +120,9 @@ fun CaptureScreen(
     onTogglePreviewAuto: () -> Unit,
     onStretchModeChange: (StretchMode) -> Unit,
     onApplyPreset: (QuickCapturePreset) -> Unit,
+    onStartCalibration: () -> Unit,
+    onCancelCalibration: () -> Unit,
+    onApplySavedCalibration: () -> Unit,
     onStartCapture: () -> Unit,
     onStartDarkCapture: () -> Unit,
     onCancelCapture: () -> Unit,
@@ -125,7 +134,7 @@ fun CaptureScreen(
     onSkipMosaicTile: () -> Unit,
     onDeleteIncomplete: (String) -> Unit
 ) {
-    val isBusy = intervalState.phase.isBusy
+    val isBusy = intervalState.phase.isBusy || calibrationState.phase.isRunning
     var showDarkDialog by remember { mutableStateOf(false) }
 
     if (showDarkDialog) {
@@ -165,9 +174,9 @@ fun CaptureScreen(
         CelestialTelemetryCollector.computeFovDeg(it.sensorHeightMm.toDouble(), it.focalLengthMm.toDouble())
     } ?: 0.0
 
-    val exposureStops = remember(capabilities?.exposureRangeNs, settings.allowExtendedExposure) {
+    val exposureStops = remember(capabilities?.effectiveExposureRangeNs, settings.allowExtendedExposure) {
         CameraStops.buildExposureStops(
-            capabilities?.exposureRangeNs ?: (500_000L..30_000_000_000L),
+            capabilities?.effectiveExposureRangeNs ?: (500_000L..32_000_000_000L),
             allowExtended = settings.allowExtendedExposure
         )
     }
@@ -347,15 +356,74 @@ fun CaptureScreen(
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val cx = size.width / 2f
                 val cy = size.height / 2f
-                // FOV framing box
-                val boxW = size.width * 0.76f
-                val boxH = size.height * 0.76f
-                drawRect(
-                    color = reticleColor.copy(alpha = 0.28f),
-                    topLeft = Offset(cx - boxW / 2f, cy - boxH / 2f),
-                    size = ComposeSize(boxW, boxH),
-                    style = Stroke(1.5f)
-                )
+
+                if (capabilities?.isMultiCameraFusion == true &&
+                    capabilities.fusionInnerWidthRatio > 0f &&
+                    capabilities.fusionInnerHeightRatio > 0f
+                ) {
+                    // Outer wide-FOV boundary indicator
+                    val outerPad = 8f
+                    drawRect(
+                        color = reticleColor.copy(alpha = 0.25f),
+                        topLeft = Offset(outerPad, outerPad),
+                        size = ComposeSize(size.width - outerPad * 2f, size.height - outerPad * 2f),
+                        style = Stroke(1.2f)
+                    )
+
+                    // Match TextureView center-crop scale so the inner HD lens box aligns with live preview
+                    val sensorRotated = (sensorOrientation == 90 || sensorOrientation == 270)
+                    val bufW = (if (sensorRotated) previewSize.height else previewSize.width).toFloat().coerceAtLeast(1f)
+                    val bufH = (if (sensorRotated) previewSize.width else previewSize.height).toFloat().coerceAtLeast(1f)
+                    val viewAspect = size.width / size.height.coerceAtLeast(1f)
+                    val bufAspect = bufW / bufH
+                    val cropScaleX = if (viewAspect > bufAspect) 1f else bufAspect / viewAspect
+                    val cropScaleY = if (viewAspect > bufAspect) viewAspect / bufAspect else 1f
+                    val zoom = settings.focusAssistZoom.coerceAtLeast(1f)
+
+                    val horizRatio = if (sensorRotated) capabilities.fusionInnerHeightRatio else capabilities.fusionInnerWidthRatio
+                    val vertRatio = if (sensorRotated) capabilities.fusionInnerWidthRatio else capabilities.fusionInnerHeightRatio
+                    val hdW = (size.width * horizRatio * cropScaleX * zoom)
+                        .coerceIn(size.width * 0.18f, size.width * 0.90f)
+                    val hdH = (size.height * vertRatio * cropScaleY * zoom)
+                        .coerceIn(size.height * 0.18f, size.height * 0.82f)
+                    val left = cx - hdW / 2f
+                    val top = cy - hdH / 2f
+                    val right = cx + hdW / 2f
+                    val bottom = cy + hdH / 2f
+                    val hdColor = if (redNightVision) Color(0xFFFF5555) else Color(0xFF38BDF8)
+
+                    drawRect(
+                        color = hdColor.copy(alpha = 0.42f),
+                        topLeft = Offset(left, top),
+                        size = ComposeSize(hdW, hdH),
+                        style = Stroke(1.6f)
+                    )
+                    val corner = minOf(hdW, hdH) * 0.11f
+                    val bracketStroke = 3.2f
+                    // Top-left bracket
+                    drawLine(hdColor, Offset(left, top), Offset(left + corner, top), bracketStroke)
+                    drawLine(hdColor, Offset(left, top), Offset(left, top + corner), bracketStroke)
+                    // Top-right bracket
+                    drawLine(hdColor, Offset(right, top), Offset(right - corner, top), bracketStroke)
+                    drawLine(hdColor, Offset(right, top), Offset(right, top + corner), bracketStroke)
+                    // Bottom-left bracket
+                    drawLine(hdColor, Offset(left, bottom), Offset(left + corner, bottom), bracketStroke)
+                    drawLine(hdColor, Offset(left, bottom), Offset(left, bottom - corner), bracketStroke)
+                    // Bottom-right bracket
+                    drawLine(hdColor, Offset(right, bottom), Offset(right - corner, bottom), bracketStroke)
+                    drawLine(hdColor, Offset(right, bottom), Offset(right, bottom - corner), bracketStroke)
+                } else {
+                    // Single-lens FOV framing box
+                    val boxW = size.width * 0.76f
+                    val boxH = size.height * 0.76f
+                    drawRect(
+                        color = reticleColor.copy(alpha = 0.28f),
+                        topLeft = Offset(cx - boxW / 2f, cy - boxH / 2f),
+                        size = ComposeSize(boxW, boxH),
+                        style = Stroke(1.5f)
+                    )
+                }
+
                 // Central focus reticle
                 drawCircle(
                     color = reticleColor,
@@ -442,9 +510,11 @@ fun CaptureScreen(
                     val liveExp = CameraStops.formatExposure((liveFeedback.actualExposureNs / 1_000_000_000.0).toFloat())
                     val calBadges = buildList {
                         if (capabilities?.hasColorCalibration == true) add("D65")
-                        if (liveFeedback.hasLensShadingMap) add("LSC")
+                        if (liveFeedback.lensShadingInHardware) add("HW-LSC")
+                        else if (liveFeedback.hasLensShadingMap) add("LSC")
                         if (liveFeedback.hasDynamicBlackLevel) add("DBL")
                         if (matchingMasterDark != null) add("DARK")
+                        if (calibrationState.activeProfile != null) add("NPU-CAL")
                     }.joinToString("·")
                     Text(
                         text = "LIVE: $liveExp • ISO ${liveFeedback.actualIso}" +
@@ -544,6 +614,24 @@ fun CaptureScreen(
                 }
             }
 
+            // Multi-Camera Inner HD Center Region Badge
+            if (capabilities?.isMultiCameraFusion == true && capabilities.fusionCenterBadgeLabel.isNotBlank()) {
+                val hdBadgeColor = if (redNightVision) Color(0xFFFF6666) else Color(0xFF38BDF8)
+                Text(
+                    text = "${capabilities.fusionCenterBadgeLabel} + CAMPO AMPLO",
+                    color = hdBadgeColor,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.5.sp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 45.dp)
+                        .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
+                        .border(1.dp, hdBadgeColor.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+
             // Viewfinder Auto-Framing toggle bottom-left (affects viewfinder ONLY, never RAW)
             FilledTonalButton(
                 onClick = onTogglePreviewAuto,
@@ -593,6 +681,108 @@ fun CaptureScreen(
                     ) {
                         Text("${z.toInt()}x", fontSize = 11.sp)
                     }
+                }
+            }
+        }
+
+        // Always-Visible Multi-Camera Discovery & Selection Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Seleção de Câmera (${availableCameras.size} identificada${if (availableCameras.size == 1) "" else "s"})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    OutlinedButton(
+                        onClick = onRefreshCameras,
+                        enabled = !isBusy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text("Reescanear", fontSize = 10.sp)
+                    }
+                }
+
+                if (availableCameras.isEmpty()) {
+                    Text(
+                        text = "Nenhuma câmera identificada pelo serviço Camera2. Toque em Reescanear.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                } else {
+                    availableCameras.forEach { cam ->
+                        val isSelected = capabilities?.cameraId == cam.cameraId
+                        val rowBg = if (isSelected) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        } else {
+                            Color.Black.copy(alpha = 0.22f)
+                        }
+                        val rowBorder = if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(rowBg)
+                                .border(1.dp, rowBorder, RoundedCornerShape(8.dp))
+                                .clickable(enabled = !isBusy) { onSelectCamera(cam.cameraId) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = cam.lensLabel,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = cam.specsSummary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Text(
+                                text = when {
+                                    isSelected -> "ATIVA"
+                                    cam.isMultiCameraFusion -> "FUSÃO HD"
+                                    cam.isRawSupported -> "RAW"
+                                    else -> "VISOR"
+                                },
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                color = when {
+                                    isSelected -> MaterialTheme.colorScheme.primary
+                                    cam.isMultiCameraFusion -> Color(0xFF38BDF8)
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (restrictedOemAuxCount > 0) {
+                    Text(
+                        text = "Info de hardware: +$restrictedOemAuxCount sensor(es) auxiliar(es) oculto(s) pelo firmware da fabricante para apps externos (aux packagelist).",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -782,29 +972,145 @@ fun CaptureScreen(
             }
         }
 
-        // Multi-lens RAW camera selector
-        val rawCameras = remember(availableCameras) { availableCameras.filter { it.isRawSupported } }
-        if (rawCameras.size > 1) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Lente:", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                rawCameras.forEach { cam ->
-                    val label = String.format(
-                        Locale.US,
-                        "ID %s (%.1fmm • máx %s)",
-                        cam.cameraId,
-                        cam.focalLengthMm,
-                        CameraStops.formatExposure(cam.maxExposureSeconds)
+        // Hardware-Assisted Closed-Loop Auto-Calibration Card (NPU / OpenCL / NNAPI)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Modo Calibrar por Hardware (NPU)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (calibrationState.acceleratorInfo.isNotBlank()) {
+                            Text(
+                                text = "Acelerador: ${calibrationState.acceleratorInfo}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    if (calibrationState.phase.isRunning) {
+                        Button(
+                            onClick = onCancelCalibration,
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Text("Cancelar", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Button(
+                            onClick = onStartCalibration,
+                            enabled = !intervalState.phase.isBusy && capabilities?.isRawSupported == true,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Text("Calibrar Cena", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Dispara sondas RAW em malha fechada, analisa saturação/céu/estrelas/foco na NPU+GPU, ajusta exposição + ISO analógico + foco e revalida sem estourar.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (calibrationState.phase.isRunning) {
+                    LinearProgressIndicator(
+                        progress = { calibrationState.progress.coerceIn(0.02f, 1f) },
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    FilterChip(
-                        selected = capabilities?.cameraId == cam.cameraId,
-                        onClick = { onSelectCamera(cam.cameraId) },
-                        enabled = !isBusy,
-                        label = { Text(label, fontSize = 10.sp) }
+                }
+
+                if (calibrationState.currentAction.isNotBlank()) {
+                    val statusColor = when (calibrationState.phase) {
+                        CalibrationPhase.ERROR -> MaterialTheme.colorScheme.error
+                        CalibrationPhase.COMPLETED -> guideColor
+                        else -> MaterialTheme.colorScheme.onSurface
+                    }
+                    Text(
+                        text = calibrationState.currentAction,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = statusColor
                     )
+                }
+
+                calibrationState.errorMessage?.let { err ->
+                    Text(text = err, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                }
+
+                if (calibrationState.stepsLog.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.28f), RoundedCornerShape(6.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        calibrationState.stepsLog.forEach { step ->
+                            val badgeColor = if (step.isGood) guideColor else Color(0xFFF59E0B)
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "#%d %s (%s • ISO %d • %.2fD) → [%s]",
+                                    step.stepNumber,
+                                    step.stageLabel,
+                                    CameraStops.formatExposure(step.actualExposureSec),
+                                    step.testedIso,
+                                    step.testedFocusDiopters,
+                                    step.verdict
+                                ),
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 10.sp,
+                                color = badgeColor
+                            )
+                            Text(
+                                text = step.detail,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                calibrationState.activeProfile?.let { prof ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Perfil salvo: ${prof.summaryNote}",
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!isBusy) {
+                            OutlinedButton(
+                                onClick = onApplySavedCalibration,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .padding(start = 6.dp)
+                                    .height(28.dp)
+                            ) {
+                                Text("Reaplicar", fontSize = 10.sp)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -855,7 +1161,13 @@ fun CaptureScreen(
                     steps = (exposureStops.size - 2).coerceAtLeast(0),
                     enabled = !isBusy
                 )
-                if (capabilities != null && capabilities.maxExposureSeconds < 2.0f) {
+                if (capabilities?.supportsMotoProExposure == true) {
+                    Text(
+                        text = "Modo Pro Motorola ativo: longa exposição RAW nativa desbloqueada até ${CameraStops.formatExposure(capabilities.maxExposureSeconds)} (visor rápido ≤ 1/8s para focar).",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 11.sp
+                    )
+                } else if (capabilities != null && capabilities.maxExposureSeconds < 2.0f) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1033,9 +1345,16 @@ fun CaptureScreen(
                     fontSize = 11.sp
                 )
 
+                val estSeconds = settings.totalEstimatedSecondsFor(capabilities)
                 Text(
-                    text = "Integração estimada: ${formatDuration(settings.totalEstimatedSeconds)} " +
-                        if (settings.countdownSeconds > 0) "(inclui ${settings.countdownSeconds}s de estabilização)" else "(disparo imediato)",
+                    text = "Integração estimada: ${formatDuration(estSeconds)} " +
+                        if (capabilities?.isMultiCameraFusion == true) {
+                            "(${capabilities.fusionMemberIds.size} lentes × ${settings.frameCount} RAWs)"
+                        } else if (settings.countdownSeconds > 0) {
+                            "(inclui ${settings.countdownSeconds}s de estabilização)"
+                        } else {
+                            "(disparo imediato)"
+                        },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 12.sp
                 )
@@ -1067,10 +1386,13 @@ fun CaptureScreen(
                     .height(52.dp)
             ) {
                 Text(
-                    text = if (settings.frameCount == 1) {
-                        "CAPTURAR FOTO RAW (1×)"
-                    } else {
-                        "INICIAR CAPTURA RAW + EMPILHAMENTO (${settings.frameCount}×)"
+                    text = when {
+                        capabilities?.isMultiCameraFusion == true ->
+                            "FUSÃO MULTI-CÂMERA (${capabilities.fusionMemberIds.size} LENTES × ${settings.frameCount})"
+                        settings.frameCount == 1 ->
+                            "CAPTURAR FOTO RAW (1×)"
+                        else ->
+                            "INICIAR CAPTURA RAW + EMPILHAMENTO (${settings.frameCount}×)"
                     },
                     fontWeight = FontWeight.Bold
                 )

@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
             val availableCameras by viewModel.availableCameras.collectAsState()
             val settings by viewModel.settings.collectAsState()
             val intervalState by viewModel.intervalometerState.collectAsState()
+            val calibrationState by viewModel.calibrationState.collectAsState()
             val pointing by viewModel.livePointing.collectAsState()
             val liveFeedback by viewModel.liveCameraFeedback.collectAsState()
             val sessions by viewModel.sessions.collectAsState()
@@ -93,7 +94,7 @@ class MainActivity : ComponentActivity() {
             val compassCalibration by viewModel.compassCalibration.collectAsState()
 
             var selectedTab by remember { mutableIntStateOf(0) }
-            val isCaptureBusy = intervalState.phase.isBusy
+            val isCaptureBusy = intervalState.phase.isBusy || calibrationState.phase.isRunning
 
             // Dim screen brightness in Red Night Vision mode to preserve scotopic dark adaptation
             LaunchedEffect(redNightVision) {
@@ -286,6 +287,7 @@ class MainActivity : ComponentActivity() {
                                     availableCameras = availableCameras,
                                     settings = settings,
                                     intervalState = intervalState,
+                                    calibrationState = calibrationState,
                                     pointing = pointing,
                                     liveFeedback = liveFeedback,
                                     cameraError = cameraError,
@@ -297,7 +299,9 @@ class MainActivity : ComponentActivity() {
                                     mosaicPlan = mosaicPlan,
                                     compassCalibration = compassCalibration,
                                     incompleteSessions = incompleteSessions,
+                                    restrictedOemAuxCount = viewModel.restrictedOemAuxCount.collectAsState().value,
                                     onSelectCamera = viewModel::selectCamera,
+                                    onRefreshCameras = viewModel::refreshCapabilities,
                                     onSurfaceAvailable = viewModel::onSurfaceAvailable,
                                     onSurfaceDestroyed = viewModel::onSurfaceDestroyed,
                                     onExposureChange = viewModel::updateExposureSeconds,
@@ -311,6 +315,9 @@ class MainActivity : ComponentActivity() {
                                     onTogglePreviewAuto = viewModel::togglePreviewAutoExposure,
                                     onStretchModeChange = viewModel::updateStretchMode,
                                     onApplyPreset = viewModel::applyPreset,
+                                    onStartCalibration = viewModel::startHardwareCalibration,
+                                    onCancelCalibration = viewModel::cancelHardwareCalibration,
+                                    onApplySavedCalibration = viewModel::applySavedCalibrationProfile,
                                     onStartCapture = {
                                         viewModel.startCaptureSequence {
                                             selectedTab = 1

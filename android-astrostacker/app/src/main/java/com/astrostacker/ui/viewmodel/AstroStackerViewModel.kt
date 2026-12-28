@@ -12,10 +12,14 @@ import com.astrostacker.astro.MosaicPlanState
 import com.astrostacker.astro.SkyCoverageGrid
 import com.astrostacker.astro.SkyGuidanceEngine
 import com.astrostacker.astro.SkyGuidanceState
+import com.astrostacker.camera.CalibrationProfileStore
 import com.astrostacker.camera.CameraCapabilityChecker
+import com.astrostacker.camera.HardwareCalibrationEngine
 import com.astrostacker.camera.IntervalometerEngine
 import com.astrostacker.camera.ManualCameraController
 import com.astrostacker.data.model.AstroTelemetryPayload
+import com.astrostacker.data.model.CalibratedCameraProfile
+import com.astrostacker.data.model.CalibrationUiState
 import com.astrostacker.data.model.CameraCapabilitiesInfo
 import com.astrostacker.data.model.CameraStops
 import com.astrostacker.data.model.CaptureSessionRecord
@@ -88,6 +92,12 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     private val compassCalibrationStore = CompassCalibrationStore(application)
     private val telemetryCollector = CelestialTelemetryCollector(application, compassCalibrationStore)
     private val darkLibraryManager = DarkLibraryManager(application)
+    private val calibrationProfileStore = CalibrationProfileStore(application)
+    private val calibrationEngine = HardwareCalibrationEngine(
+        application,
+        cameraController,
+        calibrationProfileStore
+    )
     private val intervalometer = IntervalometerEngine(
         application,
         cameraController,
@@ -99,6 +109,9 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
 
     private val _availableCameras = MutableStateFlow<List<CameraCapabilitiesInfo>>(emptyList())
     val availableCameras: StateFlow<List<CameraCapabilitiesInfo>> = _availableCameras.asStateFlow()
+
+    private val _restrictedOemAuxCount = MutableStateFlow(0)
+    val restrictedOemAuxCount: StateFlow<Int> = _restrictedOemAuxCount.asStateFlow()
 
     private val _capabilities = MutableStateFlow<CameraCapabilitiesInfo?>(null)
     val capabilities: StateFlow<CameraCapabilitiesInfo?> = _capabilities.asStateFlow()
@@ -113,6 +126,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     val autoSaveGallery: StateFlow<Boolean> = _autoSaveGallery.asStateFlow()
 
     val intervalometerState: StateFlow<IntervalometerState> = intervalometer.state
+    val calibrationState: StateFlow<CalibrationUiState> = calibrationEngine.state
     val livePointing: StateFlow<LivePointingState> = telemetryCollector.liveState
     val liveCameraFeedback: StateFlow<LiveCameraFeedback> = cameraController.liveFeedback
     val compassCalibration: StateFlow<CompassCalibration> = compassCalibrationStore.calibration
@@ -172,6 +186,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
 
     private var cachedCoverageGrid: SkyCoverageGrid? = null
     private var activeSessionJob: Job? = null
+    private var activeCalibrationJob: Job? = null
     private var lastSurfaceTexture: SurfaceTexture? = null
     private var initialSettingsCalibrated = false
     private var pendingSecurityRetry: (() -> Unit)? = null
@@ -186,24 +201,37 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun refreshCapabilities() {
-        val all = capabilityChecker.inspectAllBackRawCameras()
+        val all = capabilityChecker.inspectAllCameras()
         _availableCameras.value = all
+        _restrictedOemAuxCount.value = capabilityChecker.restrictedOemAuxCount
         val selected = _capabilities.value?.let { cur -> all.firstOrNull { it.cameraId == cur.cameraId } }
             ?: all.firstOrNull()
         _capabilities.value = selected
+        calibrationEngine.refreshActiveProfile(selected?.cameraId)
         if (selected != null && !initialSettingsCalibrated) {
             initialSettingsCalibrated = true
-            clampSettingsForCamera(selected)
+            val savedCal = calibrationProfileStore.loadProfile(selected.cameraId)
+            if (savedCal != null) {
+                applyCalibrationProfileInternal(selected, savedCal, updateCameraPreview = false)
+            } else {
+                clampSettingsForCamera(selected)
+            }
         }
         recomputeMatchingDarkAndDisk()
     }
 
     fun selectCamera(cameraId: String) {
-        if (intervalometerState.value.phase.isBusy) return
+        if (intervalometerState.value.phase.isBusy || calibrationState.value.phase.isRunning) return
         val chosen = _availableCameras.value.firstOrNull { it.cameraId == cameraId } ?: return
         if (_capabilities.value?.cameraId == chosen.cameraId) return
         _capabilities.value = chosen
-        clampSettingsForCamera(chosen)
+        calibrationEngine.refreshActiveProfile(chosen.cameraId)
+        val savedCal = calibrationProfileStore.loadProfile(chosen.cameraId)
+        if (savedCal != null) {
+            applyCalibrationProfileInternal(chosen, savedCal, updateCameraPreview = false)
+        } else {
+            clampSettingsForCamera(chosen)
+        }
         recomputeMatchingDarkAndDisk()
         val st = lastSurfaceTexture ?: return
         viewModelScope.launch {
@@ -266,7 +294,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         lastSurfaceTexture = null
         // Completes any pending RAW frame await with CameraClosedException so capture aborts cleanly
         // and preserves already-captured RAW frames on disk.
-        cameraController.close("Superfície do visor destruída")
+        cameraController.close("Superfície do visor destruída", clearSurfaceTexture = true)
     }
 
     fun toggleRedNightVision() {
@@ -343,7 +371,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         val maxIso = caps?.isoRange?.last ?: 6400
         val analogLimit = (caps?.maxAnalogIso ?: 1600).coerceIn(minIso, maxIso)
         val stops = CameraStops.buildExposureStops(
-            caps?.exposureRangeNs ?: (500_000L..30_000_000_000L),
+            caps?.effectiveExposureRangeNs ?: (500_000L..32_000_000_000L),
             allowExtended = _settings.value.allowExtendedExposure
         )
 
@@ -427,23 +455,51 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         recomputeMatchingDarkAndDisk()
     }
 
+    private fun resolveFusionMembers(caps: CameraCapabilitiesInfo): List<CameraCapabilitiesInfo> {
+        if (!caps.isMultiCameraFusion) return emptyList()
+        return caps.fusionMemberIds.mapNotNull { id ->
+            _availableCameras.value.firstOrNull { it.cameraId == id }
+        }
+    }
+
     private fun recomputeMatchingDarkAndDisk() {
         val caps = _capabilities.value ?: return
         val s = _settings.value
         val expNs = (s.exposureSeconds.toDouble() * 1_000_000_000.0).roundToLong()
-        _matchingMasterDark.value = darkLibraryManager.findMatchingMasterDark(
-            cameraId = caps.cameraId,
-            exposureNs = expNs,
-            iso = s.iso,
-            width = caps.rawSize.width,
-            height = caps.rawSize.height
-        )
-        _diskSpaceEstimate.value = DiskSpaceChecker.estimateForSession(
-            context = getApplication(),
-            frameCount = s.frameCount,
-            width = caps.rawSize.width,
-            height = caps.rawSize.height
-        )
+        if (caps.isMultiCameraFusion) {
+            val members = resolveFusionMembers(caps)
+            _matchingMasterDark.value = members.firstNotNullOfOrNull { m ->
+                darkLibraryManager.findMatchingMasterDark(
+                    cameraId = m.cameraId,
+                    exposureNs = expNs,
+                    iso = s.iso,
+                    width = m.rawSize.width,
+                    height = m.rawSize.height
+                )
+            }
+            val maxW = members.maxOfOrNull { it.rawSize.width } ?: caps.rawSize.width
+            val maxH = members.maxOfOrNull { it.rawSize.height } ?: caps.rawSize.height
+            _diskSpaceEstimate.value = DiskSpaceChecker.estimateForSession(
+                context = getApplication(),
+                frameCount = s.frameCount + members.size.coerceAtLeast(2) * 4,
+                width = maxW,
+                height = maxH
+            )
+        } else {
+            _matchingMasterDark.value = darkLibraryManager.findMatchingMasterDark(
+                cameraId = caps.cameraId,
+                exposureNs = expNs,
+                iso = s.iso,
+                width = caps.rawSize.width,
+                height = caps.rawSize.height
+            )
+            _diskSpaceEstimate.value = DiskSpaceChecker.estimateForSession(
+                context = getApplication(),
+                frameCount = s.frameCount,
+                width = caps.rawSize.width,
+                height = caps.rawSize.height
+            )
+        }
     }
 
     fun refreshDarkLibrary() {
@@ -461,18 +517,103 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    private fun applyCalibrationProfileInternal(
+        caps: CameraCapabilitiesInfo,
+        profile: CalibratedCameraProfile,
+        updateCameraPreview: Boolean
+    ) {
+        val maxExp = if (profile.allowExtendedExposure) {
+            maxOf(caps.maxExposureSeconds, profile.measuredHalMaxExposureSec, 10f)
+        } else {
+            caps.maxExposureSeconds
+        }
+        _settings.update { cur ->
+            cur.copy(
+                exposureSeconds = profile.exposureSeconds.coerceIn(caps.minExposureSeconds, maxExp),
+                iso = profile.iso.coerceIn(caps.isoRange.first, caps.isoRange.last),
+                focusDistance = profile.focusDistance.coerceIn(0f, caps.minFocusDistance.coerceAtLeast(0f)),
+                frameCount = profile.recommendedFrameCount.coerceIn(1, 200),
+                stretchMode = profile.recommendedStretchMode,
+                allowExtendedExposure = profile.allowExtendedExposure
+            )
+        }
+        if (updateCameraPreview) {
+            cameraController.updatePreview(_settings.value)
+        }
+        recomputeMatchingDarkAndDisk()
+    }
+
+    fun applySavedCalibrationProfile() {
+        if (intervalometerState.value.phase.isBusy || calibrationState.value.phase.isRunning) return
+        val caps = _capabilities.value ?: return
+        val profile = calibrationState.value.activeProfile
+            ?: calibrationProfileStore.loadProfile(caps.cameraId)
+            ?: return
+        applyCalibrationProfileInternal(caps, profile, updateCameraPreview = true)
+    }
+
+    fun startHardwareCalibration() {
+        val caps = _capabilities.value ?: return
+        if (!caps.isRawSupported) {
+            _cameraError.value = "Este dispositivo não suporta captura RAW_SENSOR."
+            return
+        }
+        if (activeSessionJob?.isActive == true || activeCalibrationJob?.isActive == true) return
+
+        activeCalibrationJob = viewModelScope.launch {
+            try {
+                _cameraError.value = null
+                val profile = if (caps.isMultiCameraFusion) {
+                    val members = resolveFusionMembers(caps)
+                    if (members.size < 2) {
+                        throw IllegalStateException("Lentes físicas insuficientes para calibrar a fusão multi-câmera.")
+                    }
+                    calibrationEngine.runMultiCameraClosedLoopCalibration(caps, members, _settings.value)
+                } else {
+                    calibrationEngine.runClosedLoopCalibration(caps, _settings.value)
+                }
+                applyCalibrationProfileInternal(caps, profile, updateCameraPreview = true)
+            } catch (e: Exception) {
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    _cameraError.value = e.message ?: "Erro na calibração por hardware"
+                }
+                lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
+            }
+        }
+    }
+
+    fun cancelHardwareCalibration() {
+        activeCalibrationJob?.cancel()
+        activeCalibrationJob = null
+    }
+
     fun startDarkCaptureSequence(darkFrameCount: Int = 9) {
         val caps = _capabilities.value ?: return
         if (!caps.isRawSupported) {
             _cameraError.value = "Este dispositivo não suporta captura RAW_SENSOR."
             return
         }
-        if (activeSessionJob?.isActive == true) return
+        if (activeSessionJob?.isActive == true || activeCalibrationJob?.isActive == true) return
 
         activeSessionJob = viewModelScope.launch {
             try {
                 _cameraError.value = null
-                intervalometer.runDarkSession(caps, _settings.value, darkFrameCount)
+                if (caps.isMultiCameraFusion) {
+                    val members = resolveFusionMembers(caps)
+                    if (members.size < 2) {
+                        throw IllegalStateException("Lentes físicas insuficientes para capturar Master Dark multi-câmera.")
+                    }
+                    try {
+                        for (m in members) {
+                            cameraController.switchCameraForSequence(m, _settings.value)
+                            intervalometer.runDarkSession(m, _settings.value, darkFrameCount)
+                        }
+                    } finally {
+                        runCatching { cameraController.switchCameraForSequence(caps, _settings.value) }
+                    }
+                } else {
+                    intervalometer.runDarkSession(caps, _settings.value, darkFrameCount)
+                }
                 refreshDarkLibrary()
                 lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
             } catch (e: Exception) {
@@ -493,12 +634,26 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
             _cameraError.value = "Este dispositivo não suporta captura RAW_SENSOR."
             return
         }
-        if (activeSessionJob?.isActive == true) return
+        if (activeSessionJob?.isActive == true || activeCalibrationJob?.isActive == true) return
 
         activeSessionJob = viewModelScope.launch {
             try {
                 _cameraError.value = null
-                val rawRecord = intervalometer.runSession(caps, _settings.value)
+                val rawRecord = if (caps.isMultiCameraFusion) {
+                    val members = resolveFusionMembers(caps)
+                    if (members.size < 2) {
+                        throw IllegalStateException("Modo Fusão Multi-Lente requer ao menos 2 lentes RAW disponíveis.")
+                    }
+                    intervalometer.runMultiCameraFusionSession(
+                        fusionCaps = caps,
+                        memberCameras = members,
+                        settings = _settings.value,
+                        fusionProfile = calibrationProfileStore.loadProfile(caps.cameraId),
+                        profileForCamera = { id -> calibrationProfileStore.loadProfile(id) }
+                    )
+                } else {
+                    intervalometer.runSession(caps, _settings.value)
+                }
                 // Only auto-publish to Gallery if the user explicitly enabled the toggle
                 val record = if (_autoSaveGallery.value) {
                     localExporter.publishToGallery(rawRecord).fold(

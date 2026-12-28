@@ -73,14 +73,27 @@ void computeMedianAndSigma(
 void renderNaturalFilmic(
     const cv::Mat& linearBgr32f,
     const cv::Mat& validMask,
+    float p02,
     float medL,
     float p99,
     cv::Mat& outBgr8
 ) {
-    // Gentle exposure lift only for moderately underexposed natural scenes (never boost pure dark sky)
+    // Anti-blowout exposure normalization:
+    // - Never boost veiled night skyglow into bright washed-out gray!
+    // - If a night/twilight scene was overexposed (high medL or p99), gently pull down exposure
+    //   and subtract dark veil floor before applying smooth filmic highlight roll-off.
+    const float veilFloor = (medL < 0.04f) ? std::clamp(p02 * 0.65f, 0.0f, 0.025f) : 0.0f;
+    const float adjMed = std::max(0.0f, medL - veilFloor);
     float gain = 1.0f;
-    if (medL > 0.035f && p99 > 0.05f && p99 < 0.72f) {
-        gain = std::min(2.0f, 0.72f / p99);
+    if (adjMed > 0.24f) {
+        gain = std::clamp(0.22f / adjMed, 0.28f, 1.0f);
+    } else if (adjMed > 0.015f && adjMed < 0.15f) {
+        // Gentle highlight-safe midtone lift when raw exposure was kept conservative to protect lamps
+        const float targetGain = 0.155f / adjMed;
+        const float highlightSafeGain = 0.94f / std::max(p99 - veilFloor, 0.20f);
+        gain = std::clamp(std::min(targetGain, highlightSafeGain), 1.0f, 2.35f);
+    } else if (p99 - veilFloor > 0.92f && adjMed > 0.12f) {
+        gain = 0.85f;
     }
 
     const bool hasMask = !validMask.empty() && validMask.rows == linearBgr32f.rows && validMask.cols == linearBgr32f.cols;
@@ -97,9 +110,9 @@ void renderNaturalFilmic(
                 continue;
             }
 
-            const float b = std::max(0.0f, srcRow[x][0] * gain);
-            const float g = std::max(0.0f, srcRow[x][1] * gain);
-            const float r = std::max(0.0f, srcRow[x][2] * gain);
+            const float b = std::max(0.0f, (srcRow[x][0] - veilFloor) * gain);
+            const float g = std::max(0.0f, (srcRow[x][1] - veilFloor) * gain);
+            const float r = std::max(0.0f, (srcRow[x][2] - veilFloor) * gain);
 
             const float I = 0.0722f * b + 0.7152f * g + 0.2126f * r;
             if (I <= 1e-7f) {
@@ -107,10 +120,10 @@ void renderNaturalFilmic(
                 continue;
             }
 
-            // C1-continuous highlight shoulder: exact linear up to 0.60, smooth roll-off to 1.0
-            const float Itm = (I <= 0.60f)
+            // Smooth ACES-inspired filmic shoulder: linear up to 0.45, gentle highlight roll-off
+            const float Itm = (I <= 0.45f)
                 ? I
-                : (0.60f + 0.40f * std::tanh((I - 0.60f) / 0.40f));
+                : (0.45f + 0.55f * std::tanh((I - 0.45f) / 0.55f));
             const float ratio = Itm / I;
 
             float rb = b * ratio;
@@ -143,25 +156,41 @@ void renderAstroLuptonAsinh(
     const int w = linearBgr32f.cols;
     const bool hasMask = !validMask.empty() && validMask.rows == h && validMask.cols == w;
 
-    // 1. Estimate smooth low-frequency sky-glow / light-pollution gradient at coarse resolution
-    //    so nebulae and Milky Way structures are preserved while broad gradients are neutralized.
+    // 1. Halo-free multi-scale sky-glow / light-pollution background estimator:
+    //    Clamp bright localized outliers (streetlights, Moon, bright stars/buildings) on the coarse
+    //    grid BEFORE morphological opening + Gaussian smoothing so urban light domes and twilight
+    //    pedestals are neutralized cleanly without creating dark ringing halos or blowing out clouds.
     const int longSide = std::max(h, w);
-    const double sScale = std::min(0.125, 64.0 / static_cast<double>(std::max(1, longSide)));
-    const int sw = std::max(12, static_cast<int>(std::round(w * sScale)));
-    const int sh = std::max(12, static_cast<int>(std::round(h * sScale)));
+    const double sScale = std::min(0.125, 72.0 / static_cast<double>(std::max(1, longSide)));
+    const int sw = std::max(16, static_cast<int>(std::round(w * sScale)));
+    const int sh = std::max(16, static_cast<int>(std::round(h * sScale)));
 
     cv::Mat small;
     cv::resize(linearBgr32f, small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-    const int ksize = std::max(5, ((std::min(sw, sh) / 4) | 1));
+    const int ksize = std::max(5, ((std::min(sw, sh) / 5) | 1));
     cv::Mat kern = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(ksize, ksize));
-    const double blurSigma = std::max(3.0, static_cast<double>(std::min(sw, sh)) * 0.18);
+    const double blurSigma = std::max(2.5, static_cast<double>(std::min(sw, sh)) * 0.14);
 
     std::vector<cv::Mat> chSmall(3);
     cv::split(small, chSmall);
     for (int c = 0; c < 3; ++c) {
+        std::vector<float> cVals;
+        cVals.reserve(static_cast<size_t>(sw) * sh);
+        for (int y = 0; y < sh; ++y) {
+            const float* rPtr = chSmall[c].ptr<float>(y);
+            for (int x = 0; x < sw; ++x) cVals.push_back(rPtr[x]);
+        }
+        const float cMed = sampleQuantile(cVals, 0.50f);
+        const float cP85 = sampleQuantile(cVals, 0.85f);
+        const float skyCap = cMed + std::max(2.2f * (cP85 - cMed), 0.04f);
+
+        cv::Mat clampedSmall;
+        cv::min(chSmall[c], skyCap, clampedSmall);
         cv::Mat opened;
-        cv::morphologyEx(chSmall[c], opened, cv::MORPH_OPEN, kern);
+        cv::morphologyEx(clampedSmall, opened, cv::MORPH_OPEN, kern);
         cv::GaussianBlur(opened, chSmall[c], cv::Size(0, 0), blurSigma);
+        // Subtract 96% of estimated skyglow dome so dark sky stays naturally anchored near obsidian black
+        chSmall[c] *= 0.96f;
     }
     cv::Mat bgSmall;
     cv::merge(chSmall, bgSmall);
@@ -183,14 +212,16 @@ void renderAstroLuptonAsinh(
         1e-6f
     );
 
-    // Anchor black point at median - 1.5*sigma per channel (additive neutralization keeps star colors true)
+    // Anchor black point at median - 1.1*sigma (SOFT) or median - 1.4*sigma (DEEP)
+    // so urban skyglow pedestal is completely removed and background sits at dark astro black (~6-11/255).
+    const float blackSigmaKeep = deepMode ? 1.4f : 1.0f;
     const float bp[3] = {
-        rMed[0] - 1.5f * rSig[0],
-        rMed[1] - 1.5f * rSig[1],
-        rMed[2] - 1.5f * rSig[2]
+        rMed[0] - blackSigmaKeep * rSig[0],
+        rMed[1] - blackSigmaKeep * rSig[1],
+        rMed[2] - blackSigmaKeep * rSig[2]
     };
 
-    // 3. Sample shifted luminance to find high-percentile highlight anchor (99.9%)
+    // 3. Sample shifted luminance percentiles to protect BOTH highlights AND broad clouds/foregrounds
     std::vector<float> lumSamples;
     lumSamples.reserve((h / 4 + 1) * (w / 4 + 1));
     for (int y = 0; y < h; y += 4) {
@@ -205,24 +236,40 @@ void renderAstroLuptonAsinh(
         }
     }
 
-    const float iHi = sampleQuantile(lumSamples, 0.999f);
+    const float iP90 = sampleQuantile(lumSamples, 0.90f);
+    const float iP98 = sampleQuantile(lumSamples, 0.98f);
+    const float iHi  = sampleQuantile(lumSamples, 0.9992f);
 
-    // 4. Noise-floor-capped Lupton (2004) Color-Preserving Asinh stretch (maps directly to display [0,1];
-    //    NO double sRGB gamma on top of asinh!).
-    //    Near background, d(out)/d(I) = (beta / asinh(beta)) / scale.
-    //    Capping slope * sigmaLum <= maxDispNoise guarantees dark / low-ISO shots NEVER explode into static!
-    const float beta = deepMode ? 32.0f : 16.0f;
+    // 4. Anti-blowout Lupton (2004) Color-Preserving Asinh stretch + Filmic highlight shoulder:
+    //    - Moderate beta (8.0 SOFT / 15.0 DEEP) avoids nuclear midtone explosion.
+    //    - Noise-floor cap prevents static amplification in dark single frames.
+    //    - Structure-floor cap (from iP90 & iP98) guarantees that even after stacking 100+ frames
+    //      (where random sigmaLum drops 10x!), residual clouds, horizon glow, or haze NEVER blow out!
+    const float beta = deepMode ? 15.0f : 8.0f;
     const float invAsinhBeta = 1.0f / std::asinh(beta);
     const float initSlopeFactor = beta * invAsinhBeta;
-    const float maxDispNoise = deepMode ? 0.032f : 0.020f;
-    const float minScaleFloor = deepMode ? 0.04f : 0.08f;
+    const float maxDispNoise = deepMode ? 0.028f : 0.018f;
+    const float minScaleFloor = deepMode ? 0.055f : 0.095f;
 
     const float noiseLimitedScale = (initSlopeFactor * sigmaLum) / maxDispNoise;
-    const float scale = std::max(std::max(iHi, minScaleFloor), noiseLimitedScale);
+    // Keep 90% of background/haze <= 0.065 (SOFT) / 0.095 (DEEP) and 98% <= 0.22 / 0.30 display brightness
+    const float targetP90Disp = deepMode ? 0.095f : 0.065f;
+    const float targetP98Disp = deepMode ? 0.30f : 0.22f;
+    const float p90Denom = std::max(1e-4f, std::sinh(targetP90Disp / invAsinhBeta));
+    const float p98Denom = std::max(1e-4f, std::sinh(targetP98Disp / invAsinhBeta));
+    const float structureLimitedScale = std::max(
+        (beta * iP90) / p90Denom,
+        (beta * iP98) / p98Denom
+    );
+
+    const float scale = std::max(
+        std::max(iHi * 1.12f, minScaleFloor),
+        std::max(noiseLimitedScale, structureLimitedScale)
+    );
     const float invScale = 1.0f / scale;
 
-    LOGI("Astro stretch (%s): sigmaLum=%.6f iHi=%.5f scale=%.5f (noiseCap=%.5f)",
-         deepMode ? "DEEP" : "SOFT", sigmaLum, iHi, scale, noiseLimitedScale);
+    LOGI("Astro stretch (%s): sigmaLum=%.6f iP90=%.5f iP98=%.5f iHi=%.5f scale=%.5f (noiseCap=%.5f structCap=%.5f)",
+         deepMode ? "DEEP" : "SOFT", sigmaLum, iP90, iP98, iHi, scale, noiseLimitedScale, structureLimitedScale);
 
     outBgr8.create(h, w, CV_8UC3);
     for (int y = 0; y < h; ++y) {
@@ -246,7 +293,11 @@ void renderAstroLuptonAsinh(
                 continue;
             }
 
-            const float iOut = std::asinh(beta * (I * invScale)) * invAsinhBeta;
+            const float iRaw = std::asinh(beta * (I * invScale)) * invAsinhBeta;
+            // Smooth highlight shoulder above 0.70 prevents harsh flat clipping on nebula cores & lights
+            const float iOut = (iRaw <= 0.70f)
+                ? iRaw
+                : (0.70f + 0.30f * std::tanh((iRaw - 0.70f) / 0.35f));
             const float ratio = iOut / I;
 
             float ob = sb * ratio;
@@ -256,10 +307,11 @@ void renderAstroLuptonAsinh(
             // Preserve hue while rolling saturated star cores cleanly to white
             const float maxC = std::max(or_, std::max(og, ob));
             if (maxC > 1.0f) {
+                const float blendWhite = std::clamp((maxC - 1.0f) * 0.35f, 0.0f, 0.85f);
                 const float invMax = 1.0f / maxC;
-                ob *= invMax;
-                og *= invMax;
-                or_ *= invMax;
+                ob = (ob * invMax) * (1.0f - blendWhite) + blendWhite;
+                og = (og * invMax) * (1.0f - blendWhite) + blendWhite;
+                or_ = (or_ * invMax) * (1.0f - blendWhite) + blendWhite;
             }
 
             dstRow[x][0] = static_cast<uint8_t>(std::clamp(ob * 255.0f + 0.5f, 0.0f, 255.0f));
@@ -341,17 +393,26 @@ bool exportAutoStretchPreviewJpeg(
         }
     }
 
-    const float medL = sampleQuantile(lumSamples, 0.5f);
-    const float p99 = sampleQuantile(lumSamples, 0.99f);
+    const float p02  = sampleQuantile(lumSamples, 0.02f);
+    const float p10  = sampleQuantile(lumSamples, 0.10f);
+    const float medL = sampleQuantile(lumSamples, 0.50f);
+    const float p90  = sampleQuantile(lumSamples, 0.90f);
+    const float p99  = sampleQuantile(lumSamples, 0.99f);
+    const float iqr80 = p90 - p10;
 
+    // Night skies (even with urban light pollution) have low median linear flux or narrow uniform sky
+    // domes; broad-contrast scenes (indoor/landscape/twilight with wide p10..p90 spread) use NATURAL
+    // so walls/foregrounds are not subtracted by the morphological skyglow background estimator.
     const bool useNatural = (stretchMode == static_cast<int>(StretchMode::NATURAL)) ||
                             (stretchMode == static_cast<int>(StretchMode::AUTO) &&
-                             (medL > 0.035f || p99 > 0.25f));
+                             (medL > 0.28f ||
+                              (medL > 0.042f && iqr80 > 0.105f && p90 > medL * 1.85f)));
 
     cv::Mat preview8;
     if (useNatural) {
-        LOGI("Rendering NATURAL filmic preview (mode=%d, medL=%.4f, p99=%.4f)", stretchMode, medL, p99);
-        renderNaturalFilmic(linearBgr32f, validMask, medL, p99, preview8);
+        LOGI("Rendering NATURAL filmic preview (mode=%d, medL=%.4f, iqr80=%.4f, p99=%.4f)",
+             stretchMode, medL, iqr80, p99);
+        renderNaturalFilmic(linearBgr32f, validMask, p02, medL, p99, preview8);
     } else {
         const bool deep = (stretchMode == static_cast<int>(StretchMode::ASTRO_DEEP));
         renderAstroLuptonAsinh(linearBgr32f, validMask, deep, preview8);

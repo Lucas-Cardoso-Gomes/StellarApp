@@ -1,6 +1,7 @@
 package com.astrostacker.data.model
 
 import android.util.Size
+import kotlinx.serialization.Serializable
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -40,6 +41,7 @@ data class CameraCapabilitiesInfo(
     val sensorOrientation: Int = 90,
     val postRawBoostRange: IntRange? = null,
     val supportsOisOff: Boolean = false,
+    val hasOisHardware: Boolean = false,
     val supportsHotPixelHighQuality: Boolean = false,
     val supportsHotPixelFast: Boolean = false,
     val supportsLensShadingMap: Boolean = false,
@@ -54,12 +56,111 @@ data class CameraCapabilitiesInfo(
     val pixelArrayWidth: Int = 0,
     val pixelArrayHeight: Int = 0,
     /** True when SENSOR_TIMESTAMP shares the SystemClock.elapsedRealtimeNanos() time base. */
-    val timestampRealtime: Boolean = false
+    val timestampRealtime: Boolean = false,
+    /** True when ISP/sensor hardware already applies Lens Shading Correction to RAW_SENSOR buffers. */
+    val lensShadingApplied: Boolean = false,
+    /** Optical hyperfocal distance in diopters (0 if fixed-focus or unreported). */
+    val hyperfocalDistance: Float = 0f,
+    /** True when LENS_FOCUS_DISTANCE diopters are APPROXIMATE/UNCALIBRATED (0.0f may overshoot infinity). */
+    val focusCalibrationApproximate: Boolean = true,
+    /** Raw SENSOR_MAX_ANALOG_SENSITIVITY reported by HAL before CMOS analog sanity clamping. */
+    val reportedMaxAnalogIso: Int = maxAnalogIso,
+    /** Vendor-specific extended max exposure (ns), e.g. com.lenovo.moto.sensor.info.exposureTimeRange. */
+    val vendorMaxExposureNs: Long = 0L,
+    /** True when Motorola/Qualcomm Pro-Mode AEC priority vendor tags (exp_pri / iso_pri) are available. */
+    val supportsMotoProExposure: Boolean = false,
+    /** AE exposure compensation index range and EV step for dark-adapted viewfinder framing. */
+    val aeCompensationRange: IntRange = 0..0,
+    val aeCompensationStepEv: Float = 0f,
+    /** Camera ID passed to CameraManager.openCamera() (equals logical ID when routing to a physical sub-camera). */
+    val openCameraId: String = cameraId,
+    /** Optional physical sub-camera ID routed via OutputConfiguration.setPhysicalCameraId() on Android 9+. */
+    val physicalCameraId: String? = null,
+    /** CameraCharacteristics.LENS_FACING_* (0 = FRONT, 1 = BACK, 2 = EXTERNAL). */
+    val lensFacing: Int = 1,
+    /** Hardware CMOS sensor chip name when reported by HAL (e.g. "OV50A", "OV32B40", "S5KJN1"). */
+    val sensorModelName: String = "",
+    /** True for monochrome / NIR auxiliary sensors (CFA = MONO / NIR). */
+    val isMonochrome: Boolean = false,
+    /** True when this camera ID is a LOGICAL_MULTI_CAMERA wrapper combining multiple physical sensors. */
+    val isLogicalMultiCamera: Boolean = false,
+    /** True when directly listed in CameraManager.cameraIdList or backed by an openable logical camera. */
+    val isDirectlyListed: Boolean = true,
+    /** True for the synthetic multi-camera wide-FOV + high-resolution-center fusion mode. */
+    val isMultiCameraFusion: Boolean = false,
+    /** Ordered physical camera IDs participating in fusion, from widest FOV to narrowest/sharpest FOV. */
+    val fusionMemberIds: List<String> = emptyList(),
+    /** Rectilinear width/height fraction of the narrowest HD lens inside the widest sensor frame. */
+    val fusionInnerWidthRatio: Float = 0f,
+    val fusionInnerHeightRatio: Float = 0f,
+    val fusionCustomLabel: String = "",
+    val fusionCustomSpecs: String = "",
+    val fusionCenterBadgeLabel: String = ""
 ) {
+    companion object {
+        const val MULTI_CAMERA_FUSION_ID = "multi_fov_fusion"
+    }
+
+    val characteristicsCameraId: String get() = physicalCameraId ?: openCameraId
+
     val isFullyCompatible: Boolean get() = isRawSupported && (hardwareLevelSupported || manualSensorSupported)
 
+    val nativeMaxExposureSeconds: Float get() = (exposureRangeNs.last / 1_000_000_000.0).toFloat()
+
+    val effectiveMaxExposureNs: Long
+        get() = if (supportsMotoProExposure && vendorMaxExposureNs > exposureRangeNs.last) {
+            minOf(vendorMaxExposureNs, 32_000_000_000L)
+        } else {
+            exposureRangeNs.last
+        }
+
+    val effectiveExposureRangeNs: LongRange
+        get() = exposureRangeNs.first..maxOf(exposureRangeNs.first, effectiveMaxExposureNs)
+
     val minExposureSeconds: Float get() = (exposureRangeNs.first / 1_000_000_000.0).toFloat()
-    val maxExposureSeconds: Float get() = (exposureRangeNs.last / 1_000_000_000.0).toFloat()
+    val maxExposureSeconds: Float get() = (effectiveMaxExposureNs / 1_000_000_000.0).toFloat()
+
+    /** Relative light-gathering power (etendue proxy: sensor area / N^2) for ranking astro cameras. */
+    val astroEtendueScore: Double
+        get() {
+            val area = sensorWidthMm.toDouble().coerceAtLeast(1.0) * sensorHeightMm.toDouble().coerceAtLeast(1.0)
+            val fNum = aperture.toDouble().coerceAtLeast(0.8)
+            return area / (fNum * fNum)
+        }
+
+    /** Human-readable lens label (e.g. "ID 0 • Traseira Principal 23mm f/1.8 OIS" or "ID 1 • Frontal 25mm f/2.4"). */
+    val lensLabel: String
+        get() {
+            if (isMultiCameraFusion && fusionCustomLabel.isNotBlank()) return fusionCustomLabel
+            val eq = focalLength35mm().roundToInt()
+            val role = when {
+                lensFacing == 0 -> "Frontal"
+                lensFacing == 2 -> "Externa"
+                isMonochrome -> "Traseira Mono/Aux"
+                isLogicalMultiCamera -> "Traseira Multi-Cam"
+                eq in 1..17 -> "Traseira Ultrawide"
+                eq in 18..38 -> "Traseira Principal"
+                else -> "Traseira Tele"
+            }
+            val ois = if (hasOisHardware) " OIS" else ""
+            return String.format(Locale.US, "ID %s • %s %dmm f/%.1f%s", cameraId, role, eq, aperture, ois)
+        }
+
+    /** Detailed specs subtitle for the camera picker card. */
+    val specsSummary: String
+        get() {
+            if (isMultiCameraFusion && fusionCustomSpecs.isNotBlank()) return fusionCustomSpecs
+            val resPart = if (isRawSupported && rawSize.width > 0 && rawSize.height > 0) {
+                val mp = (rawSize.width.toLong() * rawSize.height.toLong()) / 1_000_000.0
+                val rawKind = if (isMonochrome) "RAW Mono" else "RAW 16-bit"
+                String.format(Locale.US, "%.1f MP %s (%d×%d)", mp, rawKind, rawSize.width, rawSize.height)
+            } else {
+                String.format(Locale.US, "Somente Visor (%d×%d • sem RAW)", previewSize.width, previewSize.height)
+            }
+            val chipPart = if (sensorModelName.isNotBlank()) " • $sensorModelName" else ""
+            val expPart = " • máx ${CameraStops.formatExposure(maxExposureSeconds)}"
+            return resPart + chipPart + expPart
+        }
 
     /** Physical pixel pitch in micrometres (sensor width / pixel array width). */
     val pixelPitchUm: Double
@@ -89,6 +190,15 @@ data class CaptureSettings(
 ) {
     val totalEstimatedSeconds: Float
         get() = countdownSeconds + (exposureSeconds * frameCount)
+
+    fun totalEstimatedSecondsFor(caps: CameraCapabilitiesInfo?): Float {
+        return if (caps?.isMultiCameraFusion == true) {
+            val lensCount = caps.fusionMemberIds.size.coerceAtLeast(2)
+            countdownSeconds + lensCount * (exposureSeconds * frameCount + 1.2f)
+        } else {
+            totalEstimatedSeconds
+        }
+    }
 }
 
 data class LiveCameraFeedback(
@@ -96,7 +206,97 @@ data class LiveCameraFeedback(
     val actualIso: Int = 0,
     val actualFocusDistance: Float = 0f,
     val hasDynamicBlackLevel: Boolean = false,
-    val hasLensShadingMap: Boolean = false
+    val hasLensShadingMap: Boolean = false,
+    val lensShadingInHardware: Boolean = false
+)
+
+/**
+ * Hardware-accelerated (NPU / NNAPI + OpenCL GPU + SIMD) radiometric & spatial analysis
+ * of a single 16-bit RAW calibration test frame.
+ */
+data class RawCalibrationMetrics(
+    val blackFloorAdu: Float = 0f,
+    val whiteCeilingAdu: Float = 0f,
+    val effectiveWhiteLevel: Float = 1023f,
+    val skyMedianLinear: Float = 0f,
+    val skyP90Linear: Float = 0f,
+    val frameP999Linear: Float = 0f,
+    val skyNoiseSigmaLinear: Float = 0f,
+    val totalSaturatedPct: Float = 0f,
+    val skySaturatedPct: Float = 0f,
+    val headroomStops: Float = 0f,
+    val starCount: Int = 0,
+    val medianFwhmPx: Float = 0f,
+    val sharpnessEnergy: Float = 0f,
+    val npuSkyScore: Float = 0f,
+    val npuHighlightScore: Float = 0f,
+    val npuSharpnessScore: Float = 0f,
+    val npuHorizonGlare: Float = 0f,
+    val npuRecommendedEvShift: Float = 0f,
+    val npuOverallScore: Float = 0f,
+    val inferenceTimeMs: Float = 0f,
+    val acceleratorUsed: String = ""
+)
+
+data class CalibrationStepEntry(
+    val stepNumber: Int,
+    val stageLabel: String,
+    val testedExposureSec: Float,
+    val actualExposureSec: Float,
+    val testedIso: Int,
+    val testedFocusDiopters: Float,
+    val verdict: String,
+    val isGood: Boolean,
+    val detail: String,
+    val score: Float
+)
+
+@Serializable
+data class CalibratedCameraProfile(
+    val cameraId: String,
+    val lensLabel: String = "",
+    val exposureSeconds: Float,
+    val iso: Int,
+    val focusDistance: Float,
+    val recommendedFrameCount: Int,
+    val recommendedStretchModeCode: Int = StretchMode.ASTRO_SOFT.nativeCode,
+    val allowExtendedExposure: Boolean = false,
+    val measuredHalMaxExposureSec: Float = 0f,
+    val effectiveWhiteLevel: Float = 1023f,
+    val skyMedianLinear: Float = 0f,
+    val skySaturatedPct: Float = 0f,
+    val starCount: Int = 0,
+    val fwhmPx: Float = 0f,
+    val npuOverallScore: Float = 0f,
+    val acceleratorName: String = "",
+    val calibratedAtUtc: String = "",
+    val summaryNote: String = ""
+) {
+    val recommendedStretchMode: StretchMode
+        get() = StretchMode.fromCode(recommendedStretchModeCode)
+}
+
+enum class CalibrationPhase {
+    IDLE,
+    PROBING_HAL,
+    BRACKETING_EXPOSURE,
+    TUNING_FOCUS,
+    VALIDATING,
+    COMPLETED,
+    ERROR;
+
+    val isRunning: Boolean
+        get() = this == PROBING_HAL || this == BRACKETING_EXPOSURE || this == TUNING_FOCUS || this == VALIDATING
+}
+
+data class CalibrationUiState(
+    val phase: CalibrationPhase = CalibrationPhase.IDLE,
+    val progress: Float = 0f,
+    val acceleratorInfo: String = "",
+    val currentAction: String = "",
+    val stepsLog: List<CalibrationStepEntry> = emptyList(),
+    val activeProfile: CalibratedCameraProfile? = null,
+    val errorMessage: String? = null
 )
 
 enum class IntervalometerPhase {
@@ -278,9 +478,9 @@ data class ConnectionTestResult(
 
 object CameraStops {
     private val STANDARD_EXPOSURES_SEC = listOf(
-        1f / 2000f, 1f / 1000f, 1f / 500f, 1f / 250f, 1f / 125f, 1f / 60f,
-        1f / 30f, 1f / 15f, 1f / 8f, 1f / 4f, 0.5f,
-        1f, 2f, 3f, 4f, 6f, 8f, 10f, 12f, 15f, 20f, 25f, 30f
+        1f / 4000f, 1f / 2000f, 1f / 1000f, 1f / 500f, 1f / 250f, 1f / 125f, 1f / 60f,
+        1f / 30f, 1f / 15f, 1f / 8f, 1f / 4f, 1f / 3f, 0.5f, 0.8f,
+        1f, 1.5f, 2f, 3f, 4f, 5f, 6f, 8f, 10f, 12f, 15f, 20f, 25f, 30f, 32f
     )
 
     private val STANDARD_ISOS = listOf(
@@ -290,8 +490,8 @@ object CameraStops {
     )
 
     fun buildExposureStops(rangeNs: LongRange, allowExtended: Boolean = false): List<Float> {
-        val minSec = (rangeNs.first / 1_000_000_000.0).toFloat().coerceAtLeast(1f / 4000f)
-        val rawMaxSec = (rangeNs.last / 1_000_000_000.0).toFloat().coerceAtMost(30f).coerceAtLeast(minSec)
+        val minSec = (rangeNs.first / 1_000_000_000.0).toFloat().coerceAtLeast(1f / 8000f)
+        val rawMaxSec = (rangeNs.last / 1_000_000_000.0).toFloat().coerceAtMost(32f).coerceAtLeast(minSec)
         val maxSec = if (allowExtended) maxOf(rawMaxSec, 10f) else rawMaxSec
         val filtered = STANDARD_EXPOSURES_SEC.filter { it >= minSec * 0.99f && it <= maxSec * 1.01f }.toMutableList()
         if (filtered.isEmpty() || abs(filtered.first() - minSec) / minSec > 0.15f) {
