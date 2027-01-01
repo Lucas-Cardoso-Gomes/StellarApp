@@ -470,17 +470,21 @@ cv::Mat loadAndDemosaicRaw16(
     //   1: GRBG -> COLOR_BayerGB2BGR_EA
     //   2: GBRG -> COLOR_BayerGR2BGR_EA
     //   3: BGGR -> COLOR_BayerRG2BGR_EA
-    int bayerCode = cv::COLOR_BayerBG2BGR_EA;
-    switch (cfaPattern) {
-        case 0: bayerCode = cv::COLOR_BayerBG2BGR_EA; break;
-        case 1: bayerCode = cv::COLOR_BayerGB2BGR_EA; break;
-        case 2: bayerCode = cv::COLOR_BayerGR2BGR_EA; break;
-        case 3: bayerCode = cv::COLOR_BayerRG2BGR_EA; break;
-        default: bayerCode = cv::COLOR_BayerBG2BGR_EA; break;
-    }
-
     cv::Mat bgr16;
-    cv::cvtColor(raw16, bgr16, bayerCode);
+    if (cfaPattern == 5) {
+        // Safety fallback for monochrome sensor buffers
+        cv::cvtColor(raw16, bgr16, cv::COLOR_GRAY2BGR);
+    } else {
+        int bayerCode = cv::COLOR_BayerBG2BGR_EA;
+        switch (cfaPattern) {
+            case 0: bayerCode = cv::COLOR_BayerBG2BGR_EA; break;
+            case 1: bayerCode = cv::COLOR_BayerGB2BGR_EA; break;
+            case 2: bayerCode = cv::COLOR_BayerGR2BGR_EA; break;
+            case 3: bayerCode = cv::COLOR_BayerRG2BGR_EA; break;
+            default: bayerCode = cv::COLOR_BayerBG2BGR_EA; break;
+        }
+        cv::cvtColor(raw16, bgr16, bayerCode);
+    }
     raw16.release();
 
     cv::Mat linearBgr32f;
@@ -522,15 +526,43 @@ void finalizeLinearColorSpace(
             const float camG = std::max(0.0f, (row[x][1] - kRawPedestal) * invRange);
             const float camR = std::max(0.0f, (row[x][2] - kRawPedestal) * invRange);
 
-            // 2. Highlight-safe White Balance (min gain = 1.0 -> clamping at 1.0 keeps saturated stars pure white)
-            const float rWb = std::min(camR * wbR, 1.0f);
-            const float gWb = std::min(camG * wbG, 1.0f);
-            const float bWb = std::min(camB * wbB, 1.0f);
+            const float maxSensorC = std::max(camR, std::max(camG, camB));
+            if (maxSensorC >= 0.985f) {
+                // True sensor full-well saturation (e.g. bright star core): roll cleanly to neutral white
+                // instead of magenta/colored clipping artifacts.
+                const float rWb = std::min(camR * wbR, 1.0f);
+                const float gWb = std::min(camG * wbG, 1.0f);
+                const float bWb = std::min(camB * wbB, 1.0f);
+                float linR = m00 * rWb + m01 * gWb + m02 * bWb;
+                float linG = m10 * rWb + m11 * gWb + m12 * bWb;
+                float linB = m20 * rWb + m21 * gWb + m22 * bWb;
+                const float tSat = std::clamp((maxSensorC - 0.985f) / 0.015f, 0.0f, 1.0f);
+                linR = linR * (1.0f - tSat) + tSat;
+                linG = linG * (1.0f - tSat) + tSat;
+                linB = linB * (1.0f - tSat) + tSat;
+                row[x][0] = std::clamp(linB, 0.0f, 1.0f);
+                row[x][1] = std::clamp(linG, 0.0f, 1.0f);
+                row[x][2] = std::clamp(linR, 0.0f, 1.0f);
+                continue;
+            }
 
-            // 3. Camera RGB -> Linear sRGB via 3x3 DNG color calibration matrix
-            const float linR = m00 * rWb + m01 * gWb + m02 * bWb;
-            const float linG = m10 * rWb + m11 * gWb + m12 * bWb;
-            const float linB = m20 * rWb + m21 * gWb + m22 * bWb;
+            // 2. Unsaturated linear light: preserve exact chromaticity through WB + 3x3 DNG matrix,
+            //    then hue-preserving soft highlight normalization if any sRGB channel exceeds 1.0.
+            const float rWb = camR * wbR;
+            const float gWb = camG * wbG;
+            const float bWb = camB * wbB;
+
+            float linR = std::max(0.0f, m00 * rWb + m01 * gWb + m02 * bWb);
+            float linG = std::max(0.0f, m10 * rWb + m11 * gWb + m12 * bWb);
+            float linB = std::max(0.0f, m20 * rWb + m21 * gWb + m22 * bWb);
+
+            const float maxLin = std::max(linR, std::max(linG, linB));
+            if (maxLin > 1.0f) {
+                const float invMax = 1.0f / maxLin;
+                linR *= invMax;
+                linG *= invMax;
+                linB *= invMax;
+            }
 
             row[x][0] = std::clamp(linB, 0.0f, 1.0f);
             row[x][1] = std::clamp(linG, 0.0f, 1.0f);

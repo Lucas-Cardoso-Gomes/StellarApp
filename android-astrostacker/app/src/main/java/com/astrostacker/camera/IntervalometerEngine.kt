@@ -5,6 +5,7 @@ import android.os.Build
 import android.util.Log
 import com.astrostacker.BuildConfig
 import com.astrostacker.data.model.AstroTelemetryPayload
+import com.astrostacker.data.model.CalibratedCameraProfile
 import com.astrostacker.data.model.CameraCapabilitiesInfo
 import com.astrostacker.data.model.CameraStops
 import com.astrostacker.data.model.CaptureSessionRecord
@@ -38,6 +39,8 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 class IntervalometerEngine(
@@ -135,53 +138,112 @@ class IntervalometerEngine(
             telemetryCollector.beginCaptureAveraging()
             var averagingFinished = false
 
-            // 3. Capture sequential calibrated RAW frames (tolerant to single-frame failures)
+            // 3. Capture sequential calibrated RAW frames (pipelined sliding window so multi-second
+            // exposures run back-to-back at 1x T without 2-frame CMOS VTS blanking bubbles!)
+            var effectiveSettings = settings
             try {
-                for (idx in 0 until settings.frameCount) {
-                    val remainingFrames = settings.frameCount - idx
-                    _state.value = IntervalometerState(
-                        phase = IntervalometerPhase.CAPTURING,
-                        currentFrame = idx + 1,
-                        totalFrames = settings.frameCount,
-                        goodFrames = capturedFrames.size,
-                        failedFrames = failedFrames,
-                        estimatedRemainingSec = remainingFrames * settings.exposureSeconds,
-                        statusDetail = "Capturando RAW ${idx + 1}/${settings.frameCount} ($expLabel @ ISO ${settings.iso})",
-                        warning = lastFrameWarning
-                    )
+                if (settings.frameCount <= 1 || settings.allowExtendedExposure) {
+                    for (idx in 0 until settings.frameCount) {
+                        val remainingFrames = settings.frameCount - idx
+                        val curExpLabel = CameraStops.formatExposure(effectiveSettings.exposureSeconds)
+                        _state.value = IntervalometerState(
+                            phase = IntervalometerPhase.CAPTURING,
+                            currentFrame = idx + 1,
+                            totalFrames = settings.frameCount,
+                            goodFrames = capturedFrames.size,
+                            failedFrames = failedFrames,
+                            estimatedRemainingSec = remainingFrames * effectiveSettings.exposureSeconds,
+                            statusDetail = "Capturando RAW ${idx + 1}/${settings.frameCount} ($curExpLabel @ ISO ${effectiveSettings.iso})",
+                            warning = lastFrameWarning
+                        )
 
-                    if (idx == sampleWindowStart && idx > 0) {
-                        telemetryCollector.beginCaptureAveraging()
-                    }
-
-                    val frameFile = File(rawDir, "frame_${idx.toString().padStart(4, '0')}.raw16")
-                    try {
-                        val captureRes = cameraController.captureSingleRawFrame(frameFile, settings)
-                        capturedFrames.add(captureRes)
-                        capturedAnyFrames = true
-                        consecutiveFailures = 0
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (closed: CameraClosedException) {
-                        Log.w(TAG, "Camera closed mid-capture at frame ${idx + 1}: ${closed.message}")
-                        runCatching { if (frameFile.exists() && frameFile.length() == 0L) frameFile.delete() }
-                        cameraClosedMidCapture = true
-                        break
-                    } catch (frameErr: Exception) {
-                        failedFrames++
-                        consecutiveFailures++
-                        Log.w(TAG, "Frame ${idx + 1} failed (${frameErr.message}), skipping and continuing", frameErr)
-                        runCatching { if (frameFile.exists()) frameFile.delete() }
-                        lastFrameWarning = "Frame ${idx + 1} falhou (${frameErr.message ?: "timeout"}) — continuando ($failedFrames falha(s))."
-                        if (consecutiveFailures >= MAX_CONSECUTIVE_FRAME_FAILURES) {
-                            Log.e(TAG, "Aborting capture loop after $consecutiveFailures consecutive failures")
-                            break
+                        if (idx == sampleWindowStart && idx > 0) {
+                            telemetryCollector.beginCaptureAveraging()
                         }
-                        continue
-                    }
 
-                    if (idx == sampleWindowEnd) {
+                        val frameFile = File(rawDir, "frame_${idx.toString().padStart(4, '0')}.raw16")
+                        try {
+                            val captureRes = try {
+                                cameraController.captureSingleRawFrame(frameFile, effectiveSettings)
+                            } catch (extErr: IllegalStateException) {
+                                if (effectiveSettings.allowExtendedExposure &&
+                                    effectiveSettings.exposureSeconds > caps.maxExposureSeconds * 1.02f
+                                ) {
+                                    effectiveSettings = effectiveSettings.copy(
+                                        allowExtendedExposure = false,
+                                        exposureSeconds = caps.maxExposureSeconds
+                                    )
+                                    lastFrameWarning = "HAL rejeitou exposição estendida — ajustado automaticamente para ${CameraStops.formatExposure(caps.maxExposureSeconds)}."
+                                    delay(120L)
+                                    cameraController.captureSingleRawFrame(frameFile, effectiveSettings)
+                                } else {
+                                    throw extErr
+                                }
+                            }
+                            capturedFrames.add(captureRes)
+                            capturedAnyFrames = true
+                            consecutiveFailures = 0
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (closed: CameraClosedException) {
+                            Log.w(TAG, "Camera closed mid-capture at frame ${idx + 1}: ${closed.message}")
+                            runCatching { if (frameFile.exists() && frameFile.length() == 0L) frameFile.delete() }
+                            cameraClosedMidCapture = true
+                            break
+                        } catch (frameErr: Exception) {
+                            failedFrames++
+                            consecutiveFailures++
+                            Log.w(TAG, "Frame ${idx + 1} failed (${frameErr.message}), skipping and continuing", frameErr)
+                            runCatching { if (frameFile.exists()) frameFile.delete() }
+                            lastFrameWarning = "Frame ${idx + 1} falhou (${frameErr.message ?: "timeout"}) — continuando ($failedFrames falha(s))."
+                            if (consecutiveFailures >= MAX_CONSECUTIVE_FRAME_FAILURES) {
+                                Log.e(TAG, "Aborting capture loop after $consecutiveFailures consecutive failures")
+                                break
+                            }
+                            continue
+                        }
+
+                        if (idx == sampleWindowEnd) {
+                            averagingFinished = true
+                        }
+                    }
+                } else {
+                    val curExpLabel = CameraStops.formatExposure(effectiveSettings.exposureSeconds)
+                    try {
+                        val (seqCaptured, seqFailed) = cameraController.captureRawSequence(
+                            totalFrames = settings.frameCount,
+                            settings = effectiveSettings,
+                            maxConsecutiveFailures = MAX_CONSECUTIVE_FRAME_FAILURES,
+                            fileForIndex = { idx ->
+                                File(rawDir, "frame_${idx.toString().padStart(4, '0')}.raw16")
+                            },
+                            onProgress = { curOneBased, goodSoFar, failedSoFar, warn ->
+                                if (curOneBased - 1 == sampleWindowStart && sampleWindowStart > 0) {
+                                    telemetryCollector.beginCaptureAveraging()
+                                }
+                                if (goodSoFar > 0) capturedAnyFrames = true
+                                if (warn != null) lastFrameWarning = warn
+                                val remaining = (settings.frameCount - (curOneBased - 1)).coerceAtLeast(1)
+                                _state.value = IntervalometerState(
+                                    phase = IntervalometerPhase.CAPTURING,
+                                    currentFrame = curOneBased,
+                                    totalFrames = settings.frameCount,
+                                    goodFrames = goodSoFar,
+                                    failedFrames = failedSoFar,
+                                    estimatedRemainingSec = remaining * effectiveSettings.exposureSeconds,
+                                    statusDetail = "Capturando RAW $curOneBased/${settings.frameCount} ($curExpLabel @ ISO ${effectiveSettings.iso})",
+                                    warning = lastFrameWarning
+                                )
+                            }
+                        )
+                        capturedFrames.addAll(seqCaptured)
+                        failedFrames = seqFailed
+                        if (seqCaptured.isNotEmpty()) capturedAnyFrames = true
                         averagingFinished = true
+                    } catch (closed: CameraClosedException) {
+                        Log.w(TAG, "Camera closed mid-pipelined-capture: ${closed.message}")
+                        cameraClosedMidCapture = true
+                        capturedAnyFrames = (rawDir.listFiles()?.isNotEmpty() == true)
                     }
                 }
             } finally {
@@ -518,6 +580,616 @@ class IntervalometerEngine(
     }
 
     /**
+     * Automated Multi-Camera Wide-FOV + High-Resolution-Center Fusion Session:
+     *   1. Sequentially activates each physical Back RGB RAW sensor (ordered widest FOV -> narrowest FOV,
+     *      e.g. 14mm Ultrawide -> 23mm Main [+ Telephoto]).
+     *   2. Applies each sensor's NPU-calibrated profile (or aperture-matched exposure/ISO so faster
+     *      lenses like f/1.8 never clip highlights that f/2.2 preserved) and captures `frameCount` RAW16s.
+     *   3. Calibrates, aligns, and stacks each lens independently with its own CFA, black/white levels,
+     *      D65 color matrix, and Master Dark into a 16-bit linear TIFF layer.
+     *   4. Runs native C++ multi-scale registration (Star Triangle RANSAC -> AKAZE -> sub-pixel ECC),
+     *      linear radiometric matching, and raised-cosine feather fusion into a single super-resolved
+     *      16-bit linear `stacked_linear.tiff` + `preview_stretched.jpg`.
+     *   5. Restores the wide framing viewfinder camera automatically.
+     */
+    suspend fun runMultiCameraFusionSession(
+        fusionCaps: CameraCapabilitiesInfo,
+        memberCameras: List<CameraCapabilitiesInfo>,
+        settings: CaptureSettings,
+        fusionProfile: CalibratedCameraProfile? = null,
+        profileForCamera: (String) -> CalibratedCameraProfile? = { null }
+    ): CaptureSessionRecord {
+        require(memberCameras.size >= 2) { "Modo Fusão Multi-Lente requer pelo menos 2 câmeras RAW." }
+        val orderedMembers = memberCameras.sortedBy { it.focalLength35mm() }
+        val widest = orderedMembers.first()
+        val maxW = orderedMembers.maxOf { it.rawSize.width }
+        val maxH = orderedMembers.maxOf { it.rawSize.height }
+
+        val diskEst = DiskSpaceChecker.estimateForSession(
+            context = context,
+            frameCount = settings.frameCount + orderedMembers.size * 4,
+            width = maxW,
+            height = maxH
+        )
+        if (!diskEst.hasEnoughToStart) {
+            val msg = diskEst.warningMessage ?: "Espaço insuficiente em disco para iniciar a fusão multi-câmera."
+            _state.value = IntervalometerState(
+                phase = IntervalometerPhase.ERROR,
+                statusDetail = msg,
+                warning = msg
+            )
+            throw IllegalStateException(msg)
+        }
+
+        val captureId = UUID.randomUUID().toString()
+        val sessionsRoot = File(context.filesDir, "sessions").apply { mkdirs() }
+        val sessionDir = File(sessionsRoot, captureId).apply { mkdirs() }
+        val rawDir = File(sessionDir, "raw").apply { mkdirs() }
+        val workDir = File(sessionDir, "work").apply { mkdirs() }
+
+        val totalPlannedFrames = settings.frameCount * orderedMembers.size
+        var capturedAnyFrames = false
+
+        data class PreparedLayer(
+            val tiffPath: String,
+            val focalMm: Float,
+            val sensorWidthMm: Float,
+            val sensorHeightMm: Float,
+            val sensorOrientation: Int,
+            val alignedCount: Int,
+            val skippedCount: Int,
+            val starCount: Int,
+            val fwhmPx: Double?,
+            val darkSubtracted: Boolean,
+            val integrationSec: Double,
+            val centralExpSec: Double,
+            val centralIso: Int
+        )
+
+        try {
+            // 1. Tripod stabilization countdown
+            for (sec in settings.countdownSeconds downTo 1) {
+                _state.value = IntervalometerState(
+                    phase = IntervalometerPhase.COUNTDOWN,
+                    countdownRemainingSec = sec,
+                    totalFrames = totalPlannedFrames,
+                    estimatedRemainingSec = sec + (settings.totalEstimatedSecondsFor(fusionCaps) - settings.countdownSeconds),
+                    statusDetail = "Estabilizando para fusão ${orderedMembers.size} lentes... ${sec}s",
+                    warning = diskEst.warningMessage
+                )
+                delay(1000L)
+            }
+
+            // 2. Refresh GPS fix & start pointing averaging
+            if (!telemetryCollector.liveState.value.hasGpsFix) {
+                _state.value = IntervalometerState(
+                    phase = IntervalometerPhase.WAITING_GPS,
+                    totalFrames = totalPlannedFrames,
+                    estimatedRemainingSec = settings.totalEstimatedSecondsFor(fusionCaps) - settings.countdownSeconds,
+                    statusDetail = "Aguardando GPS...",
+                    warning = diskEst.warningMessage
+                )
+                telemetryCollector.refreshLocation(timeoutMs = 3000L)
+            } else {
+                telemetryCollector.refreshLocation(timeoutMs = 1200L)
+            }
+            telemetryCollector.beginCaptureAveraging()
+
+            val useSavedPerLensProfiles = fusionProfile != null &&
+                abs(settings.exposureSeconds - fusionProfile.exposureSeconds) <= maxOf(0.02f, fusionProfile.exposureSeconds * 0.08f) &&
+                abs(settings.iso - fusionProfile.iso) <= maxOf(15, (fusionProfile.iso * 0.08f).roundToInt())
+
+            val preparedLayers = mutableListOf<PreparedLayer>()
+            var totalGoodFrames = 0
+            var totalFailedFrames = 0
+            var firstExposureStartMs = 0L
+            var lastExposureEndMs = 0L
+            var lastWarning: String? = diskEst.warningMessage
+
+            for ((stageIdx, memberCam) in orderedMembers.withIndex()) {
+                val eqMm = memberCam.focalLength35mm().roundToInt()
+                val savedMemberProf = profileForCamera(memberCam.cameraId)
+
+                val memberSettings: CaptureSettings = if (useSavedPerLensProfiles && savedMemberProf != null) {
+                    val userOverrodeFocus = abs(settings.focusDistance - fusionProfile!!.focusDistance) > 0.05f
+                    val focus = if (memberCam.minFocusDistance <= 0.01f) {
+                        0f
+                    } else if (userOverrodeFocus) {
+                        settings.focusDistance.coerceIn(0f, memberCam.minFocusDistance)
+                    } else {
+                        savedMemberProf.focusDistance.coerceIn(0f, memberCam.minFocusDistance)
+                    }
+                    settings.copy(
+                        exposureSeconds = savedMemberProf.exposureSeconds.coerceIn(
+                            memberCam.minExposureSeconds,
+                            memberCam.maxExposureSeconds
+                        ),
+                        iso = savedMemberProf.iso.coerceIn(memberCam.isoRange.first, memberCam.isoRange.last),
+                        focusDistance = focus,
+                        allowExtendedExposure = savedMemberProf.allowExtendedExposure
+                    )
+                } else {
+                    // Match focal-plane ADC saturation across different f-numbers (E ~ 1 / N^2)
+                    // so a faster center lens (e.g. f/1.8 vs f/2.2) keeps identical highlight headroom!
+                    val apertureRatioSq = (
+                        (memberCam.aperture / widest.aperture.coerceAtLeast(0.7f)).let { it * it }
+                        ).coerceIn(0.25f, 4.0f)
+                    val desiredExpIso = settings.exposureSeconds * settings.iso * apertureRatioSq
+                    val clampedBaseExp = settings.exposureSeconds.coerceIn(
+                        memberCam.minExposureSeconds,
+                        memberCam.maxExposureSeconds
+                    )
+                    val idealIso = (desiredExpIso / clampedBaseExp.coerceAtLeast(1e-5f)).roundToInt()
+                    val (matchedExp, matchedIso) = if (idealIso >= memberCam.isoRange.first) {
+                        clampedBaseExp to idealIso.coerceIn(memberCam.isoRange.first, memberCam.isoRange.last)
+                    } else {
+                        val floorIso = memberCam.isoRange.first
+                        val trimmedExp = (desiredExpIso / floorIso.toFloat()).coerceIn(
+                            memberCam.minExposureSeconds,
+                            memberCam.maxExposureSeconds
+                        )
+                        trimmedExp to floorIso
+                    }
+                    val focus = if (memberCam.minFocusDistance <= 0.01f) {
+                        0f
+                    } else {
+                        settings.focusDistance.coerceIn(0f, memberCam.minFocusDistance)
+                    }
+                    settings.copy(
+                        exposureSeconds = matchedExp,
+                        iso = matchedIso,
+                        focusDistance = focus
+                    )
+                }
+
+                // Switch physical sensor on the active viewfinder SurfaceTexture
+                _state.value = IntervalometerState(
+                    phase = IntervalometerPhase.CAPTURING,
+                    currentFrame = stageIdx * settings.frameCount,
+                    totalFrames = totalPlannedFrames,
+                    goodFrames = totalGoodFrames,
+                    failedFrames = totalFailedFrames,
+                    estimatedRemainingSec = (orderedMembers.size - stageIdx) *
+                        (settings.frameCount * memberSettings.exposureSeconds + 1.0f),
+                    statusDetail = String.format(
+                        Locale.US,
+                        "Ativando lente %d/%d (%dmm f/%.1f)...",
+                        stageIdx + 1,
+                        orderedMembers.size,
+                        eqMm,
+                        memberCam.aperture
+                    ),
+                    warning = lastWarning
+                )
+                cameraController.switchCameraForSequence(memberCam, memberSettings)
+                cameraController.pausePreviewForCapture()
+                delay(120L)
+
+                val camRawDir = File(rawDir, "cam_$stageIdx").apply { mkdirs() }
+                val stageCaptured = mutableListOf<RawFrameCaptureResult>()
+                var stageFailed = 0
+                val expLabel = CameraStops.formatExposure(memberSettings.exposureSeconds)
+
+                try {
+                    if (settings.frameCount <= 1) {
+                        _state.value = IntervalometerState(
+                            phase = IntervalometerPhase.CAPTURING,
+                            currentFrame = stageIdx * settings.frameCount + 1,
+                            totalFrames = totalPlannedFrames,
+                            goodFrames = totalGoodFrames,
+                            failedFrames = totalFailedFrames,
+                            estimatedRemainingSec = (orderedMembers.size - stageIdx) * memberSettings.exposureSeconds,
+                            statusDetail = "Lente ${stageIdx + 1}/${orderedMembers.size} (${eqMm}mm): RAW 1/1 ($expLabel @ ISO ${memberSettings.iso})",
+                            warning = lastWarning
+                        )
+                        val singleFile = File(camRawDir, "frame_0000.raw16")
+                        val res = cameraController.captureSingleRawFrame(singleFile, memberSettings)
+                        stageCaptured.add(res)
+                        capturedAnyFrames = true
+                    } else {
+                        val (seqCaptured, seqFailed) = cameraController.captureRawSequence(
+                            totalFrames = settings.frameCount,
+                            settings = memberSettings,
+                            maxConsecutiveFailures = MAX_CONSECUTIVE_FRAME_FAILURES,
+                            fileForIndex = { idx ->
+                                File(camRawDir, "frame_${idx.toString().padStart(4, '0')}.raw16")
+                            },
+                            onProgress = { curOneBased, goodInStage, failedInStage, warn ->
+                                if (goodInStage > 0) capturedAnyFrames = true
+                                if (warn != null) lastWarning = warn
+                                val globalCur = stageIdx * settings.frameCount + curOneBased
+                                val remInThis = (settings.frameCount - (curOneBased - 1)).coerceAtLeast(1)
+                                val remOtherLenses = (orderedMembers.size - 1 - stageIdx).coerceAtLeast(0) * settings.frameCount
+                                _state.value = IntervalometerState(
+                                    phase = IntervalometerPhase.CAPTURING,
+                                    currentFrame = globalCur,
+                                    totalFrames = totalPlannedFrames,
+                                    goodFrames = totalGoodFrames + goodInStage,
+                                    failedFrames = totalFailedFrames + failedInStage,
+                                    estimatedRemainingSec = (remInThis + remOtherLenses) * memberSettings.exposureSeconds,
+                                    statusDetail = "Lente ${stageIdx + 1}/${orderedMembers.size} (${eqMm}mm): RAW $curOneBased/${settings.frameCount} ($expLabel @ ISO ${memberSettings.iso})",
+                                    warning = lastWarning
+                                )
+                            }
+                        )
+                        stageCaptured.addAll(seqCaptured)
+                        stageFailed = seqFailed
+                        if (seqCaptured.isNotEmpty()) capturedAnyFrames = true
+                    }
+                } finally {
+                    cameraController.resumePreviewAfterCapture(memberSettings)
+                }
+
+                totalGoodFrames += stageCaptured.size
+                totalFailedFrames += stageFailed
+
+                if (stageCaptured.isEmpty()) {
+                    throw IllegalStateException("Nenhum frame RAW capturado na lente ${eqMm}mm (ID ${memberCam.cameraId}).")
+                }
+
+                val stageFirstMs = stageCaptured.first().exposureStartWallMs.takeIf { it > 0L }
+                    ?: System.currentTimeMillis()
+                val stageLast = stageCaptured.last()
+                val stageEndMs = (stageLast.exposureStartWallMs.takeIf { it > 0L } ?: System.currentTimeMillis()) +
+                    (stageLast.exposureNs / 1_000_000L).coerceAtLeast(0L)
+                if (firstExposureStartMs == 0L || stageFirstMs < firstExposureStartMs) {
+                    firstExposureStartMs = stageFirstMs
+                }
+                if (stageEndMs > lastExposureEndMs) {
+                    lastExposureEndMs = stageEndMs
+                }
+
+                // Calibrate & stack this lens's RAW frames into its linear 16-bit TIFF layer
+                val rawPaths = stageCaptured.map { it.rawFilePath }
+                val perFrameBlack = FloatArray(stageCaptured.size * 4)
+                val perFrameWhite = FloatArray(stageCaptured.size)
+                val refFrame = stageCaptured[stageCaptured.size / 2]
+                var refShadingMap: FloatArray? = refFrame.lensShadingMap
+                var refShadingCols = refFrame.lensShadingCols
+                var refShadingRows = refFrame.lensShadingRows
+
+                for (i in stageCaptured.indices) {
+                    val f = stageCaptured[i]
+                    for (c in 0 until 4) {
+                        perFrameBlack[i * 4 + c] = if (c < f.blackLevel.size) f.blackLevel[c] else 0f
+                    }
+                    perFrameWhite[i] = f.whiteLevel
+                    if (refShadingMap == null && f.lensShadingMap != null) {
+                        refShadingMap = f.lensShadingMap
+                        refShadingCols = f.lensShadingCols
+                        refShadingRows = f.lensShadingRows
+                    }
+                }
+
+                val actualW = if (refFrame.width > 0) refFrame.width else memberCam.rawSize.width
+                val actualH = if (refFrame.height > 0) refFrame.height else memberCam.rawSize.height
+                val centralExpNs = if (refFrame.exposureNs > 0L) {
+                    refFrame.exposureNs
+                } else {
+                    (memberSettings.exposureSeconds.toDouble() * 1_000_000_000.0).roundToLong()
+                }
+                val centralIso = if (refFrame.iso > 0) refFrame.iso else memberSettings.iso
+
+                val matchingDark = darkLibraryManager.findMatchingMasterDark(
+                    cameraId = memberCam.cameraId,
+                    exposureNs = centralExpNs,
+                    iso = centralIso,
+                    width = actualW,
+                    height = actualH
+                )
+
+                val layerWorkDir = File(workDir, "stack_$stageIdx").apply { mkdirs() }
+                val layerTiff = File(workDir, "layer_${stageIdx}_linear.tiff")
+                val layerPreview = File(workDir, "layer_${stageIdx}_preview.jpg")
+                val layerMetrics = FloatArray(6)
+                val progressBase = (stageIdx.toFloat() / orderedMembers.size) * 0.68f
+                val progressSpan = 0.68f / orderedMembers.size
+
+                NativeStackerBridge.nativeResetCancel()
+                val alignedInStage = withContext(Dispatchers.Default) {
+                    val cb = StackProgressCallback { stage, p, detail ->
+                        _state.value = _state.value.copy(
+                            phase = IntervalometerPhase.STACKING,
+                            stackingStage = stage,
+                            stackingProgress = (progressBase + p.coerceIn(0f, 1f) * progressSpan).coerceIn(0.02f, 0.70f),
+                            statusDetail = "[${eqMm}mm] $detail"
+                        )
+                    }
+                    NativeStackerBridge.nativeStackSession(
+                        rawFramePaths = rawPaths.toTypedArray(),
+                        workDir = layerWorkDir.absolutePath,
+                        outputTiffPath = layerTiff.absolutePath,
+                        outputPreviewJpgPath = layerPreview.absolutePath,
+                        width = actualW,
+                        height = actualH,
+                        cfaPattern = memberCam.cfaPattern,
+                        blackLevel = memberCam.blackLevel,
+                        whiteLevel = memberCam.whiteLevel,
+                        perFrameBlackLevels = perFrameBlack,
+                        perFrameWhiteLevels = perFrameWhite,
+                        lensShadingMap = refShadingMap,
+                        lensShadingCols = refShadingCols,
+                        lensShadingRows = refShadingRows,
+                        wbGainsRgb = memberCam.daylightWbGains,
+                        colorMatrixRgb = memberCam.cameraToLinearSrgbMatrix,
+                        masterDarkPath = matchingDark?.rawFilePath,
+                        masterDarkBlackLevel = matchingDark?.blackLevelArray,
+                        stretchMode = settings.stretchMode.nativeCode,
+                        sigmaKappa = settings.sigmaKappa,
+                        sigmaIterations = 2,
+                        outMetrics = layerMetrics,
+                        progressCallback = cb
+                    )
+                }
+
+                layerWorkDir.deleteRecursively()
+                runCatching { layerPreview.delete() }
+
+                if (alignedInStage == -3 || layerMetrics[5] > 0.5f) {
+                    throw CancellationException("Empilhamento multi-câmera cancelado pelo usuário")
+                }
+                if (alignedInStage <= 0 || !layerTiff.exists() || layerTiff.length() == 0L) {
+                    throw IllegalStateException("Falha ao empilhar camada RAW da lente ${eqMm}mm (código $alignedInStage).")
+                }
+
+                // Reclaim raw storage for this lens immediately once its 16-bit linear TIFF is verified
+                camRawDir.deleteRecursively()
+
+                val layerExpSec = centralExpNs / 1_000_000_000.0
+                val layerSkipped = (stageCaptured.size - alignedInStage).coerceAtLeast(layerMetrics[1].toInt().coerceAtLeast(0))
+                preparedLayers.add(
+                    PreparedLayer(
+                        tiffPath = layerTiff.absolutePath,
+                        focalMm = refFrame.focalLengthMm.takeIf { it > 0.5f } ?: memberCam.focalLengthMm,
+                        sensorWidthMm = memberCam.sensorWidthMm,
+                        sensorHeightMm = memberCam.sensorHeightMm,
+                        sensorOrientation = memberCam.sensorOrientation,
+                        alignedCount = alignedInStage,
+                        skippedCount = layerSkipped,
+                        starCount = layerMetrics[2].toInt().coerceAtLeast(0),
+                        fwhmPx = layerMetrics[3].toDouble().takeIf { it.isFinite() && it > 0.0 },
+                        darkSubtracted = layerMetrics[4] > 0.5f,
+                        integrationSec = layerExpSec * alignedInStage,
+                        centralExpSec = layerExpSec,
+                        centralIso = centralIso
+                    )
+                )
+            }
+
+            val pointingSnapshot = telemetryCollector.finishCaptureAveraging()
+
+            // 4. Native C++ Multi-Camera Wide-FOV + High-Resolution-Center Fusion
+            val outputTiff = File(sessionDir, "stacked_linear.tiff")
+            val outputPreview = File(sessionDir, "preview_stretched.jpg")
+            val fusionMetrics = FloatArray(6)
+
+            _state.value = IntervalometerState(
+                phase = IntervalometerPhase.STACKING,
+                currentFrame = totalGoodFrames,
+                totalFrames = totalPlannedFrames,
+                goodFrames = totalGoodFrames,
+                failedFrames = totalFailedFrames,
+                stackingStage = "MULTI_CAM_FUSION",
+                stackingProgress = 0.70f,
+                statusDetail = "Alinhando e fundindo campo amplo + centro HD (${preparedLayers.size} lentes)...",
+                warning = lastWarning
+            )
+
+            NativeStackerBridge.nativeResetCancel()
+            val fusedOk = withContext(Dispatchers.Default) {
+                val cb = StackProgressCallback { stage, p, detail ->
+                    _state.value = _state.value.copy(
+                        phase = IntervalometerPhase.STACKING,
+                        stackingStage = stage,
+                        stackingProgress = (0.70f + p.coerceIn(0f, 1f) * 0.30f).coerceIn(0.70f, 0.99f),
+                        statusDetail = detail
+                    )
+                }
+                NativeStackerBridge.nativeFuseMultiCameraTiffs(
+                    layerTiffPaths = preparedLayers.map { it.tiffPath }.toTypedArray(),
+                    focalLengthsMm = preparedLayers.map { it.focalMm }.toFloatArray(),
+                    sensorWidthsMm = preparedLayers.map { it.sensorWidthMm }.toFloatArray(),
+                    sensorHeightsMm = preparedLayers.map { it.sensorHeightMm }.toFloatArray(),
+                    sensorOrientations = preparedLayers.map { it.sensorOrientation }.toIntArray(),
+                    outputTiffPath = outputTiff.absolutePath,
+                    outputPreviewJpgPath = outputPreview.absolutePath,
+                    stretchMode = settings.stretchMode.nativeCode,
+                    outMetrics = fusionMetrics,
+                    progressCallback = cb
+                )
+            }
+
+            if (!fusedOk || !outputTiff.exists() || outputTiff.length() == 0L || !outputPreview.exists()) {
+                throw IllegalStateException("Falha na fusão multi-câmera nativa C++.")
+            }
+
+            rawDir.deleteRecursively()
+            workDir.deleteRecursively()
+
+            val outW = fusionMetrics[0].toInt().takeIf { it > 0 } ?: widest.rawSize.width
+            val outH = fusionMetrics[1].toInt().takeIf { it > 0 } ?: widest.rawSize.height
+            val fusedLayerCount = fusionMetrics[2].toInt().coerceAtLeast(1)
+            val alignInliers = fusionMetrics[3].toInt().coerceAtLeast(0)
+            val fusedStars = maxOf(
+                fusionMetrics[4].toInt().coerceAtLeast(0),
+                preparedLayers.maxOf { it.starCount }
+            )
+            val fusedFwhm = fusionMetrics[5].toDouble().takeIf { it.isFinite() && it > 0.0 }
+                ?: preparedLayers.last().fwhmPx
+
+            val totalAligned = preparedLayers.sumOf { it.alignedCount }
+            val totalSkipped = preparedLayers.sumOf { it.skippedCount }
+            val totalIntegrationSec = preparedLayers.sumOf { it.integrationSec }
+            val anyDark = preparedLayers.any { it.darkSubtracted }
+
+            val wideLayer = preparedLayers.first()
+            val fovH = CelestialTelemetryCollector.computeFovDeg(
+                widest.sensorWidthMm.toDouble(),
+                wideLayer.focalMm.toDouble()
+            )
+            val fovV = CelestialTelemetryCollector.computeFovDeg(
+                widest.sensorHeightMm.toDouble(),
+                wideLayer.focalMm.toDouble()
+            )
+
+            val midMs = if (firstExposureStartMs > 0L && lastExposureEndMs >= firstExposureStartMs) {
+                (firstExposureStartMs + lastExposureEndMs) / 2L
+            } else {
+                System.currentTimeMillis()
+            }
+            val startIso = formatIsoUtc(firstExposureStartMs.takeIf { it > 0L } ?: midMs)
+            val endIso = formatIsoUtc(lastExposureEndMs.takeIf { it > 0L } ?: midMs)
+            val midIso = formatIsoUtc(midMs)
+
+            val isLikelyNightExposure = wideLayer.centralExpSec >= 0.35 || wideLayer.centralIso >= 400
+            val qualityWarning = when {
+                fusedLayerCount < preparedLayers.size ->
+                    "Apenas $fusedLayerCount/${preparedLayers.size} lentes puderam ser fundidas geometricamente."
+                isLikelyNightExposure && fusedFwhm != null && fusedFwhm > 7.5 ->
+                    String.format(Locale.US, "Atenção ao foco: FWHM mediano de %.1f px.", fusedFwhm)
+                else -> null
+            }
+
+            val combinedCameraId = orderedMembers.joinToString("+") { it.cameraId }
+            val effectivePitchUm = if (outW > 0 && widest.sensorWidthMm > 0f) {
+                widest.sensorWidthMm * 1000.0 / outW
+            } else {
+                widest.pixelPitchUm
+            }
+
+            val telemetry = AstroTelemetryPayload(
+                captureId = captureId,
+                timestampUtc = midIso,
+                device = DeviceInfo(
+                    manufacturer = Build.MANUFACTURER,
+                    model = Build.MODEL,
+                    sensorOrientationDeg = widest.sensorOrientation,
+                    cameraId = combinedCameraId
+                ),
+                location = LocationTelemetry(
+                    latitude = pointingSnapshot.latitude,
+                    longitude = pointingSnapshot.longitude,
+                    altitudeM = pointingSnapshot.altitudeM,
+                    accuracyM = pointingSnapshot.gpsAccuracyM,
+                    gpsFix = pointingSnapshot.hasGpsFix,
+                    fixAgeSec = pointingSnapshot.fixAgeSec
+                ),
+                pointing = PointingTelemetry(
+                    azimuthTrueDeg = pointingSnapshot.azimuthTrueDeg,
+                    altitudeDeg = pointingSnapshot.altitudeDeg,
+                    rollDeg = pointingSnapshot.rollDeg,
+                    sensorAccuracy = pointingSnapshot.sensorAccuracyWorst,
+                    azimuthStdDeg = pointingSnapshot.azimuthStdDeg,
+                    altitudeStdDeg = pointingSnapshot.altitudeStdDeg,
+                    sensorAccuracyWorst = pointingSnapshot.sensorAccuracyWorst,
+                    magnetometerAccuracyWorst = pointingSnapshot.magnetometerAccuracyWorst,
+                    headingAccuracyDeg = pointingSnapshot.headingAccuracyDeg,
+                    compassOffsetAppliedDeg = pointingSnapshot.compassOffsetAppliedDeg,
+                    altitudeOffsetAppliedDeg = pointingSnapshot.altitudeOffsetAppliedDeg,
+                    rollOffsetAppliedDeg = pointingSnapshot.rollOffsetAppliedDeg,
+                    magneticDeclinationDeg = pointingSnapshot.magneticDeclinationDeg,
+                    sampleCount = pointingSnapshot.sampleCount
+                ),
+                optics = OpticsTelemetry(
+                    focalLengthMm = wideLayer.focalMm.toDouble(),
+                    sensorWidthMm = widest.sensorWidthMm.toDouble(),
+                    sensorHeightMm = widest.sensorHeightMm.toDouble(),
+                    fovHorizontalDeg = fovH,
+                    fovVerticalDeg = fovV,
+                    aperture = orderedMembers.minOf { it.aperture }.toDouble(),
+                    focalLength35mmEquiv = widest.focalLength35mm(wideLayer.focalMm.toDouble()),
+                    pixelPitchUm = effectivePitchUm
+                ),
+                stackInfo = StackInfoTelemetry(
+                    frameCount = totalAligned,
+                    singleExposureSec = wideLayer.centralExpSec,
+                    totalIntegrationSec = totalIntegrationSec,
+                    iso = wideLayer.centralIso,
+                    sigmaKappa = settings.sigmaKappa.toDouble(),
+                    framesRequested = totalPlannedFrames,
+                    framesAligned = totalAligned,
+                    framesSkipped = totalSkipped,
+                    framesFailedCapture = totalFailedFrames,
+                    starCount = fusedStars,
+                    fwhmPx = fusedFwhm,
+                    exposureStartUtc = startIso,
+                    exposureEndUtc = endIso,
+                    darkSubtracted = anyDark,
+                    stackMode = "multi_cam_fov_fusion"
+                ),
+                image = ImageTelemetry(width = outW, height = outH),
+                appVersion = BuildConfig.VERSION_NAME
+            )
+
+            val telemetryFile = File(sessionDir, "telemetry.json")
+            telemetryFile.writeText(TelemetryJson.writer.encodeToString(telemetry))
+
+            _state.value = IntervalometerState(
+                phase = IntervalometerPhase.COMPLETED,
+                currentFrame = totalAligned,
+                totalFrames = totalPlannedFrames,
+                goodFrames = totalGoodFrames,
+                failedFrames = totalFailedFrames,
+                stackingProgress = 1f,
+                statusDetail = buildString {
+                    append("Fusão ${outW}×${outH}: $totalAligned/$totalPlannedFrames RAWs ($fusedLayerCount lentes")
+                    if (alignInliers > 0) append(" • $alignInliers vínculos")
+                    append(")")
+                    if (anyDark) append(" • Dark")
+                    if (fusedStars > 0) append(" • $fusedStars estrelas")
+                },
+                warning = qualityWarning
+            )
+
+            return CaptureSessionRecord(
+                captureId = captureId,
+                sessionDirPath = sessionDir.absolutePath,
+                tiffPath = outputTiff.absolutePath,
+                previewJpgPath = outputPreview.absolutePath,
+                telemetryJsonPath = telemetryFile.absolutePath,
+                telemetry = telemetry,
+                alignedFrames = totalAligned,
+                skippedFrames = totalSkipped,
+                stretchMode = settings.stretchMode,
+                previewVersion = System.currentTimeMillis(),
+                qualityWarning = qualityWarning,
+                calibrationApplied = useSavedPerLensProfiles
+            )
+        } catch (ce: CancellationException) {
+            NativeStackerBridge.nativeRequestCancel()
+            cameraController.resumePreviewAfterCapture(settings)
+            workDir.deleteRecursively()
+            if (!capturedAnyFrames) {
+                sessionDir.deleteRecursively()
+            } else {
+                writeIncompleteMarker(sessionDir, totalPlannedFrames, "Fusão multi-câmera cancelada pelo usuário.")
+            }
+            _state.value = IntervalometerState(
+                phase = IntervalometerPhase.IDLE,
+                statusDetail = "Fusão multi-câmera cancelada."
+            )
+            throw ce
+        } catch (e: Exception) {
+            cameraController.resumePreviewAfterCapture(settings)
+            workDir.deleteRecursively()
+            if (!capturedAnyFrames) {
+                sessionDir.deleteRecursively()
+            }
+            _state.value = IntervalometerState(
+                phase = IntervalometerPhase.ERROR,
+                statusDetail = e.message ?: "Erro na fusão multi-câmera",
+                warning = e.message
+            )
+            throw e
+        } finally {
+            // Restore wide-FOV framing viewfinder camera
+            runCatching {
+                cameraController.switchCameraForSequence(fusionCaps, settings)
+            }
+        }
+    }
+
+    /**
      * Captures N dark frames (lens covered, identical exposure & ISO) and builds a median
      * Master Dark RAW16 saved in DarkLibraryManager keyed by (cameraId, exposureNs, iso).
      */
@@ -560,30 +1232,28 @@ class IntervalometerEngine(
             val captured = mutableListOf<RawFrameCaptureResult>()
             var failed = 0
             try {
-                for (i in 0 until count) {
-                    _state.value = IntervalometerState(
-                        phase = IntervalometerPhase.CAPTURING,
-                        isDarkSession = true,
-                        currentFrame = i + 1,
-                        totalFrames = count,
-                        goodFrames = captured.size,
-                        failedFrames = failed,
-                        estimatedRemainingSec = (count - i) * settings.exposureSeconds,
-                        statusDetail = "Capturando Dark ${i + 1}/$count ($expLabel @ ISO ${settings.iso})"
-                    )
-                    val f = File(tempDir, "dark_${i.toString().padStart(3, '0')}.raw16")
-                    try {
-                        captured.add(cameraController.captureSingleRawFrame(f, settings))
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (closed: CameraClosedException) {
-                        throw closed
-                    } catch (e: Exception) {
-                        failed++
-                        runCatching { f.delete() }
-                        Log.w(TAG, "Dark frame ${i + 1} failed: ${e.message}")
+                val (seqCaptured, seqFailed) = cameraController.captureRawSequence(
+                    totalFrames = count,
+                    settings = settings,
+                    maxConsecutiveFailures = MAX_CONSECUTIVE_FRAME_FAILURES,
+                    fileForIndex = { i ->
+                        File(tempDir, "dark_${i.toString().padStart(3, '0')}.raw16")
+                    },
+                    onProgress = { curOneBased, goodSoFar, failedSoFar, _ ->
+                        _state.value = IntervalometerState(
+                            phase = IntervalometerPhase.CAPTURING,
+                            isDarkSession = true,
+                            currentFrame = curOneBased,
+                            totalFrames = count,
+                            goodFrames = goodSoFar,
+                            failedFrames = failedSoFar,
+                            estimatedRemainingSec = (count - (curOneBased - 1)).coerceAtLeast(1) * settings.exposureSeconds,
+                            statusDetail = "Capturando Dark $curOneBased/$count ($expLabel @ ISO ${settings.iso})"
+                        )
                     }
-                }
+                )
+                captured.addAll(seqCaptured)
+                failed = seqFailed
             } finally {
                 cameraController.resumePreviewAfterCapture(settings)
             }
