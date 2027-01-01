@@ -16,11 +16,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -30,6 +32,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -46,6 +49,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -68,7 +74,6 @@ class MainActivity : ComponentActivity() {
         setContent {
             val redNightVision by viewModel.redNightVision.collectAsState()
             val capabilities by viewModel.capabilities.collectAsState()
-            val availableCameras by viewModel.availableCameras.collectAsState()
             val settings by viewModel.settings.collectAsState()
             val intervalState by viewModel.intervalometerState.collectAsState()
             val calibrationState by viewModel.calibrationState.collectAsState()
@@ -85,9 +90,15 @@ class MainActivity : ComponentActivity() {
             val securityPrompt by viewModel.securityPrompt.collectAsState()
             val pinnedFingerprint by viewModel.pinnedCertFingerprint.collectAsState()
             val httpAllowedForHost by viewModel.httpAllowedForHost.collectAsState()
+            val adminAuthenticated by viewModel.adminAuthenticated.collectAsState()
+            val hasSavedAdminPassword by viewModel.hasSavedAdminPassword.collectAsState()
+            val isAuthenticating by viewModel.isAuthenticating.collectAsState()
+            val authStatusMessage by viewModel.authStatusMessage.collectAsState()
             val autoSaveGallery by viewModel.autoSaveGallery.collectAsState()
             val matchingMasterDark by viewModel.matchingMasterDark.collectAsState()
             val darkLibrary by viewModel.darkLibrary.collectAsState()
+            val matchingMasterFlat by viewModel.matchingMasterFlat.collectAsState()
+            val flatLibrary by viewModel.flatLibrary.collectAsState()
             val diskEstimate by viewModel.diskSpaceEstimate.collectAsState()
             val skyGuidance by viewModel.skyGuidance.collectAsState()
             val mosaicPlan by viewModel.mosaicPlan.collectAsState()
@@ -210,6 +221,64 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    is SecurityPrompt.AdminLogin -> {
+                        var dlgPassword by remember(prompt.hostKey) { mutableStateOf("") }
+                        var dlgShowPwd by remember(prompt.hostKey) { mutableStateOf(false) }
+                        AlertDialog(
+                            onDismissRequest = viewModel::dismissSecurityPrompt,
+                            title = { Text("Senha do Observatório") },
+                            text = {
+                                Column {
+                                    Text(
+                                        text = "${prompt.message}\n\nInforme a senha de administrador de ${prompt.hostKey}:",
+                                        fontSize = 13.sp
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    OutlinedTextField(
+                                        value = dlgPassword,
+                                        onValueChange = { dlgPassword = it },
+                                        label = { Text("Senha de administrador") },
+                                        singleLine = true,
+                                        visualTransformation = if (dlgShowPwd) VisualTransformation.None else PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                        trailingIcon = {
+                                            IconButton(onClick = { dlgShowPwd = !dlgShowPwd }) {
+                                                Icon(
+                                                    imageVector = if (dlgShowPwd) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                    contentDescription = if (dlgShowPwd) "Ocultar senha" else "Mostrar senha"
+                                                )
+                                            }
+                                        }
+                                    )
+                                    if (!authStatusMessage.isNullOrBlank() && !adminAuthenticated) {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = authStatusMessage!!,
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    enabled = !isAuthenticating && dlgPassword.isNotEmpty(),
+                                    onClick = { viewModel.loginAdmin(dlgPassword) }
+                                ) {
+                                    Text(
+                                        text = if (isAuthenticating) "Entrando..." else "Entrar e Continuar",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = viewModel::dismissSecurityPrompt) {
+                                    Text("Cancelar")
+                                }
+                            }
+                        )
+                    }
+
                     null -> Unit
                 }
 
@@ -284,7 +353,6 @@ class MainActivity : ComponentActivity() {
                             when (selectedTab) {
                                 0 -> CaptureScreen(
                                     capabilities = capabilities,
-                                    availableCameras = availableCameras,
                                     settings = settings,
                                     intervalState = intervalState,
                                     calibrationState = calibrationState,
@@ -294,14 +362,13 @@ class MainActivity : ComponentActivity() {
                                     redNightVision = redNightVision,
                                     matchingMasterDark = matchingMasterDark,
                                     darkCount = darkLibrary.size,
+                                    matchingMasterFlat = matchingMasterFlat,
+                                    flatCount = flatLibrary.size,
                                     diskSpaceEstimate = diskEstimate,
                                     skyGuidance = skyGuidance,
                                     mosaicPlan = mosaicPlan,
                                     compassCalibration = compassCalibration,
                                     incompleteSessions = incompleteSessions,
-                                    restrictedOemAuxCount = viewModel.restrictedOemAuxCount.collectAsState().value,
-                                    onSelectCamera = viewModel::selectCamera,
-                                    onRefreshCameras = viewModel::refreshCapabilities,
                                     onSurfaceAvailable = viewModel::onSurfaceAvailable,
                                     onSurfaceDestroyed = viewModel::onSurfaceDestroyed,
                                     onExposureChange = viewModel::updateExposureSeconds,
@@ -324,6 +391,10 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onStartDarkCapture = { viewModel.startDarkCaptureSequence(9) },
+                                    onStartFlatCapture = { viewModel.startFlatCaptureSequence(15) },
+                                    onDeleteMatchingFlat = {
+                                        matchingMasterFlat?.let { viewModel.deleteMasterFlat(it.meta.key) }
+                                    },
                                     onCancelCapture = viewModel::cancelCaptureSequence,
                                     onToggleGuidance = viewModel::toggleGuidedCapture,
                                     onRefreshCoverage = viewModel::refreshCoverageGrid,
@@ -353,10 +424,16 @@ class MainActivity : ComponentActivity() {
                                     isBatchUploading = isBatchUploading,
                                     pinnedFingerprint = pinnedFingerprint,
                                     httpAllowedForHost = httpAllowedForHost,
+                                    adminAuthenticated = adminAuthenticated,
+                                    hasSavedAdminPassword = hasSavedAdminPassword,
+                                    isAuthenticating = isAuthenticating,
+                                    authStatusMessage = authStatusMessage,
                                     autoSaveGallery = autoSaveGallery,
                                     compassCalibration = compassCalibration,
                                     onServerSaved = viewModel::updateSyncServer,
                                     onTestConnection = viewModel::testServerConnection,
+                                    onLoginAdmin = viewModel::loginAdmin,
+                                    onLogoutAdmin = viewModel::logoutAdmin,
                                     onToggleHttpAllowed = viewModel::setHttpAllowedForCurrentHost,
                                     onClearPinnedCert = viewModel::clearPinnedCertificateForCurrentHost,
                                     onToggleAutoSaveGallery = viewModel::toggleAutoSaveGallery,

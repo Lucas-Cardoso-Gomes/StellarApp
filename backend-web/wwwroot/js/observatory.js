@@ -2346,9 +2346,28 @@
   const lightboxImg = document.getElementById("lightboxImg");
   const lightboxTitle = document.getElementById("lightboxTitle");
   const lightboxMeta = document.getElementById("lightboxMeta");
+  const btnLightboxDelete = document.getElementById("btnLightboxDelete");
+  let lightboxCurrentCap = null;
+  let lightboxDeleteConfirmTimer = null;
+
+  function resetLightboxDeleteBtn() {
+    if (lightboxDeleteConfirmTimer) {
+      clearTimeout(lightboxDeleteConfirmTimer);
+      lightboxDeleteConfirmTimer = null;
+    }
+    if (!btnLightboxDelete) return;
+    btnLightboxDelete.disabled = false;
+    btnLightboxDelete.classList.remove("is-confirming");
+    btnLightboxDelete.textContent = "🗑 Excluir";
+  }
 
   function openLightbox(cap) {
     if (!cap) return;
+    lightboxCurrentCap = cap;
+    resetLightboxDeleteBtn();
+    if (btnLightboxDelete) {
+      btnLightboxDelete.classList.toggle("hidden", !state.auth.isAdmin);
+    }
     const isTiff = /\.tiff?$/i.test(cap.imageFileName || "");
     const fileToShow = isTiff
       ? (cap.previewFileName || "preview_stretched.jpg")
@@ -2417,9 +2436,31 @@
   }
 
   function closeLightbox() {
+    lightboxCurrentCap = null;
+    resetLightboxDeleteBtn();
     lightbox.classList.add("hidden");
     lightboxImg.src = "";
     emitEvent("lightbox:close");
+  }
+
+  if (btnLightboxDelete) {
+    btnLightboxDelete.addEventListener("click", async () => {
+      const cap = lightboxCurrentCap;
+      if (!state.auth.isAdmin || !cap || state.deletingCaptureIds.has(cap.captureId)) return;
+      if (!lightboxDeleteConfirmTimer) {
+        btnLightboxDelete.classList.add("is-confirming");
+        btnLightboxDelete.textContent = "Confirmar exclusão?";
+        lightboxDeleteConfirmTimer = window.setTimeout(() => {
+          resetLightboxDeleteBtn();
+        }, 4500);
+        return;
+      }
+      resetLightboxDeleteBtn();
+      const deleted = await deleteCapture(cap, btnLightboxDelete);
+      if (deleted && lightboxCurrentCap && lightboxCurrentCap.captureId === cap.captureId) {
+        closeLightbox();
+      }
+    });
   }
 
   document.getElementById("btnCloseLightbox").addEventListener("click", closeLightbox);
@@ -2647,7 +2688,7 @@
 
   // --- Admin Actions: Delete, Retry, Process Pending, System Dashboard ---
   async function deleteCapture(cap, btnEl = null) {
-    if (!state.auth.isAdmin || !cap || state.deletingCaptureIds.has(cap.captureId)) return;
+    if (!state.auth.isAdmin || !cap || state.deletingCaptureIds.has(cap.captureId)) return false;
     state.deletingCaptureIds.add(cap.captureId);
     syncCapturesPage();
     if (btnEl) {
@@ -2656,21 +2697,39 @@
     }
 
     try {
-      const res = await fetch(`/api/captures/${encodeURIComponent(cap.captureId)}`, { method: "DELETE" });
+      const res = await fetch(`/api/captures/${encodeURIComponent(cap.captureId)}`, {
+        method: "DELETE",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
       if (res.status === 401) {
         await fetchAuthStatus();
-        return;
+        upsertToast("delete_auth", {
+          kind: "err",
+          title: "Sessão expirada",
+          detail: "Faça login novamente como administrador para excluir capturas.",
+          autoHideMs: 5000,
+        });
+        return false;
       }
       if (!res.ok) {
+        let errDetail = `Erro HTTP ${res.status}`;
+        try {
+          const body = await res.json();
+          if (body && body.error) errDetail = body.error;
+        } catch {}
         upsertToast("delete_err", {
           kind: "err",
           title: "Falha ao excluir captura",
-          detail: `Erro HTTP ${res.status}`,
+          detail: errDetail,
           autoHideMs: 5000,
         });
-        return;
+        return false;
       }
 
+      const wasCompleted = cap.status === "COMPLETED";
+      // Immediately remove from local state so the UI updates right away even if reprocess fails
+      state.captures = state.captures.filter((c) => c.captureId !== cap.captureId);
       state.selectedCaptureIds.delete(cap.captureId);
       if (state.selectedCaptureId === cap.captureId) {
         state.selectedCaptureId = state.selectedCaptureIds.values().next().value || null;
@@ -2685,19 +2744,30 @@
           renderFootprintInspectPopup();
         }
       }
+      syncCapturesPage();
+      redrawActiveOverlays();
 
-      const remainingCompleted = state.captures.filter(
-        (c) => c.captureId !== cap.captureId && c.status === "COMPLETED"
-      ).length;
+      const remainingCompleted = state.captures.filter((c) => c.status === "COMPLETED").length;
 
-      await requestMosaicReprocess("Exclusão", {
-        initialTitle: remainingCompleted > 0
-          ? "Foto removida — atualizando mosaico..."
-          : "Última foto removida — limpando mosaico...",
-        initialDetail: remainingCompleted > 0
-          ? `Reconstruindo mosaico com ${remainingCompleted} foto(s) restante(s)...`
-          : "Removendo tiles antigos...",
-      });
+      if (wasCompleted) {
+        await requestMosaicReprocess("Exclusão", {
+          initialTitle: remainingCompleted > 0
+            ? "Foto removida — atualizando mosaico..."
+            : "Última foto removida — limpando mosaico...",
+          initialDetail: remainingCompleted > 0
+            ? `Reconstruindo mosaico com ${remainingCompleted} foto(s) restante(s)...`
+            : "Removendo tiles antigos...",
+        });
+      } else {
+        upsertToast("delete_ok", {
+          kind: "ok",
+          title: "Captura excluída",
+          detail: cap.imageFileName || cap.captureId.slice(0, 8),
+          autoHideMs: 3500,
+        });
+      }
+      await refreshAll();
+      return true;
     } catch (err) {
       upsertToast("delete_err", {
         kind: "err",
@@ -2705,12 +2775,13 @@
         detail: err?.message || "Tente novamente.",
         autoHideMs: 5000,
       });
+      return false;
     } finally {
       state.deletingCaptureIds.delete(cap.captureId);
       syncCapturesPage();
       if (btnEl && document.body.contains(btnEl)) {
         btnEl.disabled = false;
-        btnEl.textContent = "Excluir";
+        btnEl.textContent = btnEl === btnLightboxDelete ? "🗑 Excluir" : "Excluir";
       }
     }
   }

@@ -13,7 +13,8 @@ data class NativeStackMetrics(
     val starCount: Int = 0,
     val medianFwhmPx: Float = 0f,
     val darkSubtracted: Boolean = false,
-    val cancelled: Boolean = false
+    val cancelled: Boolean = false,
+    val flatApplied: Boolean = false
 )
 
 object NativeStackerBridge {
@@ -49,11 +50,39 @@ object NativeStackerBridge {
     ): Boolean
 
     /**
+     * Measures central 25%x25% normalized median linear level [0..1] and saturated pixel %
+     * for automatic flat-frame exposure targeting. outStats[2] = [centerMedianNorm, saturatedPct].
+     */
+    external fun nativeMeasureFlatExposure(
+        rawPath: String,
+        width: Int,
+        height: Int,
+        blackLevel: FloatArray,
+        whiteLevel: Float,
+        outStats: FloatArray
+    ): Boolean
+
+    /**
+     * Builds a per-Bayer-channel center-normalized Master Flat gain map (CV_16UC1 scaled by 8192)
+     * from N packed RAW16 flat frames.
+     * outMetrics[4] = [centerMedianNorm, cornerToCenterRatio, maxGain, saturatedPct].
+     */
+    external fun nativeBuildMasterFlat(
+        flatFramePaths: Array<String>,
+        width: Int,
+        height: Int,
+        perFrameBlackLevels: FloatArray?,
+        perFrameWhiteLevels: FloatArray?,
+        outputPath: String,
+        outMetrics: FloatArray?
+    ): Boolean
+
+    /**
      * Calibrates, aligns, and stacks RAW frames using C++ OpenCV star registration + strip-streamed
-     * or two-pass MAD/Sigma Clipping, optional master-dark subtraction, DNG Daylight color calibration,
-     * and adaptive Lupton/Filmic tone-mapping.
+     * or two-pass MAD/Sigma Clipping, optional master-dark subtraction & master-flat division,
+     * DNG Daylight color calibration, and adaptive Lupton/Filmic tone-mapping.
      *
-     * outMetrics (length >= 6): [alignedFrames, skippedFrames, starCount, medianFwhmPx, darkSubtracted, cancelled].
+     * outMetrics (length >= 7): [alignedFrames, skippedFrames, starCount, medianFwhmPx, darkSubtracted, cancelled, flatApplied].
      * Returns aligned frame count (>= 1) on success, -3 on cancel, or negative error code on failure.
      */
     external fun nativeStackSession(
@@ -75,6 +104,7 @@ object NativeStackerBridge {
         colorMatrixRgb: FloatArray,
         masterDarkPath: String?,
         masterDarkBlackLevel: FloatArray?,
+        masterFlatPath: String?,
         stretchMode: Int,
         sigmaKappa: Float,
         sigmaIterations: Int,
@@ -90,25 +120,6 @@ object NativeStackerBridge {
         inputTiffPath: String,
         outputPreviewJpgPath: String,
         stretchMode: Int
-    ): Boolean
-
-    /**
-     * Fuses 2+ calibrated linear 16-bit TIFF layers ordered from widest FOV (index 0) to
-     * narrowest / highest-resolution core (index N-1) into a single super-resolved linear TIFF
-     * and stretched preview JPEG.
-     * outMetrics[6]: [outWidth, outHeight, fusedLayers, alignInliers, starCount, medianFwhmPx].
-     */
-    external fun nativeFuseMultiCameraTiffs(
-        layerTiffPaths: Array<String>,
-        focalLengthsMm: FloatArray,
-        sensorWidthsMm: FloatArray,
-        sensorHeightsMm: FloatArray,
-        sensorOrientations: IntArray,
-        outputTiffPath: String,
-        outputPreviewJpgPath: String,
-        stretchMode: Int,
-        outMetrics: FloatArray?,
-        progressCallback: StackProgressCallback?
     ): Boolean
 
     /** Returns detected hardware accelerators (Hexagon cDSP / Adreno OpenCL / NNAPI / NEON SIMD). */

@@ -11,7 +11,7 @@ if(NOT DEFINED OpenCV_DIR OR OpenCV_DIR STREQUAL "")
         "in android-astrostacker/local.properties or gradle.properties.")
 endif()
 
-find_package(OpenCV REQUIRED core imgproc imgcodecs calib3d features2d video)
+find_package(OpenCV REQUIRED core imgproc imgcodecs calib3d)
 
 add_library(astrostacker_native SHARED
     raw_demosaic.cpp
@@ -19,7 +19,6 @@ add_library(astrostacker_native SHARED
     sigma_stacker.cpp
     stretch_export.cpp
     npu_calibrator.cpp
-    multi_cam_fusion.cpp
     jni_bridge.cpp
 )
 

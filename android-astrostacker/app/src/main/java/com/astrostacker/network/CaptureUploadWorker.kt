@@ -99,7 +99,8 @@ class CaptureUploadWorker(
             onFailure = { err ->
                 when (err) {
                     is TofuCertificateMismatchException,
-                    is HttpConsentRequiredException -> {
+                    is HttpConsentRequiredException,
+                    is AdminAuthRequiredException -> {
                         SyncStateStore.write(
                             sessionDir,
                             PersistedSyncState(

@@ -1250,7 +1250,6 @@
         cap.featherPct ?? 8,
         cap.captureId === this.selectedCaptureId ? 1 : 0,
         this.deletingCaptureIds.has(cap.captureId) ? 1 : 0,
-        this.confirmDeleteTimers.has(cap.captureId) ? 1 : 0,
         this.expandedWcsIds.has(cap.captureId) ? 1 : 0,
         cap.matchedStars ?? "",
         cap.rmsErrorArcsec ?? "",
@@ -2428,6 +2427,7 @@
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "cp-btn cp-btn-sm cp-btn-danger";
+      delBtn.dataset.captureId = cap.captureId;
       delBtn.title = "Remover captura";
 
       const isDeleting = this.deletingCaptureIds.has(cap.captureId);
@@ -2443,18 +2443,26 @@
         delBtn.textContent = "Excluir";
       }
 
-      delBtn.addEventListener("click", () => {
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
         if (this.deletingCaptureIds.has(cap.captureId)) return;
 
         if (!this.confirmDeleteTimers.has(cap.captureId)) {
+          const cid = cap.captureId;
           const timerId = window.setTimeout(() => {
-            this.confirmDeleteTimers.delete(cap.captureId);
-            if (document.body.contains(delBtn) && !this.deletingCaptureIds.has(cap.captureId)) {
-              delBtn.classList.remove("is-confirming");
-              delBtn.textContent = "Excluir";
+            this.confirmDeleteTimers.delete(cid);
+            // Reset whichever live button currently represents this capture (survives DOM reconciliation)
+            if (!this.deletingCaptureIds.has(cid) && this.containerEl) {
+              const liveBtns = this.containerEl.querySelectorAll(".cp-btn-danger");
+              for (const b of liveBtns) {
+                if (b.dataset.captureId === cid) {
+                  b.classList.remove("is-confirming");
+                  b.textContent = "Excluir";
+                }
+              }
             }
           }, 4500);
-          this.confirmDeleteTimers.set(cap.captureId, timerId);
+          this.confirmDeleteTimers.set(cid, timerId);
           delBtn.classList.add("is-confirming");
           delBtn.textContent = "Confirmar?";
           return;

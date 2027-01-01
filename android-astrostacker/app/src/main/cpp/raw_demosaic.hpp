@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -14,6 +15,9 @@ namespace astro {
  */
 constexpr float kRawPedestalU16 = 1024.0f;
 constexpr float kRawPedestal = kRawPedestalU16 / 65535.0f;
+
+/** Fixed-point scale for packed Master Flat gain maps: gain = rawU16 / kFlatGainScaleU16 (up to ~8x). */
+constexpr float kFlatGainScaleU16 = 8192.0f;
 
 struct LensShadingGrid {
     const float* gains = nullptr; // rows * cols * 4 in Android [R, Geven, Godd, B] order
@@ -37,6 +41,26 @@ struct MasterDark {
     bool valid(int width, int height) const {
         return !raw16.empty() && raw16.cols == width && raw16.rows == height && raw16.type() == CV_16UC1;
     }
+};
+
+/**
+ * Pre-normalized per-pixel Bayer Master Flat gain map (CV_16UC1, gain = value / kFlatGainScaleU16).
+ * Each Bayer sub-channel (y%2, x%2) is normalized independently to 1.0 at the optical center so
+ * flat-fielding eliminates circular vignetting and dust donuts without shifting white balance.
+ */
+struct MasterFlat {
+    cv::Mat gain16; // CV_16UC1, height x width
+
+    bool valid(int width, int height) const {
+        return !gain16.empty() && gain16.cols == width && gain16.rows == height && gain16.type() == CV_16UC1;
+    }
+};
+
+struct FlatBuildMetrics {
+    float centerMedianNorm = 0.0f;
+    float cornerToCenterRatio = 1.0f;
+    float maxGain = 1.0f;
+    float saturatedPct = 0.0f;
 };
 
 /** Global cooperative cancellation flag checked by long native loops (stacking, darks). */
@@ -76,7 +100,37 @@ cv::Mat loadAndDemosaicRaw16(
     const float blackLevel[4],
     float whiteLevel,
     const LensShadingGrid& shading = {},
-    const MasterDark* masterDark = nullptr
+    const MasterDark* masterDark = nullptr,
+    const MasterFlat* masterFlat = nullptr
+);
+
+/**
+ * Fast probe for automatic flat-frame exposure targeting: returns central 25%x25% median
+ * normalized linear signal [0..1] and fraction of saturated pixels (>= 98.5% whiteLevel).
+ */
+bool measureRawFlatExposure(
+    const std::string& rawPath,
+    int width,
+    int height,
+    const float blackLevel[4],
+    float whiteLevel,
+    float& outCenterMedianNorm,
+    float& outSaturatedPct
+);
+
+/**
+ * Builds a per-Bayer-channel center-normalized Master Flat gain map (CV_16UC1 scaled by
+ * kFlatGainScaleU16) from N packed RAW16 flat frames using strip-streamed per-pixel median.
+ */
+bool buildMasterFlatGain16(
+    const std::vector<std::string>& flatPaths,
+    int width,
+    int height,
+    const std::vector<std::array<float, 4>>& frameBlackLevels,
+    const std::vector<float>& frameWhiteLevels,
+    const std::string& outPath,
+    FlatBuildMetrics& outMetrics,
+    std::string& errorMessage
 );
 
 /**

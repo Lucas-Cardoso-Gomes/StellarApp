@@ -1,6 +1,6 @@
 /* StellarApp Service Worker — offline app shell, catalog cache & bounded tile LRU.
  * Security invariant: NEVER caches admin, auth, internal, or mutating endpoints. */
-const SHELL_CACHE = "stellar-shell-v2";
+const SHELL_CACHE = "stellar-shell-v3";
 const CATALOG_CACHE = "stellar-catalog-v2";
 const TILE_CACHE = "stellar-tiles-v2";
 const API_CACHE = "stellar-api-v2";

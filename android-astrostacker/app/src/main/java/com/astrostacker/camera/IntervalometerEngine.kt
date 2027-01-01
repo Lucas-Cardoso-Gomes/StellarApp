@@ -5,7 +5,6 @@ import android.os.Build
 import android.util.Log
 import com.astrostacker.BuildConfig
 import com.astrostacker.data.model.AstroTelemetryPayload
-import com.astrostacker.data.model.CalibratedCameraProfile
 import com.astrostacker.data.model.CameraCapabilitiesInfo
 import com.astrostacker.data.model.CameraStops
 import com.astrostacker.data.model.CaptureSessionRecord
@@ -24,7 +23,9 @@ import com.astrostacker.nativebridge.StackProgressCallback
 import com.astrostacker.sensors.CelestialTelemetryCollector
 import com.astrostacker.storage.DarkLibraryManager
 import com.astrostacker.storage.DiskSpaceChecker
+import com.astrostacker.storage.FlatLibraryManager
 import com.astrostacker.storage.MasterDarkRecord
+import com.astrostacker.storage.MasterFlatRecord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -47,7 +48,8 @@ class IntervalometerEngine(
     private val context: Context,
     private val cameraController: ManualCameraController,
     private val telemetryCollector: CelestialTelemetryCollector,
-    private val darkLibraryManager: DarkLibraryManager
+    private val darkLibraryManager: DarkLibraryManager,
+    private val flatLibraryManager: FlatLibraryManager
 ) {
     private val _state = MutableStateFlow(IntervalometerState())
     val state: StateFlow<IntervalometerState> = _state.asStateFlow()
@@ -338,7 +340,7 @@ class IntervalometerEngine(
             val exposureStartIso = formatIsoUtc(firstStartMs)
             val exposureEndIso = formatIsoUtc(lastEndMs)
 
-            // Look up matching Master Dark for (cameraId, exposureNs, iso, width, height)
+            // Look up matching Master Dark & Master Flat for this camera
             val matchingDark = darkLibraryManager.findMatchingMasterDark(
                 cameraId = caps.cameraId,
                 exposureNs = centralExpNs,
@@ -346,8 +348,13 @@ class IntervalometerEngine(
                 width = actualWidth,
                 height = actualHeight
             )
+            val matchingFlat = flatLibraryManager.findMatchingMasterFlat(
+                cameraId = caps.cameraId,
+                width = actualWidth,
+                height = actualHeight
+            )
 
-            // 4. Offline C++ NDK RAW calibration, dark subtraction, star alignment, Sigma Clipping & render
+            // 4. Offline C++ NDK RAW calibration, dark subtraction, flat-fielding, star alignment, Sigma Clipping & render
             val outputTiff = File(sessionDir, "stacked_linear.tiff")
             val outputPreview = File(sessionDir, "preview_stretched.jpg")
 
@@ -365,12 +372,13 @@ class IntervalometerEngine(
                     } else {
                         append(String.format(Locale.US, "Empilhando %d frames (κ=%.1f)", capturedFrames.size, settings.sigmaKappa))
                     }
-                    if (matchingDark != null) append(" + Master Dark")
+                    if (matchingDark != null) append(" + Dark")
+                    if (matchingFlat != null) append(" + Flat")
                 },
                 warning = lastFrameWarning
             )
 
-            val outMetrics = FloatArray(6)
+            val outMetrics = FloatArray(7)
             NativeStackerBridge.nativeResetCancel()
 
             val alignedCount = withContext(Dispatchers.Default) {
@@ -401,6 +409,7 @@ class IntervalometerEngine(
                     colorMatrixRgb = caps.cameraToLinearSrgbMatrix,
                     masterDarkPath = matchingDark?.rawFilePath,
                     masterDarkBlackLevel = matchingDark?.blackLevelArray,
+                    masterFlatPath = matchingFlat?.flatFilePath,
                     stretchMode = settings.stretchMode.nativeCode,
                     sigmaKappa = settings.sigmaKappa,
                     sigmaIterations = 2,
@@ -429,6 +438,7 @@ class IntervalometerEngine(
             val starCount = outMetrics[2].toInt().coerceAtLeast(0)
             val fwhmPx = outMetrics[3].toDouble().takeIf { it.isFinite() && it > 0.0 }
             val darkSubtracted = outMetrics[4] > 0.5f
+            val flatApplied = outMetrics[6] > 0.5f
 
             // Pre-upload quality check (Item 11)
             val qualityWarning = when {
@@ -506,6 +516,7 @@ class IntervalometerEngine(
                     exposureStartUtc = exposureStartIso,
                     exposureEndUtc = exposureEndIso,
                     darkSubtracted = darkSubtracted,
+                    flatApplied = flatApplied,
                     stackMode = if (diskEst.willUseZeroTempMode) "two_pass_streaming" else "strip_mad_sigma"
                 ),
                 image = ImageTelemetry(width = actualWidth, height = actualHeight),
@@ -525,7 +536,8 @@ class IntervalometerEngine(
                 statusDetail = buildString {
                     append("Concluído: $alignedCount/${settings.frameCount} frames")
                     if (totalSkipped > 0) append(" ($totalSkipped descartados)")
-                    if (darkSubtracted) append(" • Dark aplicado")
+                    if (darkSubtracted) append(" • Dark")
+                    if (flatApplied) append(" • Flat")
                     append(" • $starCount estrelas")
                     fwhmPx?.let { append(String.format(Locale.US, " (FWHM %.1fpx)", it)) }
                 },
@@ -576,616 +588,6 @@ class IntervalometerEngine(
                 warning = e.message
             )
             throw e
-        }
-    }
-
-    /**
-     * Automated Multi-Camera Wide-FOV + High-Resolution-Center Fusion Session:
-     *   1. Sequentially activates each physical Back RGB RAW sensor (ordered widest FOV -> narrowest FOV,
-     *      e.g. 14mm Ultrawide -> 23mm Main [+ Telephoto]).
-     *   2. Applies each sensor's NPU-calibrated profile (or aperture-matched exposure/ISO so faster
-     *      lenses like f/1.8 never clip highlights that f/2.2 preserved) and captures `frameCount` RAW16s.
-     *   3. Calibrates, aligns, and stacks each lens independently with its own CFA, black/white levels,
-     *      D65 color matrix, and Master Dark into a 16-bit linear TIFF layer.
-     *   4. Runs native C++ multi-scale registration (Star Triangle RANSAC -> AKAZE -> sub-pixel ECC),
-     *      linear radiometric matching, and raised-cosine feather fusion into a single super-resolved
-     *      16-bit linear `stacked_linear.tiff` + `preview_stretched.jpg`.
-     *   5. Restores the wide framing viewfinder camera automatically.
-     */
-    suspend fun runMultiCameraFusionSession(
-        fusionCaps: CameraCapabilitiesInfo,
-        memberCameras: List<CameraCapabilitiesInfo>,
-        settings: CaptureSettings,
-        fusionProfile: CalibratedCameraProfile? = null,
-        profileForCamera: (String) -> CalibratedCameraProfile? = { null }
-    ): CaptureSessionRecord {
-        require(memberCameras.size >= 2) { "Modo Fusão Multi-Lente requer pelo menos 2 câmeras RAW." }
-        val orderedMembers = memberCameras.sortedBy { it.focalLength35mm() }
-        val widest = orderedMembers.first()
-        val maxW = orderedMembers.maxOf { it.rawSize.width }
-        val maxH = orderedMembers.maxOf { it.rawSize.height }
-
-        val diskEst = DiskSpaceChecker.estimateForSession(
-            context = context,
-            frameCount = settings.frameCount + orderedMembers.size * 4,
-            width = maxW,
-            height = maxH
-        )
-        if (!diskEst.hasEnoughToStart) {
-            val msg = diskEst.warningMessage ?: "Espaço insuficiente em disco para iniciar a fusão multi-câmera."
-            _state.value = IntervalometerState(
-                phase = IntervalometerPhase.ERROR,
-                statusDetail = msg,
-                warning = msg
-            )
-            throw IllegalStateException(msg)
-        }
-
-        val captureId = UUID.randomUUID().toString()
-        val sessionsRoot = File(context.filesDir, "sessions").apply { mkdirs() }
-        val sessionDir = File(sessionsRoot, captureId).apply { mkdirs() }
-        val rawDir = File(sessionDir, "raw").apply { mkdirs() }
-        val workDir = File(sessionDir, "work").apply { mkdirs() }
-
-        val totalPlannedFrames = settings.frameCount * orderedMembers.size
-        var capturedAnyFrames = false
-
-        data class PreparedLayer(
-            val tiffPath: String,
-            val focalMm: Float,
-            val sensorWidthMm: Float,
-            val sensorHeightMm: Float,
-            val sensorOrientation: Int,
-            val alignedCount: Int,
-            val skippedCount: Int,
-            val starCount: Int,
-            val fwhmPx: Double?,
-            val darkSubtracted: Boolean,
-            val integrationSec: Double,
-            val centralExpSec: Double,
-            val centralIso: Int
-        )
-
-        try {
-            // 1. Tripod stabilization countdown
-            for (sec in settings.countdownSeconds downTo 1) {
-                _state.value = IntervalometerState(
-                    phase = IntervalometerPhase.COUNTDOWN,
-                    countdownRemainingSec = sec,
-                    totalFrames = totalPlannedFrames,
-                    estimatedRemainingSec = sec + (settings.totalEstimatedSecondsFor(fusionCaps) - settings.countdownSeconds),
-                    statusDetail = "Estabilizando para fusão ${orderedMembers.size} lentes... ${sec}s",
-                    warning = diskEst.warningMessage
-                )
-                delay(1000L)
-            }
-
-            // 2. Refresh GPS fix & start pointing averaging
-            if (!telemetryCollector.liveState.value.hasGpsFix) {
-                _state.value = IntervalometerState(
-                    phase = IntervalometerPhase.WAITING_GPS,
-                    totalFrames = totalPlannedFrames,
-                    estimatedRemainingSec = settings.totalEstimatedSecondsFor(fusionCaps) - settings.countdownSeconds,
-                    statusDetail = "Aguardando GPS...",
-                    warning = diskEst.warningMessage
-                )
-                telemetryCollector.refreshLocation(timeoutMs = 3000L)
-            } else {
-                telemetryCollector.refreshLocation(timeoutMs = 1200L)
-            }
-            telemetryCollector.beginCaptureAveraging()
-
-            val useSavedPerLensProfiles = fusionProfile != null &&
-                abs(settings.exposureSeconds - fusionProfile.exposureSeconds) <= maxOf(0.02f, fusionProfile.exposureSeconds * 0.08f) &&
-                abs(settings.iso - fusionProfile.iso) <= maxOf(15, (fusionProfile.iso * 0.08f).roundToInt())
-
-            val preparedLayers = mutableListOf<PreparedLayer>()
-            var totalGoodFrames = 0
-            var totalFailedFrames = 0
-            var firstExposureStartMs = 0L
-            var lastExposureEndMs = 0L
-            var lastWarning: String? = diskEst.warningMessage
-
-            for ((stageIdx, memberCam) in orderedMembers.withIndex()) {
-                val eqMm = memberCam.focalLength35mm().roundToInt()
-                val savedMemberProf = profileForCamera(memberCam.cameraId)
-
-                val memberSettings: CaptureSettings = if (useSavedPerLensProfiles && savedMemberProf != null) {
-                    val userOverrodeFocus = abs(settings.focusDistance - fusionProfile!!.focusDistance) > 0.05f
-                    val focus = if (memberCam.minFocusDistance <= 0.01f) {
-                        0f
-                    } else if (userOverrodeFocus) {
-                        settings.focusDistance.coerceIn(0f, memberCam.minFocusDistance)
-                    } else {
-                        savedMemberProf.focusDistance.coerceIn(0f, memberCam.minFocusDistance)
-                    }
-                    settings.copy(
-                        exposureSeconds = savedMemberProf.exposureSeconds.coerceIn(
-                            memberCam.minExposureSeconds,
-                            memberCam.maxExposureSeconds
-                        ),
-                        iso = savedMemberProf.iso.coerceIn(memberCam.isoRange.first, memberCam.isoRange.last),
-                        focusDistance = focus,
-                        allowExtendedExposure = savedMemberProf.allowExtendedExposure
-                    )
-                } else {
-                    // Match focal-plane ADC saturation across different f-numbers (E ~ 1 / N^2)
-                    // so a faster center lens (e.g. f/1.8 vs f/2.2) keeps identical highlight headroom!
-                    val apertureRatioSq = (
-                        (memberCam.aperture / widest.aperture.coerceAtLeast(0.7f)).let { it * it }
-                        ).coerceIn(0.25f, 4.0f)
-                    val desiredExpIso = settings.exposureSeconds * settings.iso * apertureRatioSq
-                    val clampedBaseExp = settings.exposureSeconds.coerceIn(
-                        memberCam.minExposureSeconds,
-                        memberCam.maxExposureSeconds
-                    )
-                    val idealIso = (desiredExpIso / clampedBaseExp.coerceAtLeast(1e-5f)).roundToInt()
-                    val (matchedExp, matchedIso) = if (idealIso >= memberCam.isoRange.first) {
-                        clampedBaseExp to idealIso.coerceIn(memberCam.isoRange.first, memberCam.isoRange.last)
-                    } else {
-                        val floorIso = memberCam.isoRange.first
-                        val trimmedExp = (desiredExpIso / floorIso.toFloat()).coerceIn(
-                            memberCam.minExposureSeconds,
-                            memberCam.maxExposureSeconds
-                        )
-                        trimmedExp to floorIso
-                    }
-                    val focus = if (memberCam.minFocusDistance <= 0.01f) {
-                        0f
-                    } else {
-                        settings.focusDistance.coerceIn(0f, memberCam.minFocusDistance)
-                    }
-                    settings.copy(
-                        exposureSeconds = matchedExp,
-                        iso = matchedIso,
-                        focusDistance = focus
-                    )
-                }
-
-                // Switch physical sensor on the active viewfinder SurfaceTexture
-                _state.value = IntervalometerState(
-                    phase = IntervalometerPhase.CAPTURING,
-                    currentFrame = stageIdx * settings.frameCount,
-                    totalFrames = totalPlannedFrames,
-                    goodFrames = totalGoodFrames,
-                    failedFrames = totalFailedFrames,
-                    estimatedRemainingSec = (orderedMembers.size - stageIdx) *
-                        (settings.frameCount * memberSettings.exposureSeconds + 1.0f),
-                    statusDetail = String.format(
-                        Locale.US,
-                        "Ativando lente %d/%d (%dmm f/%.1f)...",
-                        stageIdx + 1,
-                        orderedMembers.size,
-                        eqMm,
-                        memberCam.aperture
-                    ),
-                    warning = lastWarning
-                )
-                cameraController.switchCameraForSequence(memberCam, memberSettings)
-                cameraController.pausePreviewForCapture()
-                delay(120L)
-
-                val camRawDir = File(rawDir, "cam_$stageIdx").apply { mkdirs() }
-                val stageCaptured = mutableListOf<RawFrameCaptureResult>()
-                var stageFailed = 0
-                val expLabel = CameraStops.formatExposure(memberSettings.exposureSeconds)
-
-                try {
-                    if (settings.frameCount <= 1) {
-                        _state.value = IntervalometerState(
-                            phase = IntervalometerPhase.CAPTURING,
-                            currentFrame = stageIdx * settings.frameCount + 1,
-                            totalFrames = totalPlannedFrames,
-                            goodFrames = totalGoodFrames,
-                            failedFrames = totalFailedFrames,
-                            estimatedRemainingSec = (orderedMembers.size - stageIdx) * memberSettings.exposureSeconds,
-                            statusDetail = "Lente ${stageIdx + 1}/${orderedMembers.size} (${eqMm}mm): RAW 1/1 ($expLabel @ ISO ${memberSettings.iso})",
-                            warning = lastWarning
-                        )
-                        val singleFile = File(camRawDir, "frame_0000.raw16")
-                        val res = cameraController.captureSingleRawFrame(singleFile, memberSettings)
-                        stageCaptured.add(res)
-                        capturedAnyFrames = true
-                    } else {
-                        val (seqCaptured, seqFailed) = cameraController.captureRawSequence(
-                            totalFrames = settings.frameCount,
-                            settings = memberSettings,
-                            maxConsecutiveFailures = MAX_CONSECUTIVE_FRAME_FAILURES,
-                            fileForIndex = { idx ->
-                                File(camRawDir, "frame_${idx.toString().padStart(4, '0')}.raw16")
-                            },
-                            onProgress = { curOneBased, goodInStage, failedInStage, warn ->
-                                if (goodInStage > 0) capturedAnyFrames = true
-                                if (warn != null) lastWarning = warn
-                                val globalCur = stageIdx * settings.frameCount + curOneBased
-                                val remInThis = (settings.frameCount - (curOneBased - 1)).coerceAtLeast(1)
-                                val remOtherLenses = (orderedMembers.size - 1 - stageIdx).coerceAtLeast(0) * settings.frameCount
-                                _state.value = IntervalometerState(
-                                    phase = IntervalometerPhase.CAPTURING,
-                                    currentFrame = globalCur,
-                                    totalFrames = totalPlannedFrames,
-                                    goodFrames = totalGoodFrames + goodInStage,
-                                    failedFrames = totalFailedFrames + failedInStage,
-                                    estimatedRemainingSec = (remInThis + remOtherLenses) * memberSettings.exposureSeconds,
-                                    statusDetail = "Lente ${stageIdx + 1}/${orderedMembers.size} (${eqMm}mm): RAW $curOneBased/${settings.frameCount} ($expLabel @ ISO ${memberSettings.iso})",
-                                    warning = lastWarning
-                                )
-                            }
-                        )
-                        stageCaptured.addAll(seqCaptured)
-                        stageFailed = seqFailed
-                        if (seqCaptured.isNotEmpty()) capturedAnyFrames = true
-                    }
-                } finally {
-                    cameraController.resumePreviewAfterCapture(memberSettings)
-                }
-
-                totalGoodFrames += stageCaptured.size
-                totalFailedFrames += stageFailed
-
-                if (stageCaptured.isEmpty()) {
-                    throw IllegalStateException("Nenhum frame RAW capturado na lente ${eqMm}mm (ID ${memberCam.cameraId}).")
-                }
-
-                val stageFirstMs = stageCaptured.first().exposureStartWallMs.takeIf { it > 0L }
-                    ?: System.currentTimeMillis()
-                val stageLast = stageCaptured.last()
-                val stageEndMs = (stageLast.exposureStartWallMs.takeIf { it > 0L } ?: System.currentTimeMillis()) +
-                    (stageLast.exposureNs / 1_000_000L).coerceAtLeast(0L)
-                if (firstExposureStartMs == 0L || stageFirstMs < firstExposureStartMs) {
-                    firstExposureStartMs = stageFirstMs
-                }
-                if (stageEndMs > lastExposureEndMs) {
-                    lastExposureEndMs = stageEndMs
-                }
-
-                // Calibrate & stack this lens's RAW frames into its linear 16-bit TIFF layer
-                val rawPaths = stageCaptured.map { it.rawFilePath }
-                val perFrameBlack = FloatArray(stageCaptured.size * 4)
-                val perFrameWhite = FloatArray(stageCaptured.size)
-                val refFrame = stageCaptured[stageCaptured.size / 2]
-                var refShadingMap: FloatArray? = refFrame.lensShadingMap
-                var refShadingCols = refFrame.lensShadingCols
-                var refShadingRows = refFrame.lensShadingRows
-
-                for (i in stageCaptured.indices) {
-                    val f = stageCaptured[i]
-                    for (c in 0 until 4) {
-                        perFrameBlack[i * 4 + c] = if (c < f.blackLevel.size) f.blackLevel[c] else 0f
-                    }
-                    perFrameWhite[i] = f.whiteLevel
-                    if (refShadingMap == null && f.lensShadingMap != null) {
-                        refShadingMap = f.lensShadingMap
-                        refShadingCols = f.lensShadingCols
-                        refShadingRows = f.lensShadingRows
-                    }
-                }
-
-                val actualW = if (refFrame.width > 0) refFrame.width else memberCam.rawSize.width
-                val actualH = if (refFrame.height > 0) refFrame.height else memberCam.rawSize.height
-                val centralExpNs = if (refFrame.exposureNs > 0L) {
-                    refFrame.exposureNs
-                } else {
-                    (memberSettings.exposureSeconds.toDouble() * 1_000_000_000.0).roundToLong()
-                }
-                val centralIso = if (refFrame.iso > 0) refFrame.iso else memberSettings.iso
-
-                val matchingDark = darkLibraryManager.findMatchingMasterDark(
-                    cameraId = memberCam.cameraId,
-                    exposureNs = centralExpNs,
-                    iso = centralIso,
-                    width = actualW,
-                    height = actualH
-                )
-
-                val layerWorkDir = File(workDir, "stack_$stageIdx").apply { mkdirs() }
-                val layerTiff = File(workDir, "layer_${stageIdx}_linear.tiff")
-                val layerPreview = File(workDir, "layer_${stageIdx}_preview.jpg")
-                val layerMetrics = FloatArray(6)
-                val progressBase = (stageIdx.toFloat() / orderedMembers.size) * 0.68f
-                val progressSpan = 0.68f / orderedMembers.size
-
-                NativeStackerBridge.nativeResetCancel()
-                val alignedInStage = withContext(Dispatchers.Default) {
-                    val cb = StackProgressCallback { stage, p, detail ->
-                        _state.value = _state.value.copy(
-                            phase = IntervalometerPhase.STACKING,
-                            stackingStage = stage,
-                            stackingProgress = (progressBase + p.coerceIn(0f, 1f) * progressSpan).coerceIn(0.02f, 0.70f),
-                            statusDetail = "[${eqMm}mm] $detail"
-                        )
-                    }
-                    NativeStackerBridge.nativeStackSession(
-                        rawFramePaths = rawPaths.toTypedArray(),
-                        workDir = layerWorkDir.absolutePath,
-                        outputTiffPath = layerTiff.absolutePath,
-                        outputPreviewJpgPath = layerPreview.absolutePath,
-                        width = actualW,
-                        height = actualH,
-                        cfaPattern = memberCam.cfaPattern,
-                        blackLevel = memberCam.blackLevel,
-                        whiteLevel = memberCam.whiteLevel,
-                        perFrameBlackLevels = perFrameBlack,
-                        perFrameWhiteLevels = perFrameWhite,
-                        lensShadingMap = refShadingMap,
-                        lensShadingCols = refShadingCols,
-                        lensShadingRows = refShadingRows,
-                        wbGainsRgb = memberCam.daylightWbGains,
-                        colorMatrixRgb = memberCam.cameraToLinearSrgbMatrix,
-                        masterDarkPath = matchingDark?.rawFilePath,
-                        masterDarkBlackLevel = matchingDark?.blackLevelArray,
-                        stretchMode = settings.stretchMode.nativeCode,
-                        sigmaKappa = settings.sigmaKappa,
-                        sigmaIterations = 2,
-                        outMetrics = layerMetrics,
-                        progressCallback = cb
-                    )
-                }
-
-                layerWorkDir.deleteRecursively()
-                runCatching { layerPreview.delete() }
-
-                if (alignedInStage == -3 || layerMetrics[5] > 0.5f) {
-                    throw CancellationException("Empilhamento multi-câmera cancelado pelo usuário")
-                }
-                if (alignedInStage <= 0 || !layerTiff.exists() || layerTiff.length() == 0L) {
-                    throw IllegalStateException("Falha ao empilhar camada RAW da lente ${eqMm}mm (código $alignedInStage).")
-                }
-
-                // Reclaim raw storage for this lens immediately once its 16-bit linear TIFF is verified
-                camRawDir.deleteRecursively()
-
-                val layerExpSec = centralExpNs / 1_000_000_000.0
-                val layerSkipped = (stageCaptured.size - alignedInStage).coerceAtLeast(layerMetrics[1].toInt().coerceAtLeast(0))
-                preparedLayers.add(
-                    PreparedLayer(
-                        tiffPath = layerTiff.absolutePath,
-                        focalMm = refFrame.focalLengthMm.takeIf { it > 0.5f } ?: memberCam.focalLengthMm,
-                        sensorWidthMm = memberCam.sensorWidthMm,
-                        sensorHeightMm = memberCam.sensorHeightMm,
-                        sensorOrientation = memberCam.sensorOrientation,
-                        alignedCount = alignedInStage,
-                        skippedCount = layerSkipped,
-                        starCount = layerMetrics[2].toInt().coerceAtLeast(0),
-                        fwhmPx = layerMetrics[3].toDouble().takeIf { it.isFinite() && it > 0.0 },
-                        darkSubtracted = layerMetrics[4] > 0.5f,
-                        integrationSec = layerExpSec * alignedInStage,
-                        centralExpSec = layerExpSec,
-                        centralIso = centralIso
-                    )
-                )
-            }
-
-            val pointingSnapshot = telemetryCollector.finishCaptureAveraging()
-
-            // 4. Native C++ Multi-Camera Wide-FOV + High-Resolution-Center Fusion
-            val outputTiff = File(sessionDir, "stacked_linear.tiff")
-            val outputPreview = File(sessionDir, "preview_stretched.jpg")
-            val fusionMetrics = FloatArray(6)
-
-            _state.value = IntervalometerState(
-                phase = IntervalometerPhase.STACKING,
-                currentFrame = totalGoodFrames,
-                totalFrames = totalPlannedFrames,
-                goodFrames = totalGoodFrames,
-                failedFrames = totalFailedFrames,
-                stackingStage = "MULTI_CAM_FUSION",
-                stackingProgress = 0.70f,
-                statusDetail = "Alinhando e fundindo campo amplo + centro HD (${preparedLayers.size} lentes)...",
-                warning = lastWarning
-            )
-
-            NativeStackerBridge.nativeResetCancel()
-            val fusedOk = withContext(Dispatchers.Default) {
-                val cb = StackProgressCallback { stage, p, detail ->
-                    _state.value = _state.value.copy(
-                        phase = IntervalometerPhase.STACKING,
-                        stackingStage = stage,
-                        stackingProgress = (0.70f + p.coerceIn(0f, 1f) * 0.30f).coerceIn(0.70f, 0.99f),
-                        statusDetail = detail
-                    )
-                }
-                NativeStackerBridge.nativeFuseMultiCameraTiffs(
-                    layerTiffPaths = preparedLayers.map { it.tiffPath }.toTypedArray(),
-                    focalLengthsMm = preparedLayers.map { it.focalMm }.toFloatArray(),
-                    sensorWidthsMm = preparedLayers.map { it.sensorWidthMm }.toFloatArray(),
-                    sensorHeightsMm = preparedLayers.map { it.sensorHeightMm }.toFloatArray(),
-                    sensorOrientations = preparedLayers.map { it.sensorOrientation }.toIntArray(),
-                    outputTiffPath = outputTiff.absolutePath,
-                    outputPreviewJpgPath = outputPreview.absolutePath,
-                    stretchMode = settings.stretchMode.nativeCode,
-                    outMetrics = fusionMetrics,
-                    progressCallback = cb
-                )
-            }
-
-            if (!fusedOk || !outputTiff.exists() || outputTiff.length() == 0L || !outputPreview.exists()) {
-                throw IllegalStateException("Falha na fusão multi-câmera nativa C++.")
-            }
-
-            rawDir.deleteRecursively()
-            workDir.deleteRecursively()
-
-            val outW = fusionMetrics[0].toInt().takeIf { it > 0 } ?: widest.rawSize.width
-            val outH = fusionMetrics[1].toInt().takeIf { it > 0 } ?: widest.rawSize.height
-            val fusedLayerCount = fusionMetrics[2].toInt().coerceAtLeast(1)
-            val alignInliers = fusionMetrics[3].toInt().coerceAtLeast(0)
-            val fusedStars = maxOf(
-                fusionMetrics[4].toInt().coerceAtLeast(0),
-                preparedLayers.maxOf { it.starCount }
-            )
-            val fusedFwhm = fusionMetrics[5].toDouble().takeIf { it.isFinite() && it > 0.0 }
-                ?: preparedLayers.last().fwhmPx
-
-            val totalAligned = preparedLayers.sumOf { it.alignedCount }
-            val totalSkipped = preparedLayers.sumOf { it.skippedCount }
-            val totalIntegrationSec = preparedLayers.sumOf { it.integrationSec }
-            val anyDark = preparedLayers.any { it.darkSubtracted }
-
-            val wideLayer = preparedLayers.first()
-            val fovH = CelestialTelemetryCollector.computeFovDeg(
-                widest.sensorWidthMm.toDouble(),
-                wideLayer.focalMm.toDouble()
-            )
-            val fovV = CelestialTelemetryCollector.computeFovDeg(
-                widest.sensorHeightMm.toDouble(),
-                wideLayer.focalMm.toDouble()
-            )
-
-            val midMs = if (firstExposureStartMs > 0L && lastExposureEndMs >= firstExposureStartMs) {
-                (firstExposureStartMs + lastExposureEndMs) / 2L
-            } else {
-                System.currentTimeMillis()
-            }
-            val startIso = formatIsoUtc(firstExposureStartMs.takeIf { it > 0L } ?: midMs)
-            val endIso = formatIsoUtc(lastExposureEndMs.takeIf { it > 0L } ?: midMs)
-            val midIso = formatIsoUtc(midMs)
-
-            val isLikelyNightExposure = wideLayer.centralExpSec >= 0.35 || wideLayer.centralIso >= 400
-            val qualityWarning = when {
-                fusedLayerCount < preparedLayers.size ->
-                    "Apenas $fusedLayerCount/${preparedLayers.size} lentes puderam ser fundidas geometricamente."
-                isLikelyNightExposure && fusedFwhm != null && fusedFwhm > 7.5 ->
-                    String.format(Locale.US, "Atenção ao foco: FWHM mediano de %.1f px.", fusedFwhm)
-                else -> null
-            }
-
-            val combinedCameraId = orderedMembers.joinToString("+") { it.cameraId }
-            val effectivePitchUm = if (outW > 0 && widest.sensorWidthMm > 0f) {
-                widest.sensorWidthMm * 1000.0 / outW
-            } else {
-                widest.pixelPitchUm
-            }
-
-            val telemetry = AstroTelemetryPayload(
-                captureId = captureId,
-                timestampUtc = midIso,
-                device = DeviceInfo(
-                    manufacturer = Build.MANUFACTURER,
-                    model = Build.MODEL,
-                    sensorOrientationDeg = widest.sensorOrientation,
-                    cameraId = combinedCameraId
-                ),
-                location = LocationTelemetry(
-                    latitude = pointingSnapshot.latitude,
-                    longitude = pointingSnapshot.longitude,
-                    altitudeM = pointingSnapshot.altitudeM,
-                    accuracyM = pointingSnapshot.gpsAccuracyM,
-                    gpsFix = pointingSnapshot.hasGpsFix,
-                    fixAgeSec = pointingSnapshot.fixAgeSec
-                ),
-                pointing = PointingTelemetry(
-                    azimuthTrueDeg = pointingSnapshot.azimuthTrueDeg,
-                    altitudeDeg = pointingSnapshot.altitudeDeg,
-                    rollDeg = pointingSnapshot.rollDeg,
-                    sensorAccuracy = pointingSnapshot.sensorAccuracyWorst,
-                    azimuthStdDeg = pointingSnapshot.azimuthStdDeg,
-                    altitudeStdDeg = pointingSnapshot.altitudeStdDeg,
-                    sensorAccuracyWorst = pointingSnapshot.sensorAccuracyWorst,
-                    magnetometerAccuracyWorst = pointingSnapshot.magnetometerAccuracyWorst,
-                    headingAccuracyDeg = pointingSnapshot.headingAccuracyDeg,
-                    compassOffsetAppliedDeg = pointingSnapshot.compassOffsetAppliedDeg,
-                    altitudeOffsetAppliedDeg = pointingSnapshot.altitudeOffsetAppliedDeg,
-                    rollOffsetAppliedDeg = pointingSnapshot.rollOffsetAppliedDeg,
-                    magneticDeclinationDeg = pointingSnapshot.magneticDeclinationDeg,
-                    sampleCount = pointingSnapshot.sampleCount
-                ),
-                optics = OpticsTelemetry(
-                    focalLengthMm = wideLayer.focalMm.toDouble(),
-                    sensorWidthMm = widest.sensorWidthMm.toDouble(),
-                    sensorHeightMm = widest.sensorHeightMm.toDouble(),
-                    fovHorizontalDeg = fovH,
-                    fovVerticalDeg = fovV,
-                    aperture = orderedMembers.minOf { it.aperture }.toDouble(),
-                    focalLength35mmEquiv = widest.focalLength35mm(wideLayer.focalMm.toDouble()),
-                    pixelPitchUm = effectivePitchUm
-                ),
-                stackInfo = StackInfoTelemetry(
-                    frameCount = totalAligned,
-                    singleExposureSec = wideLayer.centralExpSec,
-                    totalIntegrationSec = totalIntegrationSec,
-                    iso = wideLayer.centralIso,
-                    sigmaKappa = settings.sigmaKappa.toDouble(),
-                    framesRequested = totalPlannedFrames,
-                    framesAligned = totalAligned,
-                    framesSkipped = totalSkipped,
-                    framesFailedCapture = totalFailedFrames,
-                    starCount = fusedStars,
-                    fwhmPx = fusedFwhm,
-                    exposureStartUtc = startIso,
-                    exposureEndUtc = endIso,
-                    darkSubtracted = anyDark,
-                    stackMode = "multi_cam_fov_fusion"
-                ),
-                image = ImageTelemetry(width = outW, height = outH),
-                appVersion = BuildConfig.VERSION_NAME
-            )
-
-            val telemetryFile = File(sessionDir, "telemetry.json")
-            telemetryFile.writeText(TelemetryJson.writer.encodeToString(telemetry))
-
-            _state.value = IntervalometerState(
-                phase = IntervalometerPhase.COMPLETED,
-                currentFrame = totalAligned,
-                totalFrames = totalPlannedFrames,
-                goodFrames = totalGoodFrames,
-                failedFrames = totalFailedFrames,
-                stackingProgress = 1f,
-                statusDetail = buildString {
-                    append("Fusão ${outW}×${outH}: $totalAligned/$totalPlannedFrames RAWs ($fusedLayerCount lentes")
-                    if (alignInliers > 0) append(" • $alignInliers vínculos")
-                    append(")")
-                    if (anyDark) append(" • Dark")
-                    if (fusedStars > 0) append(" • $fusedStars estrelas")
-                },
-                warning = qualityWarning
-            )
-
-            return CaptureSessionRecord(
-                captureId = captureId,
-                sessionDirPath = sessionDir.absolutePath,
-                tiffPath = outputTiff.absolutePath,
-                previewJpgPath = outputPreview.absolutePath,
-                telemetryJsonPath = telemetryFile.absolutePath,
-                telemetry = telemetry,
-                alignedFrames = totalAligned,
-                skippedFrames = totalSkipped,
-                stretchMode = settings.stretchMode,
-                previewVersion = System.currentTimeMillis(),
-                qualityWarning = qualityWarning,
-                calibrationApplied = useSavedPerLensProfiles
-            )
-        } catch (ce: CancellationException) {
-            NativeStackerBridge.nativeRequestCancel()
-            cameraController.resumePreviewAfterCapture(settings)
-            workDir.deleteRecursively()
-            if (!capturedAnyFrames) {
-                sessionDir.deleteRecursively()
-            } else {
-                writeIncompleteMarker(sessionDir, totalPlannedFrames, "Fusão multi-câmera cancelada pelo usuário.")
-            }
-            _state.value = IntervalometerState(
-                phase = IntervalometerPhase.IDLE,
-                statusDetail = "Fusão multi-câmera cancelada."
-            )
-            throw ce
-        } catch (e: Exception) {
-            cameraController.resumePreviewAfterCapture(settings)
-            workDir.deleteRecursively()
-            if (!capturedAnyFrames) {
-                sessionDir.deleteRecursively()
-            }
-            _state.value = IntervalometerState(
-                phase = IntervalometerPhase.ERROR,
-                statusDetail = e.message ?: "Erro na fusão multi-câmera",
-                warning = e.message
-            )
-            throw e
-        } finally {
-            // Restore wide-FOV framing viewfinder camera
-            runCatching {
-                cameraController.switchCameraForSequence(fusionCaps, settings)
-            }
         }
     }
 
@@ -1335,6 +737,271 @@ class IntervalometerEngine(
                 phase = IntervalometerPhase.ERROR,
                 isDarkSession = true,
                 statusDetail = e.message ?: "Erro ao capturar darks"
+            )
+            throw e
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * Captures N flat-field frames at base ISO with automatic exposure targeting (~50% linear ADU
+     * in the center, zero clipping) and builds a per-Bayer-channel center-normalized Master Flat
+     * gain map saved in FlatLibraryManager keyed by (cameraId, width, height).
+     * Eliminates circular lens vignetting and dust donuts without shifting white balance.
+     */
+    suspend fun runFlatSession(
+        caps: CameraCapabilitiesInfo,
+        settings: CaptureSettings,
+        flatFrameCount: Int = 15
+    ): MasterFlatRecord {
+        val count = flatFrameCount.coerceIn(5, 30)
+        val diskEst = DiskSpaceChecker.estimateForSession(
+            context = context,
+            frameCount = count + 2,
+            width = caps.rawSize.width,
+            height = caps.rawSize.height
+        )
+        if (!diskEst.hasEnoughToStart) {
+            throw IllegalStateException(diskEst.warningMessage ?: "Espaço insuficiente para capturar flats.")
+        }
+
+        val tempDir = File(context.filesDir, "flats_tmp_${System.currentTimeMillis()}").apply { mkdirs() }
+        val baseIso = caps.isoRange.first.coerceAtLeast(25)
+        val minExp = caps.minExposureSeconds.coerceAtLeast(1f / 8000f)
+        val maxFlatExp = minOf(2.0f, caps.maxExposureSeconds).coerceAtLeast(minExp)
+
+        try {
+            val countdown = maxOf(3, settings.countdownSeconds)
+            for (sec in countdown downTo 1) {
+                _state.value = IntervalometerState(
+                    phase = IntervalometerPhase.COUNTDOWN,
+                    isFlatSession = true,
+                    countdownRemainingSec = sec,
+                    totalFrames = count,
+                    estimatedRemainingSec = sec + count * 0.25f,
+                    statusDetail = "Aponte para luz branca uniforme (tela/tecido/céu)! Flats em ${sec}s..."
+                )
+                delay(1000L)
+            }
+
+            cameraController.pausePreviewForCapture()
+            delay(120L)
+
+            var flatExpSec = (1f / 60f).coerceIn(minExp, maxFlatExp)
+            var flatSettings = settings.copy(
+                exposureSeconds = flatExpSec,
+                iso = baseIso,
+                focusDistance = settings.focusDistance.coerceIn(0f, caps.minFocusDistance.coerceAtLeast(0f)),
+                allowExtendedExposure = false
+            )
+
+            val captured = mutableListOf<RawFrameCaptureResult>()
+            try {
+                // Phase 1: Automatic linear ADU exposure targeting (sweet spot: 35%..65%, <2% saturated)
+                val probeFile = File(tempDir, "flat_probe.raw16")
+                val probeStats = FloatArray(2)
+                var lastCenterNorm = 0f
+                var lastSatPct = 0f
+
+                for (attempt in 1..6) {
+                    _state.value = IntervalometerState(
+                        phase = IntervalometerPhase.CAPTURING,
+                        isFlatSession = true,
+                        currentFrame = 0,
+                        totalFrames = count,
+                        statusDetail = String.format(
+                            Locale.US,
+                            "Ajustando exposição do Flat (%d/6): %s @ ISO %d...",
+                            attempt,
+                            CameraStops.formatExposure(flatExpSec),
+                            baseIso
+                        )
+                    )
+                    flatSettings = flatSettings.copy(exposureSeconds = flatExpSec, iso = baseIso)
+                    val probeRes = cameraController.captureSingleRawFrame(probeFile, flatSettings)
+                    val pw = if (probeRes.width > 0) probeRes.width else caps.rawSize.width
+                    val ph = if (probeRes.height > 0) probeRes.height else caps.rawSize.height
+                    val measured = withContext(Dispatchers.Default) {
+                        NativeStackerBridge.nativeMeasureFlatExposure(
+                            rawPath = probeRes.rawFilePath,
+                            width = pw,
+                            height = ph,
+                            blackLevel = probeRes.blackLevel,
+                            whiteLevel = probeRes.whiteLevel,
+                            outStats = probeStats
+                        )
+                    }
+                    runCatching { probeFile.delete() }
+                    if (!measured) continue
+
+                    lastCenterNorm = probeStats[0]
+                    lastSatPct = probeStats[1]
+                    Log.i(
+                        TAG,
+                        "Flat probe #$attempt (${CameraStops.formatExposure(flatExpSec)} @ ISO $baseIso): " +
+                            "centerNorm=${String.format(Locale.US, "%.1f%%", lastCenterNorm * 100f)}, " +
+                            "sat=${String.format(Locale.US, "%.2f%%", lastSatPct)}"
+                    )
+
+                    if (lastCenterNorm in 0.32f..0.68f && lastSatPct < 2.0f) {
+                        break
+                    }
+
+                    val nextExp = when {
+                        lastSatPct >= 25.0f -> flatExpSec / 5.0f
+                        lastSatPct >= 2.0f || lastCenterNorm >= 0.82f -> flatExpSec / 2.8f
+                        lastCenterNorm < 0.015f -> flatExpSec * 8.0f
+                        else -> flatExpSec * (0.50f / lastCenterNorm.coerceAtLeast(0.015f)).coerceIn(0.20f, 6.0f)
+                    }.coerceIn(minExp, maxFlatExp)
+
+                    if (abs(nextExp - flatExpSec) / flatExpSec.coerceAtLeast(1e-6f) < 0.04f) {
+                        // Hit exposure clamp
+                        break
+                    }
+                    flatExpSec = nextExp
+                }
+
+                if (lastCenterNorm < 0.04f) {
+                    throw IllegalStateException(
+                        "Luz muito fraca para Flat (${(lastCenterNorm * 100f).roundToInt()}% do sinal). " +
+                            "Aponte para uma tela branca brilhante ou céu claro difuso com pano/papel branco."
+                    )
+                }
+                if (lastSatPct > 15.0f) {
+                    throw IllegalStateException(
+                        "Luz muito forte/estourada para Flat (${lastSatPct.roundToInt()}% saturado). " +
+                            "Reduza o brilho da tela ou adicione outra camada de papel/tecido branco."
+                    )
+                }
+
+                // Phase 2: Capture N identical flat frames at the locked exposure & base ISO
+                flatSettings = flatSettings.copy(exposureSeconds = flatExpSec, iso = baseIso)
+                val expLabel = CameraStops.formatExposure(flatExpSec)
+                val (seqCaptured, _) = cameraController.captureRawSequence(
+                    totalFrames = count,
+                    settings = flatSettings,
+                    maxConsecutiveFailures = MAX_CONSECUTIVE_FRAME_FAILURES,
+                    fileForIndex = { i ->
+                        File(tempDir, "flat_${i.toString().padStart(3, '0')}.raw16")
+                    },
+                    onProgress = { curOneBased, goodSoFar, failedSoFar, _ ->
+                        _state.value = IntervalometerState(
+                            phase = IntervalometerPhase.CAPTURING,
+                            isFlatSession = true,
+                            currentFrame = curOneBased,
+                            totalFrames = count,
+                            goodFrames = goodSoFar,
+                            failedFrames = failedSoFar,
+                            estimatedRemainingSec = (count - (curOneBased - 1)).coerceAtLeast(1) * maxOf(flatExpSec, 0.15f),
+                            statusDetail = "Capturando Flat $curOneBased/$count ($expLabel @ ISO $baseIso)"
+                        )
+                    }
+                )
+                captured.addAll(seqCaptured)
+            } finally {
+                cameraController.resumePreviewAfterCapture(settings)
+            }
+
+            if (captured.size < 3) {
+                throw IllegalStateException("Flats insuficientes: apenas ${captured.size}/$count capturados (mínimo 3).")
+            }
+
+            val first = captured.first()
+            val w = if (first.width > 0) first.width else caps.rawSize.width
+            val h = if (first.height > 0) first.height else caps.rawSize.height
+            val expNs = if (first.exposureNs > 0L) {
+                first.exposureNs
+            } else {
+                (flatExpSec.toDouble() * 1_000_000_000.0).roundToLong()
+            }
+            val actualIso = if (first.iso > 0) first.iso else baseIso
+
+            val perFrameBl = FloatArray(captured.size * 4)
+            val perFrameWl = FloatArray(captured.size)
+            for (i in captured.indices) {
+                val f = captured[i]
+                for (c in 0 until 4) {
+                    perFrameBl[i * 4 + c] = f.blackLevel.getOrElse(c) { 0f }
+                }
+                perFrameWl[i] = f.whiteLevel
+            }
+
+            _state.value = IntervalometerState(
+                phase = IntervalometerPhase.STACKING,
+                isFlatSession = true,
+                currentFrame = captured.size,
+                totalFrames = count,
+                stackingStage = "MASTER_FLAT",
+                stackingProgress = 0.5f,
+                statusDetail = "Gerando mapa Master Flat (${captured.size} frames)..."
+            )
+
+            val outTmp = File(tempDir, "master_flat.flat16")
+            val flatMetrics = FloatArray(4)
+            NativeStackerBridge.nativeResetCancel()
+            val ok = withContext(Dispatchers.Default) {
+                NativeStackerBridge.nativeBuildMasterFlat(
+                    flatFramePaths = captured.map { it.rawFilePath }.toTypedArray(),
+                    width = w,
+                    height = h,
+                    perFrameBlackLevels = perFrameBl,
+                    perFrameWhiteLevels = perFrameWl,
+                    outputPath = outTmp.absolutePath,
+                    outMetrics = flatMetrics
+                )
+            }
+            if (!ok || !outTmp.exists()) {
+                throw IllegalStateException("Falha ao construir Master Flat.")
+            }
+
+            val centerNorm = flatMetrics[0]
+            val cornerRatio = flatMetrics[1]
+            val maxGain = flatMetrics[2]
+
+            val saved = flatLibraryManager.saveMasterFlat(
+                cameraId = caps.cameraId,
+                width = w,
+                height = h,
+                frameCount = captured.size,
+                exposureNs = expNs,
+                iso = actualIso,
+                focusDistance = flatSettings.focusDistance,
+                centerMedianNorm = centerNorm,
+                cornerToCenterRatio = cornerRatio,
+                maxGain = maxGain,
+                flatFile = outTmp
+            )
+
+            _state.value = IntervalometerState(
+                phase = IntervalometerPhase.COMPLETED,
+                isFlatSession = true,
+                currentFrame = captured.size,
+                totalFrames = count,
+                stackingProgress = 1f,
+                statusDetail = String.format(
+                    Locale.US,
+                    "Master Flat salvo (%d× • bordas %.0f%% → ganho máx %.2f×).",
+                    captured.size,
+                    cornerRatio * 100f,
+                    maxGain
+                )
+            )
+            return saved
+        } catch (ce: CancellationException) {
+            NativeStackerBridge.nativeRequestCancel()
+            cameraController.resumePreviewAfterCapture(settings)
+            _state.value = IntervalometerState(
+                phase = IntervalometerPhase.IDLE,
+                statusDetail = "Captura de flats cancelada."
+            )
+            throw ce
+        } catch (e: Exception) {
+            cameraController.resumePreviewAfterCapture(settings)
+            _state.value = IntervalometerState(
+                phase = IntervalometerPhase.ERROR,
+                isFlatSession = true,
+                statusDetail = e.message ?: "Erro ao capturar flats"
             )
             throw e
         } finally {

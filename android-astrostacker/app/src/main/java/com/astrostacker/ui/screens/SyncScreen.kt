@@ -3,6 +3,7 @@ package com.astrostacker.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,15 +14,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,6 +51,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -65,10 +75,16 @@ fun SyncScreen(
     isBatchUploading: Boolean,
     pinnedFingerprint: String?,
     httpAllowedForHost: Boolean,
+    adminAuthenticated: Boolean,
+    hasSavedAdminPassword: Boolean,
+    isAuthenticating: Boolean,
+    authStatusMessage: String?,
     autoSaveGallery: Boolean,
     compassCalibration: CompassCalibration,
     onServerSaved: (host: String, port: Int) -> Unit,
-    onTestConnection: () -> Unit,
+    onTestConnection: (pendingPassword: String?) -> Unit,
+    onLoginAdmin: (password: String) -> Unit,
+    onLogoutAdmin: () -> Unit,
     onToggleHttpAllowed: (Boolean) -> Unit,
     onClearPinnedCert: () -> Unit,
     onToggleAutoSaveGallery: (Boolean) -> Unit,
@@ -83,10 +99,15 @@ fun SyncScreen(
 ) {
     var pendingDelete by remember { mutableStateOf<CaptureSessionRecord?>(null) }
 
-    // Free-editing text states for host & port (port can be cleared and edited freely, validated on save)
     var hostInput by remember { mutableStateOf(syncConfig.serverHost) }
     var portInput by remember { mutableStateOf(syncConfig.serverPort.toString()) }
     var portError by remember { mutableStateOf<String?>(null) }
+    var passwordInput by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+
+    // Expand server settings automatically if not yet authenticated; collapsible once ready
+    var serverExpanded by remember { mutableStateOf(!adminAuthenticated && !hasSavedAdminPassword) }
+    var showAdvanced by remember { mutableStateOf(false) }
 
     LaunchedEffect(syncConfig.serverHost, syncConfig.serverPort) {
         if (hostInput != syncConfig.serverHost) hostInput = syncConfig.serverHost
@@ -122,8 +143,7 @@ fun SyncScreen(
             title = { Text("Apagar foto?") },
             text = {
                 Text(
-                    "Deseja apagar a captura ${target.captureId.take(8)}…?\n\n" +
-                        "Os arquivos empilhados no app e a foto correspondente na galeria do telefone serão removidos."
+                    "Deseja apagar a captura ${target.captureId.take(8)}… e sua cópia na galeria?"
                 )
             },
             confirmButton = {
@@ -150,152 +170,291 @@ fun SyncScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // Collapsible Observatory Server & Auth Card
         item(key = "server_config") {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Observatório Local (Wi-Fi)", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = hostInput,
-                            onValueChange = { hostInput = it },
-                            label = { Text("IP/Host do Servidor") },
-                            singleLine = true,
-                            modifier = Modifier.weight(2f)
-                        )
-                        OutlinedTextField(
-                            value = portInput,
-                            onValueChange = { raw ->
-                                // Allow clearing and typing digits freely
-                                if (raw.length <= 5 && raw.all { it.isDigit() }) {
-                                    portInput = raw
-                                    portError = null
-                                }
-                            },
-                            label = { Text("Porta") },
-                            isError = portError != null,
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    portError?.let { err ->
-                        Text(err, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
-                    }
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { commitServerConfig() },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Salvar")
-                        }
-                        Button(
-                            onClick = {
-                                if (commitServerConfig()) {
-                                    onTestConnection()
-                                }
-                            },
-                            enabled = !connectionTest.isTesting,
-                            modifier = Modifier.weight(1.5f)
-                        ) {
-                            Text(if (connectionTest.isTesting) "Testando..." else "Testar Conexão")
-                        }
-                    }
-
-                    if (connectionTest.message.isNotBlank()) {
-                        val color = when (connectionTest.isReachable) {
-                            true -> MaterialTheme.colorScheme.primary
-                            false -> MaterialTheme.colorScheme.error
-                            null -> MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                        Text(connectionTest.message, color = color, fontSize = 12.sp)
-                    }
-
-                    // TLS TOFU fingerprint & explicit HTTP consent toggle
+                    // Compact clickable summary header
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { serverExpanded = !serverExpanded },
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (adminAuthenticated || hasSavedAdminPassword) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.error
+                                            }
+                                        )
+                                )
+                                Text(
+                                    text = "Observatório (${syncConfig.serverHost}:${syncConfig.serverPort})",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Text(
-                                text = "Permitir HTTP sem TLS neste servidor",
-                                fontSize = 12.sp
-                            )
-                            Text(
-                                text = if (pinnedFingerprint != null) {
-                                    "Pin TOFU: ${pinnedFingerprint.take(23)}…"
-                                } else {
-                                    "TLS TOFU: será fixado na 1ª conexão HTTPS"
+                                text = when {
+                                    adminAuthenticated -> "Admin conectado ✓"
+                                    hasSavedAdminPassword -> "Senha salva • login automático"
+                                    else -> "Toque para informar a senha do servidor"
                                 },
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                fontSize = 11.sp,
+                                color = if (adminAuthenticated || hasSavedAdminPassword) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                }
                             )
                         }
-                        Switch(
-                            checked = httpAllowedForHost,
-                            onCheckedChange = onToggleHttpAllowed
+                        Icon(
+                            imageVector = if (serverExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (serverExpanded) "Recolher" else "Expandir",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
 
-                    if (pinnedFingerprint != null) {
-                        OutlinedButton(
-                            onClick = onClearPinnedCert,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text("Esquecer certificado TOFU", fontSize = 11.sp)
+                    if (serverExpanded) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = hostInput,
+                                onValueChange = { hostInput = it },
+                                label = { Text("IP / Host") },
+                                singleLine = true,
+                                modifier = Modifier.weight(2f)
+                            )
+                            OutlinedTextField(
+                                value = portInput,
+                                onValueChange = { raw ->
+                                    if (raw.length <= 5 && raw.all { it.isDigit() }) {
+                                        portInput = raw
+                                        portError = null
+                                    }
+                                },
+                                label = { Text("Porta") },
+                                isError = portError != null,
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f)
+                            )
                         }
-                    }
 
-                    // Explicit Gallery auto-save toggle (off by default; never auto-published at startup)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Salvar novas fotos automaticamente na Galeria",
-                            fontSize = 12.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Switch(
-                            checked = autoSaveGallery,
-                            onCheckedChange = onToggleAutoSaveGallery
-                        )
-                    }
+                        portError?.let { err ->
+                            Text(err, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
+                        }
 
-                    // Compass calibration status from server plate-solves
-                    if (compassCalibration.sampleCount > 0) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = passwordInput,
+                                onValueChange = { passwordInput = it },
+                                label = {
+                                    Text(if (adminAuthenticated) "Trocar senha" else "Senha Admin")
+                                },
+                                singleLine = true,
+                                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                trailingIcon = {
+                                    IconButton(onClick = { showPassword = !showPassword }) {
+                                        Icon(
+                                            imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                            contentDescription = if (showPassword) "Ocultar" else "Mostrar"
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.weight(1.8f)
+                            )
+                            Button(
+                                onClick = {
+                                    if (commitServerConfig() && passwordInput.isNotEmpty()) {
+                                        val pwd = passwordInput
+                                        onLoginAdmin(pwd)
+                                        passwordInput = ""
+                                    }
+                                },
+                                enabled = !isAuthenticating && passwordInput.isNotEmpty(),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(0.9f)
+                                    .height(48.dp)
+                            ) {
+                                Text(if (isAuthenticating) "…" else "Entrar", fontSize = 12.sp)
+                            }
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (commitServerConfig()) {
+                                        val pendingPwd = passwordInput.takeIf { it.isNotEmpty() }
+                                        onTestConnection(pendingPwd)
+                                        if (pendingPwd != null) passwordInput = ""
+                                    }
+                                },
+                                enabled = !connectionTest.isTesting,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                            ) {
+                                Text(if (connectionTest.isTesting) "Testando…" else "Testar Conexão", fontSize = 11.5.sp)
+                            }
+                            if (adminAuthenticated || hasSavedAdminPassword) {
+                                OutlinedButton(
+                                    onClick = {
+                                        passwordInput = ""
+                                        onLogoutAdmin()
+                                    },
+                                    enabled = !isAuthenticating,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(36.dp)
+                                ) {
+                                    Text("Sair", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+
+                        if (connectionTest.message.isNotBlank()) {
+                            val color = when (connectionTest.isReachable) {
+                                true -> MaterialTheme.colorScheme.primary
+                                false -> MaterialTheme.colorScheme.error
+                                null -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Text(connectionTest.message, color = color, fontSize = 11.sp)
+                        }
+
+                        if (!authStatusMessage.isNullOrBlank()) {
+                            Text(
+                                text = authStatusMessage,
+                                fontSize = 11.sp,
+                                color = if (adminAuthenticated) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                        }
+
+                        // Collapsible Advanced Settings (TLS TOFU, HTTP, Gallery Auto-Save, Compass)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showAdvanced = !showAdvanced }
+                                .padding(top = 2.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "Calibração bússola (%d solves): ΔAz %+.1f° | ΔAlt %+.1f°",
-                                    compassCalibration.sampleCount,
-                                    compassCalibration.azOffsetDeg,
-                                    compassCalibration.altOffsetDeg
-                                ),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.weight(1f)
+                                text = "Opções avançadas (TLS, Galeria, Bússola)",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            TextButton(onClick = onResetCompassCalibration) {
-                                Text("Zerar", fontSize = 11.sp)
+                            Icon(
+                                imageVector = if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        if (showAdvanced) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Salvar novas fotos automaticamente na Galeria",
+                                    fontSize = 11.5.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Switch(
+                                    checked = autoSaveGallery,
+                                    onCheckedChange = onToggleAutoSaveGallery
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Permitir HTTP sem TLS", fontSize = 11.5.sp)
+                                    Text(
+                                        text = pinnedFingerprint?.let { "Pin TOFU: ${it.take(18)}…" } ?: "TLS TOFU automático",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = httpAllowedForHost,
+                                    onCheckedChange = onToggleHttpAllowed
+                                )
+                            }
+
+                            if (pinnedFingerprint != null) {
+                                TextButton(
+                                    onClick = onClearPinnedCert,
+                                    contentPadding = PaddingValues(0.dp),
+                                    modifier = Modifier.height(26.dp)
+                                ) {
+                                    Text("Esquecer certificado TOFU", fontSize = 11.sp)
+                                }
+                            }
+
+                            if (compassCalibration.sampleCount > 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = String.format(
+                                            Locale.US,
+                                            "Bússola (%d): ΔAz %+.1f° · ΔAlt %+.1f°",
+                                            compassCalibration.sampleCount,
+                                            compassCalibration.azOffsetDeg,
+                                            compassCalibration.altOffsetDeg
+                                        ),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = onResetCompassCalibration,
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(26.dp)
+                                    ) {
+                                        Text("Zerar", fontSize = 11.sp)
+                                    }
+                                }
                             }
                         }
                     }
@@ -303,15 +462,19 @@ fun SyncScreen(
             }
         }
 
+        // Sessions Header + Batch Upload button
         item(key = "sessions_header") {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Fotos Empilhadas (${sessions.size})",
+                    text = "Capturas (${sessions.size})",
                     fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 if (pendingCount > 0) {
@@ -322,14 +485,31 @@ fun SyncScreen(
                             }
                         },
                         enabled = !isBatchUploading,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.height(34.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
                     ) {
                         Text(
-                            text = if (isBatchUploading) "Enviando lote..." else "Enviar pendentes ($pendingCount)",
+                            text = if (isBatchUploading) "Enviando…" else "Enviar todas ($pendingCount)",
                             fontSize = 11.sp
                         )
                     }
+                }
+            }
+        }
+
+        if (sessions.isEmpty()) {
+            item(key = "empty_sessions") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Nenhuma foto empilhada ainda.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp
+                    )
                 }
             }
         }
@@ -347,9 +527,10 @@ fun SyncScreen(
             }
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -360,7 +541,7 @@ fun SyncScreen(
                             contentDescription = "Miniatura da captura",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
-                                .size(56.dp)
+                                .size(54.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(MaterialTheme.colorScheme.background)
                                 .clickable { onOpenPreview(session.captureId) }
@@ -370,52 +551,45 @@ fun SyncScreen(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                text = "${session.captureId.take(8)}… • ${session.telemetry.timestampUtc}",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            val tags = buildList {
+                                if (session.telemetry.stackInfo.darkSubtracted == true) add("Dark")
+                                if (session.telemetry.stackInfo.flatApplied == true) add("Flat")
+                                if (session.galleryUri != null) add("Galeria")
+                            }.joinToString(" · ")
                             Text(
                                 text = String.format(
                                     Locale.US,
-                                    "%d frames • %s • ISO %d • Az %.1f° Alt %.1f°",
+                                    "%d× %s • ISO %d",
                                     session.telemetry.stackInfo.frameCount,
-                                    CameraStops.formatExposure(session.telemetry.stackInfo.totalIntegrationSec.toFloat()),
-                                    session.telemetry.stackInfo.iso,
-                                    session.telemetry.pointing.azimuthTrueDeg,
-                                    session.telemetry.pointing.altitudeDeg
-                                ),
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    CameraStops.formatExposure(session.telemetry.stackInfo.singleExposureSec.toFloat()),
+                                    session.telemetry.stackInfo.iso
+                                ) + if (tags.isNotEmpty()) " • $tags" else "",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            val galleryTag = if (session.galleryUri != null) " • Galeria" else ""
-                            val darkTag = if (session.telemetry.stackInfo.darkSubtracted == true) " • Dark" else ""
                             val statusColor = when (session.syncStatus) {
                                 SyncStatus.FAILED, SyncStatus.SOLVE_FAILED, SyncStatus.BLOCKED -> MaterialTheme.colorScheme.error
                                 else -> MaterialTheme.colorScheme.primary
                             }
                             Text(
-                                text = "Status: ${formatSyncStatus(session.syncStatus)}$galleryTag$darkTag" +
+                                text = formatSyncStatus(session.syncStatus) +
                                     (session.syncMessage?.let { " — $it" } ?: ""),
                                 fontSize = 11.sp,
-                                color = statusColor
+                                color = statusColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            session.qualityWarning?.let { warn ->
-                                Text(text = warn, fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
-                            }
                             session.serverInfo?.let { srv ->
-                                val qualityLine = buildList {
+                                val qLine = buildList {
                                     srv.qualityScore?.let { add(String.format(Locale.US, "Q %.0f", it)) }
                                     srv.limitingMag?.let { add(String.format(Locale.US, "Vlim %.1f", it)) }
-                                    srv.skyBrightnessMagArcsec2?.let { add(String.format(Locale.US, "Céu %.1f", it)) }
                                     srv.fwhmArcsec?.let { add(String.format(Locale.US, "FWHM %.1f\"", it)) }
-                                    srv.elongation?.let { add(String.format(Locale.US, "Elong %.2f", it)) }
-                                    srv.detectedStars?.let { add("$it estr.") }
-                                }.joinToString(" • ")
-                                if (qualityLine.isNotEmpty()) {
+                                }.joinToString(" · ")
+                                if (qLine.isNotEmpty()) {
                                     Text(
-                                        text = qualityLine,
+                                        text = qLine,
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 10.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -426,31 +600,41 @@ fun SyncScreen(
 
                         IconButton(
                             onClick = { pendingDelete = session },
-                            enabled = !isUploading
+                            enabled = !isUploading,
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Delete,
                                 contentDescription = "Apagar foto",
-                                tint = if (isUploading) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                } else {
-                                    MaterialTheme.colorScheme.error
-                                }
+                                tint = if (isUploading) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = { onOpenPreview(session.captureId) }) {
+                        OutlinedButton(
+                            onClick = { onOpenPreview(session.captureId) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
                             Text("Ver", fontSize = 11.sp)
                         }
                         if (session.galleryUri == null) {
-                            OutlinedButton(onClick = { onSaveToGallery(session.captureId) }) {
+                            OutlinedButton(
+                                onClick = { onSaveToGallery(session.captureId) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
                                 Text("Galeria", fontSize = 11.sp)
                             }
                         } else {
-                            OutlinedButton(onClick = { onExportSession(session.captureId) }) {
-                                Text("Documents", fontSize = 11.sp)
+                            OutlinedButton(
+                                onClick = { onExportSession(session.captureId) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("Exportar", fontSize = 11.sp)
                             }
                         }
                         Button(
@@ -464,15 +648,18 @@ fun SyncScreen(
                                 }
                             },
                             enabled = !isUploading,
-                            modifier = Modifier.weight(1f)
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp)
                         ) {
                             val label = when (session.syncStatus) {
-                                SyncStatus.UPLOADING -> "Enviando..."
-                                SyncStatus.UPLOADED -> "Atualizar Status"
+                                SyncStatus.UPLOADING -> "Enviando…"
+                                SyncStatus.UPLOADED -> "Atualizar"
                                 SyncStatus.SOLVED -> "Resolvido ✓"
-                                SyncStatus.QUEUED -> "Tentar Agora"
-                                SyncStatus.BLOCKED -> "Desbloquear"
-                                else -> "Enviar Servidor"
+                                SyncStatus.QUEUED -> "Tentar agora"
+                                SyncStatus.BLOCKED -> "Autenticar"
+                                else -> "Enviar"
                             }
                             Text(label, fontSize = 11.sp)
                         }
@@ -487,9 +674,9 @@ private fun formatSyncStatus(status: SyncStatus): String = when (status) {
     SyncStatus.LOCAL_ONLY -> "Local"
     SyncStatus.QUEUED -> "Na fila"
     SyncStatus.UPLOADING -> "Enviando"
-    SyncStatus.UPLOADED -> "Enviado (resolvendo)"
+    SyncStatus.UPLOADED -> "Enviado"
     SyncStatus.SOLVED -> "Resolvido"
     SyncStatus.SOLVE_FAILED -> "Falha no solve"
     SyncStatus.FAILED -> "Falha no envio"
-    SyncStatus.BLOCKED -> "Aguardando confirmação"
+    SyncStatus.BLOCKED -> "Aguardando login"
 }

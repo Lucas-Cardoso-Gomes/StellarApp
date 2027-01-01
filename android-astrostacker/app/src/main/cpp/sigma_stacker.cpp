@@ -346,6 +346,20 @@ StackResult alignAndStackSession(
         }
     }
 
+    // Load matching Master Flat gain map once if provided
+    MasterFlat masterFlat;
+    const MasterFlat* flatPtr = nullptr;
+    if (config.hasMasterFlat && !config.masterFlatPath.empty()) {
+        masterFlat.gain16 = loadRaw16(config.masterFlatPath, config.width, config.height);
+        if (masterFlat.valid(config.width, config.height)) {
+            flatPtr = &masterFlat;
+            res.flatApplied = true;
+            LOGI("Loaded master flat for vignetting correction: %s", config.masterFlatPath.c_str());
+        } else {
+            LOGW("Master flat invalid or mismatched dimensions, ignoring: %s", config.masterFlatPath.c_str());
+        }
+    }
+
     const int refIdx = nFrames / 2;
     if (progressCb) {
         progressCb("ALIGNING", 0.02f, "Calibrando e demosaicando frame de referência...");
@@ -359,7 +373,8 @@ StackResult alignAndStackSession(
         frameBlackLevel(config, refIdx),
         frameWhiteLevel(config, refIdx),
         shading,
-        darkPtr
+        darkPtr,
+        flatPtr
     );
     if (isStackCancelled()) {
         res.cancelled = true;
@@ -461,7 +476,7 @@ StackResult alignAndStackSession(
 
             cv::Mat frame = loadAndDemosaicRaw16(
                 rawFramePaths[i], config.width, config.height, config.cfaPattern,
-                frameBlackLevel(config, i), frameWhiteLevel(config, i), shading, darkPtr
+                frameBlackLevel(config, i), frameWhiteLevel(config, i), shading, darkPtr, flatPtr
             );
             if (isStackCancelled()) {
                 res.cancelled = true;
@@ -530,7 +545,7 @@ StackResult alignAndStackSession(
             cv::Mat frame = loadAndDemosaicRaw16(
                 rawFramePaths[entry.frameIdx], config.width, config.height, config.cfaPattern,
                 frameBlackLevel(config, entry.frameIdx), frameWhiteLevel(config, entry.frameIdx),
-                shading, darkPtr
+                shading, darkPtr, flatPtr
             );
             if (frame.empty()) continue;
 
@@ -611,7 +626,7 @@ StackResult alignAndStackSession(
 
             cv::Mat frame = loadAndDemosaicRaw16(
                 rawFramePaths[i], config.width, config.height, config.cfaPattern,
-                frameBlackLevel(config, i), frameWhiteLevel(config, i), shading, darkPtr
+                frameBlackLevel(config, i), frameWhiteLevel(config, i), shading, darkPtr, flatPtr
             );
             if (isStackCancelled()) {
                 res.cancelled = true;

@@ -71,7 +71,7 @@ data class RawFrameCaptureResult(
 class ManualCameraController(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val captureMutex = Mutex()
-    /** Serializes openCamera()/close() so selectCamera() and onSurfaceAvailable() cannot race. */
+    /** Serializes openCamera()/close() so lifecycle callbacks and onSurfaceAvailable() cannot race. */
     private val openMutex = Mutex()
 
     @Volatile
@@ -95,8 +95,6 @@ class ManualCameraController(context: Context) {
     private var motoIsoPriKey: CaptureRequest.Key<Long>? = null
     private var motoIsMotCameraKey: CaptureRequest.Key<Byte>? = null
     private var motoIsProModeKey: CaptureRequest.Key<Byte>? = null
-    @Volatile
-    private var boundSurfaceTexture: SurfaceTexture? = null
     @Volatile
     private var isSequenceActive: Boolean = false
 
@@ -168,7 +166,6 @@ class ManualCameraController(context: Context) {
             delay(60L)
         }
         if (!isStillValid()) return@withLock
-        boundSurfaceTexture = surfaceTexture
         capabilities = caps
         currentSettings = initialSettings
 
@@ -177,7 +174,7 @@ class ManualCameraController(context: Context) {
         val handler = Handler(thread.looper)
         cameraHandler = handler
 
-        val chars = cameraManager.getCameraCharacteristics(caps.characteristicsCameraId)
+        val chars = cameraManager.getCameraCharacteristics(caps.cameraId)
         activeArraySize = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         vendorMfnrDisableKey = null
         motoExpPriKey = null
@@ -271,7 +268,7 @@ class ManualCameraController(context: Context) {
         imageReader = reader
 
         val device = suspendCancellableCoroutine<CameraDevice> { cont ->
-            cameraManager.openCamera(caps.openCameraId, object : CameraDevice.StateCallback() {
+            cameraManager.openCamera(caps.cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     if (cont.isActive) cont.resume(camera) else camera.close()
                 }
@@ -315,11 +312,6 @@ class ManualCameraController(context: Context) {
                 val outConfigs = buildList {
                     add(OutputConfiguration(pSurface))
                     reader?.let { add(OutputConfiguration(it.surface)) }
-                }
-                caps.physicalCameraId?.let { physId ->
-                    outConfigs.forEach { cfg ->
-                        runCatching { cfg.setPhysicalCameraId(physId) }
-                    }
                 }
                 val executor = Executor { cmd -> handler.post(cmd) }
                 val sessionConfig = SessionConfiguration(
@@ -984,31 +976,8 @@ class ManualCameraController(context: Context) {
         }
     }
 
-    /**
-     * Switches the active Camera2 session onto another physical lens during an automated
-     * multi-camera capture or calibration sequence while keeping the live SurfaceTexture bound.
-     */
-    suspend fun switchCameraForSequence(
-        targetCaps: CameraCapabilitiesInfo,
-        settings: CaptureSettings
-    ) {
-        val st = boundSurfaceTexture
-            ?: throw CameraClosedException("Superfície do visor indisponível para alternar lente")
-        openCamera(
-            caps = targetCaps,
-            surfaceTexture = st,
-            initialSettings = settings,
-            isStillValid = { boundSurfaceTexture === st }
-        )
-        // Let sensor PLL/AEC state and VCM focus coil settle before RAW acquisition
-        delay(360L)
-    }
-
     /** Closes the camera. Any in-flight frame await is completed exceptionally (never hangs). */
-    fun close(reason: String = "Câmera fechada", clearSurfaceTexture: Boolean = false) {
-        if (clearSurfaceTexture) {
-            boundSurfaceTexture = null
-        }
+    fun close(reason: String = "Câmera fechada") {
         closeInternal(reason)
     }
 

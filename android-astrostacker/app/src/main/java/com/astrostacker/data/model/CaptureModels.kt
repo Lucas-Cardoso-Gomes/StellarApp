@@ -72,37 +72,13 @@ data class CameraCapabilitiesInfo(
     /** AE exposure compensation index range and EV step for dark-adapted viewfinder framing. */
     val aeCompensationRange: IntRange = 0..0,
     val aeCompensationStepEv: Float = 0f,
-    /** Camera ID passed to CameraManager.openCamera() (equals logical ID when routing to a physical sub-camera). */
-    val openCameraId: String = cameraId,
-    /** Optional physical sub-camera ID routed via OutputConfiguration.setPhysicalCameraId() on Android 9+. */
-    val physicalCameraId: String? = null,
     /** CameraCharacteristics.LENS_FACING_* (0 = FRONT, 1 = BACK, 2 = EXTERNAL). */
     val lensFacing: Int = 1,
-    /** Hardware CMOS sensor chip name when reported by HAL (e.g. "OV50A", "OV32B40", "S5KJN1"). */
+    /** Hardware CMOS sensor chip name when reported by HAL (e.g. "OV50A", "S5KJN1"). */
     val sensorModelName: String = "",
     /** True for monochrome / NIR auxiliary sensors (CFA = MONO / NIR). */
-    val isMonochrome: Boolean = false,
-    /** True when this camera ID is a LOGICAL_MULTI_CAMERA wrapper combining multiple physical sensors. */
-    val isLogicalMultiCamera: Boolean = false,
-    /** True when directly listed in CameraManager.cameraIdList or backed by an openable logical camera. */
-    val isDirectlyListed: Boolean = true,
-    /** True for the synthetic multi-camera wide-FOV + high-resolution-center fusion mode. */
-    val isMultiCameraFusion: Boolean = false,
-    /** Ordered physical camera IDs participating in fusion, from widest FOV to narrowest/sharpest FOV. */
-    val fusionMemberIds: List<String> = emptyList(),
-    /** Rectilinear width/height fraction of the narrowest HD lens inside the widest sensor frame. */
-    val fusionInnerWidthRatio: Float = 0f,
-    val fusionInnerHeightRatio: Float = 0f,
-    val fusionCustomLabel: String = "",
-    val fusionCustomSpecs: String = "",
-    val fusionCenterBadgeLabel: String = ""
+    val isMonochrome: Boolean = false
 ) {
-    companion object {
-        const val MULTI_CAMERA_FUSION_ID = "multi_fov_fusion"
-    }
-
-    val characteristicsCameraId: String get() = physicalCameraId ?: openCameraId
-
     val isFullyCompatible: Boolean get() = isRawSupported && (hardwareLevelSupported || manualSensorSupported)
 
     val nativeMaxExposureSeconds: Float get() = (exposureRangeNs.last / 1_000_000_000.0).toFloat()
@@ -128,32 +104,20 @@ data class CameraCapabilitiesInfo(
             return area / (fNum * fNum)
         }
 
-    /** Human-readable lens label (e.g. "ID 0 • Traseira Principal 23mm f/1.8 OIS" or "ID 1 • Frontal 25mm f/2.4"). */
+    /** Human-readable lens label (e.g. "Câmera Principal 23mm f/1.8 OIS"). */
     val lensLabel: String
         get() {
-            if (isMultiCameraFusion && fusionCustomLabel.isNotBlank()) return fusionCustomLabel
             val eq = focalLength35mm().roundToInt()
-            val role = when {
-                lensFacing == 0 -> "Frontal"
-                lensFacing == 2 -> "Externa"
-                isMonochrome -> "Traseira Mono/Aux"
-                isLogicalMultiCamera -> "Traseira Multi-Cam"
-                eq in 1..17 -> "Traseira Ultrawide"
-                eq in 18..38 -> "Traseira Principal"
-                else -> "Traseira Tele"
-            }
             val ois = if (hasOisHardware) " OIS" else ""
-            return String.format(Locale.US, "ID %s • %s %dmm f/%.1f%s", cameraId, role, eq, aperture, ois)
+            return String.format(Locale.US, "Câmera Principal %dmm f/%.1f%s", eq, aperture, ois)
         }
 
-    /** Detailed specs subtitle for the camera picker card. */
+    /** Detailed specs subtitle for hardware display. */
     val specsSummary: String
         get() {
-            if (isMultiCameraFusion && fusionCustomSpecs.isNotBlank()) return fusionCustomSpecs
             val resPart = if (isRawSupported && rawSize.width > 0 && rawSize.height > 0) {
                 val mp = (rawSize.width.toLong() * rawSize.height.toLong()) / 1_000_000.0
-                val rawKind = if (isMonochrome) "RAW Mono" else "RAW 16-bit"
-                String.format(Locale.US, "%.1f MP %s (%d×%d)", mp, rawKind, rawSize.width, rawSize.height)
+                String.format(Locale.US, "%.1f MP RAW 16-bit (%d×%d)", mp, rawSize.width, rawSize.height)
             } else {
                 String.format(Locale.US, "Somente Visor (%d×%d • sem RAW)", previewSize.width, previewSize.height)
             }
@@ -190,15 +154,6 @@ data class CaptureSettings(
 ) {
     val totalEstimatedSeconds: Float
         get() = countdownSeconds + (exposureSeconds * frameCount)
-
-    fun totalEstimatedSecondsFor(caps: CameraCapabilitiesInfo?): Float {
-        return if (caps?.isMultiCameraFusion == true) {
-            val lensCount = caps.fusionMemberIds.size.coerceAtLeast(2)
-            countdownSeconds + lensCount * (exposureSeconds * frameCount + 1.2f)
-        } else {
-            totalEstimatedSeconds
-        }
-    }
 }
 
 data class LiveCameraFeedback(
@@ -323,6 +278,7 @@ data class IntervalometerState(
     val statusDetail: String = "",
     val estimatedRemainingSec: Float = 0f,
     val isDarkSession: Boolean = false,
+    val isFlatSession: Boolean = false,
     val goodFrames: Int = 0,
     val failedFrames: Int = 0,
     val warning: String? = null

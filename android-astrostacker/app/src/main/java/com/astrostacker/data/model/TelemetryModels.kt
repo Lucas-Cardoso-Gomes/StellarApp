@@ -94,6 +94,7 @@ data class StackInfoTelemetry(
     @SerialName("exposure_start_utc") val exposureStartUtc: String? = null,
     @SerialName("exposure_end_utc") val exposureEndUtc: String? = null,
     @SerialName("dark_subtracted") val darkSubtracted: Boolean? = null,
+    @SerialName("flat_applied") val flatApplied: Boolean? = null,
     @SerialName("stack_mode") val stackMode: String? = null
 )
 

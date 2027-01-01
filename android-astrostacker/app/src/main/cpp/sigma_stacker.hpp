@@ -39,6 +39,10 @@ struct StackConfig {
     std::string masterDarkPath;
     float masterDarkBlackLevel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     bool hasMasterDark = false;
+
+    // Optional master flat gain map (packed CV_16UC1 scaled by kFlatGainScaleU16)
+    std::string masterFlatPath;
+    bool hasMasterFlat = false;
 };
 
 struct StackResult {
@@ -49,6 +53,7 @@ struct StackResult {
     int starCount = 0;
     float medianFwhmPx = 0.0f;
     bool darkSubtracted = false;
+    bool flatApplied = false;
     std::string message;
 };
 

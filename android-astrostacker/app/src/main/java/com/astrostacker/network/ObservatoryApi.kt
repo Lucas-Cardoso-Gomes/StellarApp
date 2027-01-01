@@ -1,8 +1,10 @@
 package com.astrostacker.network
 
 import okhttp3.MultipartBody
+import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import retrofit2.Response
+import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.Multipart
 import retrofit2.http.POST
@@ -13,6 +15,17 @@ import retrofit2.http.Query
 interface ObservatoryApi {
     @GET("api/health")
     suspend fun checkHealth(): Response<ResponseBody>
+
+    @GET("api/auth/status")
+    suspend fun getAuthStatus(): Response<ResponseBody>
+
+    @POST("api/auth/login")
+    suspend fun loginAdmin(
+        @Body body: RequestBody
+    ): Response<ResponseBody>
+
+    @POST("api/auth/logout")
+    suspend fun logoutAdmin(): Response<ResponseBody>
 
     @Multipart
     @POST("api/captures/upload")

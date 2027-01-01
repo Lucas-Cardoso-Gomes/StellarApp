@@ -5,7 +5,6 @@
 #include <vector>
 #include <opencv2/core.hpp>
 
-#include "multi_cam_fusion.hpp"
 #include "npu_calibrator.hpp"
 #include "raw_demosaic.hpp"
 #include "sigma_stacker.hpp"
@@ -132,6 +131,135 @@ Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeBuildMasterDark(
     }
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeMeasureFlatExposure(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring rawPath,
+    jint width,
+    jint height,
+    jfloatArray blackLevelArr,
+    jfloat whiteLevel,
+    jfloatArray outStatsArr
+) {
+    try {
+        if (!rawPath || !outStatsArr || env->GetArrayLength(outStatsArr) < 2) return JNI_FALSE;
+        float bl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (blackLevelArr && env->GetArrayLength(blackLevelArr) >= 4) {
+            jfloat* ptr = env->GetFloatArrayElements(blackLevelArr, nullptr);
+            if (ptr) {
+                for (int c = 0; c < 4; ++c) bl[c] = ptr[c];
+                env->ReleaseFloatArrayElements(blackLevelArr, ptr, JNI_ABORT);
+            }
+        }
+        float centerMedNorm = 0.0f;
+        float satPct = 0.0f;
+        const bool ok = astro::measureRawFlatExposure(
+            jstringToStdString(env, rawPath),
+            static_cast<int>(width),
+            static_cast<int>(height),
+            bl,
+            static_cast<float>(whiteLevel),
+            centerMedNorm,
+            satPct
+        );
+        if (!ok) return JNI_FALSE;
+        jfloat stats[2] = {centerMedNorm, satPct};
+        env->SetFloatArrayRegion(outStatsArr, 0, 2, stats);
+        return JNI_TRUE;
+    } catch (const cv::Exception& e) {
+        throwJavaRuntimeException(env, e.what());
+        return JNI_FALSE;
+    } catch (const std::exception& e) {
+        throwJavaRuntimeException(env, e.what());
+        return JNI_FALSE;
+    } catch (...) {
+        throwJavaRuntimeException(env, "Erro nativo desconhecido em nativeMeasureFlatExposure");
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeBuildMasterFlat(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jobjectArray flatFramePaths,
+    jint width,
+    jint height,
+    jfloatArray perFrameBlackLevelsArr,
+    jfloatArray perFrameWhiteLevelsArr,
+    jstring outputPath,
+    jfloatArray outMetricsArr
+) {
+    try {
+        if (!flatFramePaths || !outputPath) return JNI_FALSE;
+        const jsize count = env->GetArrayLength(flatFramePaths);
+        std::vector<std::string> paths;
+        paths.reserve(count);
+        for (jsize i = 0; i < count; ++i) {
+            auto jstr = static_cast<jstring>(env->GetObjectArrayElement(flatFramePaths, i));
+            paths.push_back(jstringToStdString(env, jstr));
+            env->DeleteLocalRef(jstr);
+        }
+
+        std::vector<std::array<float, 4>> frameBl;
+        if (perFrameBlackLevelsArr && env->GetArrayLength(perFrameBlackLevelsArr) >= count * 4) {
+            jfloat* pbl = env->GetFloatArrayElements(perFrameBlackLevelsArr, nullptr);
+            if (pbl) {
+                frameBl.resize(count);
+                for (jsize i = 0; i < count; ++i) {
+                    frameBl[i] = {pbl[i * 4], pbl[i * 4 + 1], pbl[i * 4 + 2], pbl[i * 4 + 3]};
+                }
+                env->ReleaseFloatArrayElements(perFrameBlackLevelsArr, pbl, JNI_ABORT);
+            }
+        }
+
+        std::vector<float> frameWl;
+        if (perFrameWhiteLevelsArr && env->GetArrayLength(perFrameWhiteLevelsArr) >= count) {
+            jfloat* pwl = env->GetFloatArrayElements(perFrameWhiteLevelsArr, nullptr);
+            if (pwl) {
+                frameWl.assign(pwl, pwl + count);
+                env->ReleaseFloatArrayElements(perFrameWhiteLevelsArr, pwl, JNI_ABORT);
+            }
+        }
+
+        astro::FlatBuildMetrics metrics;
+        std::string errMsg;
+        const bool ok = astro::buildMasterFlatGain16(
+            paths,
+            static_cast<int>(width),
+            static_cast<int>(height),
+            frameBl,
+            frameWl,
+            jstringToStdString(env, outputPath),
+            metrics,
+            errMsg
+        );
+        if (ok && outMetricsArr && env->GetArrayLength(outMetricsArr) >= 4) {
+            jfloat m[4] = {
+                metrics.centerMedianNorm,
+                metrics.cornerToCenterRatio,
+                metrics.maxGain,
+                metrics.saturatedPct
+            };
+            env->SetFloatArrayRegion(outMetricsArr, 0, 4, m);
+        }
+        if (!ok && !astro::isStackCancelled() && !errMsg.empty()) {
+            throwJavaRuntimeException(env, errMsg.c_str());
+        }
+        return ok ? JNI_TRUE : JNI_FALSE;
+    } catch (const cv::Exception& e) {
+        throwJavaRuntimeException(env, e.what());
+        return JNI_FALSE;
+    } catch (const std::exception& e) {
+        throwJavaRuntimeException(env, e.what());
+        return JNI_FALSE;
+    } catch (...) {
+        throwJavaRuntimeException(env, "Erro nativo desconhecido em nativeBuildMasterFlat");
+        return JNI_FALSE;
+    }
+}
+
 JNIEXPORT jint JNICALL
 Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeStackSession(
     JNIEnv* env,
@@ -154,6 +282,7 @@ Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeStackSession(
     jfloatArray colorMatrixRgbArr,
     jstring masterDarkPath,
     jfloatArray masterDarkBlackLevelArr,
+    jstring masterFlatPath,
     jint stretchMode,
     jfloat sigmaKappa,
     jint sigmaIterations,
@@ -255,6 +384,14 @@ Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeStackSession(
             }
         }
 
+        if (masterFlatPath) {
+            const std::string flatStr = jstringToStdString(env, masterFlatPath);
+            if (!flatStr.empty()) {
+                cfg.masterFlatPath = flatStr;
+                cfg.hasMasterFlat = true;
+            }
+        }
+
         jmethodID onProgressMethod = nullptr;
         if (progressCallback) {
             jclass cbClass = env->GetObjectClass(progressCallback);
@@ -287,16 +424,20 @@ Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeStackSession(
             cb
         );
 
-        if (outMetricsArr && env->GetArrayLength(outMetricsArr) >= 6) {
-            jfloat metrics[6] = {
-                static_cast<jfloat>(result.alignedFrames),
-                static_cast<jfloat>(result.skippedFrames),
-                static_cast<jfloat>(result.starCount),
-                static_cast<jfloat>(result.medianFwhmPx),
-                result.darkSubtracted ? 1.0f : 0.0f,
-                result.cancelled ? 1.0f : 0.0f
-            };
-            env->SetFloatArrayRegion(outMetricsArr, 0, 6, metrics);
+        if (outMetricsArr) {
+            const jsize mLen = env->GetArrayLength(outMetricsArr);
+            if (mLen >= 6) {
+                jfloat metrics[7] = {
+                    static_cast<jfloat>(result.alignedFrames),
+                    static_cast<jfloat>(result.skippedFrames),
+                    static_cast<jfloat>(result.starCount),
+                    static_cast<jfloat>(result.medianFwhmPx),
+                    result.darkSubtracted ? 1.0f : 0.0f,
+                    result.cancelled ? 1.0f : 0.0f,
+                    result.flatApplied ? 1.0f : 0.0f
+                };
+                env->SetFloatArrayRegion(outMetricsArr, 0, (mLen >= 7) ? 7 : 6, metrics);
+            }
         }
 
         if (result.cancelled) {
@@ -438,132 +579,6 @@ Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeAnalyzeRawCalibrati
     } catch (...) {
         throwJavaRuntimeException(env, "Erro nativo em nativeAnalyzeRawCalibrationFile");
         return env->NewStringUTF("");
-    }
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_astrostacker_nativebridge_NativeStackerBridge_nativeFuseMultiCameraTiffs(
-    JNIEnv* env,
-    jobject /* thiz */,
-    jobjectArray layerTiffPaths,
-    jfloatArray focalLengthsMmArr,
-    jfloatArray sensorWidthsMmArr,
-    jfloatArray sensorHeightsMmArr,
-    jintArray sensorOrientationsArr,
-    jstring outputTiffPath,
-    jstring outputPreviewJpgPath,
-    jint stretchMode,
-    jfloatArray outMetricsArr,
-    jobject progressCallback
-) {
-    try {
-        if (!layerTiffPaths || !outputTiffPath || !outputPreviewJpgPath) {
-            return JNI_FALSE;
-        }
-        const jsize count = env->GetArrayLength(layerTiffPaths);
-        if (count < 2) return JNI_FALSE;
-
-        std::vector<float> focals(count, 5.0f);
-        std::vector<float> sWidths(count, 6.4f);
-        std::vector<float> sHeights(count, 4.8f);
-        std::vector<int> sOrients(count, 90);
-
-        if (focalLengthsMmArr && env->GetArrayLength(focalLengthsMmArr) >= count) {
-            jfloat* ptr = env->GetFloatArrayElements(focalLengthsMmArr, nullptr);
-            if (ptr) {
-                for (jsize i = 0; i < count; ++i) focals[i] = ptr[i];
-                env->ReleaseFloatArrayElements(focalLengthsMmArr, ptr, JNI_ABORT);
-            }
-        }
-        if (sensorWidthsMmArr && env->GetArrayLength(sensorWidthsMmArr) >= count) {
-            jfloat* ptr = env->GetFloatArrayElements(sensorWidthsMmArr, nullptr);
-            if (ptr) {
-                for (jsize i = 0; i < count; ++i) sWidths[i] = ptr[i];
-                env->ReleaseFloatArrayElements(sensorWidthsMmArr, ptr, JNI_ABORT);
-            }
-        }
-        if (sensorHeightsMmArr && env->GetArrayLength(sensorHeightsMmArr) >= count) {
-            jfloat* ptr = env->GetFloatArrayElements(sensorHeightsMmArr, nullptr);
-            if (ptr) {
-                for (jsize i = 0; i < count; ++i) sHeights[i] = ptr[i];
-                env->ReleaseFloatArrayElements(sensorHeightsMmArr, ptr, JNI_ABORT);
-            }
-        }
-        if (sensorOrientationsArr && env->GetArrayLength(sensorOrientationsArr) >= count) {
-            jint* ptr = env->GetIntArrayElements(sensorOrientationsArr, nullptr);
-            if (ptr) {
-                for (jsize i = 0; i < count; ++i) sOrients[i] = ptr[i];
-                env->ReleaseIntArrayElements(sensorOrientationsArr, ptr, JNI_ABORT);
-            }
-        }
-
-        std::vector<astro::MultiCamLayerSpec> layers(count);
-        for (jsize i = 0; i < count; ++i) {
-            auto jstr = static_cast<jstring>(env->GetObjectArrayElement(layerTiffPaths, i));
-            layers[i].tiffPath = jstringToStdString(env, jstr);
-            layers[i].focalLengthMm = focals[i];
-            layers[i].sensorWidthMm = sWidths[i];
-            layers[i].sensorHeightMm = sHeights[i];
-            layers[i].sensorOrientation = sOrients[i];
-            env->DeleteLocalRef(jstr);
-        }
-
-        jmethodID onProgressMethod = nullptr;
-        if (progressCallback) {
-            jclass cbClass = env->GetObjectClass(progressCallback);
-            if (cbClass) {
-                onProgressMethod = env->GetMethodID(
-                    cbClass, "onProgress", "(Ljava/lang/String;FLjava/lang/String;)V"
-                );
-                env->DeleteLocalRef(cbClass);
-            }
-        }
-
-        auto cb = [&](const std::string& stage, float progress, const std::string& detail) {
-            if (!progressCallback || !onProgressMethod || env->ExceptionCheck()) return;
-            jstring jStage = env->NewStringUTF(stage.c_str());
-            jstring jDetail = env->NewStringUTF(detail.c_str());
-            env->CallVoidMethod(progressCallback, onProgressMethod, jStage, static_cast<jfloat>(progress), jDetail);
-            env->DeleteLocalRef(jStage);
-            env->DeleteLocalRef(jDetail);
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
-            }
-        };
-
-        const astro::MultiCamFusionResult res = astro::fuseMultiCameraLinearTiffs(
-            layers,
-            jstringToStdString(env, outputTiffPath),
-            jstringToStdString(env, outputPreviewJpgPath),
-            static_cast<int>(stretchMode),
-            cb
-        );
-
-        if (outMetricsArr && env->GetArrayLength(outMetricsArr) >= 6) {
-            jfloat m[6] = {
-                static_cast<jfloat>(res.outWidth),
-                static_cast<jfloat>(res.outHeight),
-                static_cast<jfloat>(res.fusedLayers),
-                static_cast<jfloat>(res.totalInliers),
-                static_cast<jfloat>(res.starCount),
-                res.medianFwhmPx
-            };
-            env->SetFloatArrayRegion(outMetricsArr, 0, 6, m);
-        }
-
-        if (!res.success && !astro::isStackCancelled() && !res.errorMessage.empty()) {
-            throwJavaRuntimeException(env, res.errorMessage.c_str());
-        }
-        return res.success ? JNI_TRUE : JNI_FALSE;
-    } catch (const cv::Exception& e) {
-        throwJavaRuntimeException(env, e.what());
-        return JNI_FALSE;
-    } catch (const std::exception& e) {
-        throwJavaRuntimeException(env, e.what());
-        return JNI_FALSE;
-    } catch (...) {
-        throwJavaRuntimeException(env, "Erro nativo em nativeFuseMultiCameraTiffs");
-        return JNI_FALSE;
     }
 }
 

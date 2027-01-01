@@ -19,12 +19,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -34,6 +36,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -55,6 +58,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -78,6 +82,7 @@ import com.astrostacker.sensors.CelestialTelemetryCollector
 import com.astrostacker.sensors.CompassCalibration
 import com.astrostacker.storage.DiskSpaceEstimate
 import com.astrostacker.storage.MasterDarkRecord
+import com.astrostacker.storage.MasterFlatRecord
 import com.astrostacker.ui.viewmodel.QuickCapturePreset
 import java.util.Locale
 import kotlin.math.abs
@@ -86,10 +91,23 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
+private enum class ControlPanelTab(val label: String) {
+    MANUAL("Manual"),
+    CALIBRATION("Calibração"),
+    MOSAIC("Mosaico"),
+    OPTIONS("Opções")
+}
+
+private enum class ManualParam(val shortLabel: String) {
+    EXPOSURE("EXP"),
+    ISO("ISO"),
+    FOCUS("FOCO"),
+    FRAMES("FRAMES")
+}
+
 @Composable
 fun CaptureScreen(
     capabilities: CameraCapabilitiesInfo?,
-    availableCameras: List<CameraCapabilitiesInfo>,
     settings: CaptureSettings,
     intervalState: IntervalometerState,
     calibrationState: CalibrationUiState,
@@ -99,14 +117,13 @@ fun CaptureScreen(
     redNightVision: Boolean,
     matchingMasterDark: MasterDarkRecord?,
     darkCount: Int,
+    matchingMasterFlat: MasterFlatRecord?,
+    flatCount: Int,
     diskSpaceEstimate: DiskSpaceEstimate?,
     skyGuidance: SkyGuidanceState,
     mosaicPlan: MosaicPlanState,
     compassCalibration: CompassCalibration,
     incompleteSessions: List<IncompleteSessionInfo>,
-    restrictedOemAuxCount: Int = 0,
-    onSelectCamera: (String) -> Unit,
-    onRefreshCameras: () -> Unit = {},
     onSurfaceAvailable: (SurfaceTexture) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onExposureChange: (Float) -> Unit,
@@ -125,6 +142,8 @@ fun CaptureScreen(
     onApplySavedCalibration: () -> Unit,
     onStartCapture: () -> Unit,
     onStartDarkCapture: () -> Unit,
+    onStartFlatCapture: () -> Unit,
+    onDeleteMatchingFlat: () -> Unit,
     onCancelCapture: () -> Unit,
     onToggleGuidance: (Boolean) -> Unit,
     onRefreshCoverage: () -> Unit,
@@ -136,6 +155,40 @@ fun CaptureScreen(
 ) {
     val isBusy = intervalState.phase.isBusy || calibrationState.phase.isRunning
     var showDarkDialog by remember { mutableStateOf(false) }
+    var showFlatDialog by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableStateOf(ControlPanelTab.MANUAL) }
+    var selectedParam by remember { mutableStateOf(ManualParam.EXPOSURE) }
+    var showCalibLog by remember { mutableStateOf(false) }
+
+    if (showFlatDialog) {
+        AlertDialog(
+            onDismissRequest = { showFlatDialog = false },
+            title = { Text("Capturar Master Flat (15×)") },
+            text = {
+                Text(
+                    "Remove o círculo claro central (vinhetamento da lente) e manchas de poeira.\n\n" +
+                        "1. Mantenha o foco em ∞.\n" +
+                        "2. Coloque uma folha de papel ou tecido branco bem esticado sobre a lente e aponte para uma tela branca uniforme ou céu do crepúsculo.\n\n" +
+                        "A exposição será ajustada automaticamente (~50% do sinal linear no ISO base) e o Master Flat valerá para todas as exposições e ISOs."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showFlatDialog = false
+                        onStartFlatCapture()
+                    }
+                ) {
+                    Text("Iniciar Flats", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFlatDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
 
     if (showDarkDialog) {
         AlertDialog(
@@ -143,10 +196,9 @@ fun CaptureScreen(
             title = { Text("Capturar Master Dark (9×)") },
             text = {
                 Text(
-                    "Cubra completamente a lente traseira (ex.: sobre uma superfície escura ou pano preto) " +
-                        "sem deixar luz entrar.\n\n" +
+                    "Tampe completamente a lente traseira (sem nenhuma entrada de luz).\n\n" +
                         "Serão capturados 9 frames em ${CameraStops.formatExposure(settings.exposureSeconds)} @ ISO ${settings.iso} " +
-                        "para gerar o Master Dark mediano desta câmera e subtrair ruído térmico e pixels quentes automaticamente."
+                        "para subtrair ruído térmico e pixels quentes."
                 )
             },
             confirmButton = {
@@ -190,7 +242,6 @@ fun CaptureScreen(
     val isAboveAnalogIso = settings.iso > maxAnalogIso
     val guideColor = if (redNightVision) Color(0xFFFF3333) else Color(0xFF22C55E)
 
-    // Red-only hardware layer Paint for scotopic night vision on TextureView
     val redNightPaint = remember {
         Paint().apply {
             val cm = ColorMatrix(
@@ -205,82 +256,49 @@ fun CaptureScreen(
         }
     }
 
+    // Consolidated single-line critical warning (if any)
+    val alertBannerText: String? = when {
+        !cameraError.isNullOrBlank() -> cameraError
+        capabilities != null && !capabilities.isFullyCompatible ->
+            "Hardware ${capabilities.hardwareLevelLabel} (RAW=${capabilities.isRawSupported}) — controle manual limitado."
+        diskSpaceEstimate?.hasEnoughToStart == false -> diskSpaceEstimate.warningMessage
+        pointing.needsCompassCalibration -> "Bússola descalibrada — mova o celular em formato de 8."
+        else -> null
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState())
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Hardware compatibility banner
-        if (capabilities != null && !capabilities.isFullyCompatible) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.2f)),
-                modifier = Modifier.fillMaxWidth()
+        // Optional compact alert banner (only shown when something needs attention)
+        if (!alertBannerText.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.error.copy(alpha = 0.18f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
                 Text(
-                    text = "Compatibilidade: HW=${capabilities.hardwareLevelLabel}, RAW=${capabilities.isRawSupported}, " +
-                        "Manual=${capabilities.manualSensorSupported}. Requer RAW_SENSOR + controle manual.",
-                    color = MaterialTheme.colorScheme.error,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(10.dp)
-                )
-            }
-        }
-        if (!cameraError.isNullOrBlank()) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.2f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(text = cameraError, color = MaterialTheme.colorScheme.error, fontSize = 12.sp, modifier = Modifier.padding(10.dp))
-            }
-        }
-
-        // Compass figure-8 calibration prompt when magnetometer accuracy is low
-        if (pointing.needsCompassCalibration) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.16f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "Bússola com baixa precisão — movimente o celular em formato de 8 no ar para calibrar o magnetômetro.",
+                    text = alertBannerText,
                     color = MaterialTheme.colorScheme.error,
                     fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
 
-        // Disk space warning banner
-        if (diskSpaceEstimate?.warningMessage != null) {
-            val isBlocking = !diskSpaceEstimate.hasEnoughToStart
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = if (isBlocking) {
-                        MaterialTheme.colorScheme.error.copy(alpha = 0.2f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    }
-                ),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = diskSpaceEstimate.warningMessage,
-                    color = if (isBlocking) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                )
-            }
-        }
-
-        // Viewfinder + Focus Reticle + Guided Sky / Mosaic HUD + Red Night Filter
+        // Viewfinder takes flexible remaining vertical space
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(310.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
+                .weight(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
                 .background(Color.Black)
         ) {
             val previewSize = capabilities?.previewSize ?: Size(1280, 960)
@@ -312,7 +330,6 @@ fun CaptureScreen(
                     if (tv.width > 0 && tv.height > 0) {
                         configurePreviewTransform(tv, tv.width, tv.height, previewSize, sensorOrientation)
                     }
-                    // Apply/remove true red-channel-only hardware filter for scotopic night vision
                     if (redNightVision) {
                         tv.setLayerType(View.LAYER_TYPE_HARDWARE, redNightPaint)
                         tv.alpha = 0.78f
@@ -323,7 +340,6 @@ fun CaptureScreen(
                 }
             )
 
-            // Additional subtle red tint scrim in night mode
             if (redNightVision) {
                 Box(
                     modifier = Modifier
@@ -332,8 +348,8 @@ fun CaptureScreen(
                 )
             }
 
-            // Focus reticle + FOV box + Guided Capture / Mosaic Target Direction Arrow
-            val reticleColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+            // Minimal reticle + guided arrow overlay
+            val reticleColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
             val activeMosaicTile = if (mosaicPlan.active) mosaicPlan.currentTile else null
 
             val targetDeltaAz: Double?
@@ -357,113 +373,42 @@ fun CaptureScreen(
                 val cx = size.width / 2f
                 val cy = size.height / 2f
 
-                if (capabilities?.isMultiCameraFusion == true &&
-                    capabilities.fusionInnerWidthRatio > 0f &&
-                    capabilities.fusionInnerHeightRatio > 0f
-                ) {
-                    // Outer wide-FOV boundary indicator
-                    val outerPad = 8f
-                    drawRect(
-                        color = reticleColor.copy(alpha = 0.25f),
-                        topLeft = Offset(outerPad, outerPad),
-                        size = ComposeSize(size.width - outerPad * 2f, size.height - outerPad * 2f),
-                        style = Stroke(1.2f)
-                    )
-
-                    // Match TextureView center-crop scale so the inner HD lens box aligns with live preview
-                    val sensorRotated = (sensorOrientation == 90 || sensorOrientation == 270)
-                    val bufW = (if (sensorRotated) previewSize.height else previewSize.width).toFloat().coerceAtLeast(1f)
-                    val bufH = (if (sensorRotated) previewSize.width else previewSize.height).toFloat().coerceAtLeast(1f)
-                    val viewAspect = size.width / size.height.coerceAtLeast(1f)
-                    val bufAspect = bufW / bufH
-                    val cropScaleX = if (viewAspect > bufAspect) 1f else bufAspect / viewAspect
-                    val cropScaleY = if (viewAspect > bufAspect) viewAspect / bufAspect else 1f
-                    val zoom = settings.focusAssistZoom.coerceAtLeast(1f)
-
-                    val horizRatio = if (sensorRotated) capabilities.fusionInnerHeightRatio else capabilities.fusionInnerWidthRatio
-                    val vertRatio = if (sensorRotated) capabilities.fusionInnerWidthRatio else capabilities.fusionInnerHeightRatio
-                    val hdW = (size.width * horizRatio * cropScaleX * zoom)
-                        .coerceIn(size.width * 0.18f, size.width * 0.90f)
-                    val hdH = (size.height * vertRatio * cropScaleY * zoom)
-                        .coerceIn(size.height * 0.18f, size.height * 0.82f)
-                    val left = cx - hdW / 2f
-                    val top = cy - hdH / 2f
-                    val right = cx + hdW / 2f
-                    val bottom = cy + hdH / 2f
-                    val hdColor = if (redNightVision) Color(0xFFFF5555) else Color(0xFF38BDF8)
-
-                    drawRect(
-                        color = hdColor.copy(alpha = 0.42f),
-                        topLeft = Offset(left, top),
-                        size = ComposeSize(hdW, hdH),
-                        style = Stroke(1.6f)
-                    )
-                    val corner = minOf(hdW, hdH) * 0.11f
-                    val bracketStroke = 3.2f
-                    // Top-left bracket
-                    drawLine(hdColor, Offset(left, top), Offset(left + corner, top), bracketStroke)
-                    drawLine(hdColor, Offset(left, top), Offset(left, top + corner), bracketStroke)
-                    // Top-right bracket
-                    drawLine(hdColor, Offset(right, top), Offset(right - corner, top), bracketStroke)
-                    drawLine(hdColor, Offset(right, top), Offset(right, top + corner), bracketStroke)
-                    // Bottom-left bracket
-                    drawLine(hdColor, Offset(left, bottom), Offset(left + corner, bottom), bracketStroke)
-                    drawLine(hdColor, Offset(left, bottom), Offset(left, bottom - corner), bracketStroke)
-                    // Bottom-right bracket
-                    drawLine(hdColor, Offset(right, bottom), Offset(right - corner, bottom), bracketStroke)
-                    drawLine(hdColor, Offset(right, bottom), Offset(right, bottom - corner), bracketStroke)
-                } else {
-                    // Single-lens FOV framing box
-                    val boxW = size.width * 0.76f
-                    val boxH = size.height * 0.76f
-                    drawRect(
-                        color = reticleColor.copy(alpha = 0.28f),
-                        topLeft = Offset(cx - boxW / 2f, cy - boxH / 2f),
-                        size = ComposeSize(boxW, boxH),
-                        style = Stroke(1.5f)
-                    )
-                }
-
-                // Central focus reticle
+                // Subtle central focus crosshair
                 drawCircle(
                     color = reticleColor,
-                    radius = 28f,
+                    radius = 24f,
                     center = Offset(cx, cy),
-                    style = Stroke(2f)
+                    style = Stroke(1.6f)
                 )
-                drawLine(reticleColor, Offset(cx - 42f, cy), Offset(cx - 14f, cy), strokeWidth = 2f)
-                drawLine(reticleColor, Offset(cx + 14f, cy), Offset(cx + 42f, cy), strokeWidth = 2f)
-                drawLine(reticleColor, Offset(cx, cy - 42f), Offset(cx, cy - 14f), strokeWidth = 2f)
-                drawLine(reticleColor, Offset(cx, cy + 14f), Offset(cx, cy + 42f), strokeWidth = 2f)
+                drawLine(reticleColor, Offset(cx - 36f, cy), Offset(cx - 12f, cy), strokeWidth = 1.6f)
+                drawLine(reticleColor, Offset(cx + 12f, cy), Offset(cx + 36f, cy), strokeWidth = 1.6f)
+                drawLine(reticleColor, Offset(cx, cy - 36f), Offset(cx, cy - 12f), strokeWidth = 1.6f)
+                drawLine(reticleColor, Offset(cx, cy + 12f), Offset(cx, cy + 36f), strokeWidth = 1.6f)
 
-                // Direction arrow toward target (Mosaic tile or nearest uncovered sky region)
                 if (targetDeltaAz != null && targetDeltaAlt != null && targetErrorDeg != null) {
                     val onTarget = targetErrorDeg <= (if (activeMosaicTile != null) mosaicPlan.toleranceDeg.toDouble() else 4.0)
                     val arrowColor = if (onTarget) guideColor else Color(0xFFF59E0B)
                     if (onTarget) {
                         drawCircle(
                             color = guideColor,
-                            radius = 38f,
+                            radius = 34f,
                             center = Offset(cx, cy),
-                            style = Stroke(3.5f)
+                            style = Stroke(3.2f)
                         )
                     } else {
-                        // Screen X = +deltaAz (right), Screen Y = -deltaAlt (up)
                         val angle = atan2(-targetDeltaAlt, targetDeltaAz).toFloat()
-                        val rStart = 52f
-                        val rTip = 105f
+                        val rStart = 48f
+                        val rTip = 96f
                         val sx = cx + cos(angle) * rStart
                         val sy = cy + sin(angle) * rStart
                         val tx = cx + cos(angle) * rTip
                         val ty = cy + sin(angle) * rTip
-                        drawLine(arrowColor, Offset(sx, sy), Offset(tx, ty), strokeWidth = 4f)
-                        val headLen = 18f
-                        val leftAng = angle + 2.55f
-                        val rightAng = angle - 2.55f
+                        drawLine(arrowColor, Offset(sx, sy), Offset(tx, ty), strokeWidth = 3.5f)
+                        val headLen = 16f
                         val path = Path().apply {
                             moveTo(tx, ty)
-                            lineTo(tx + cos(leftAng) * headLen, ty + sin(leftAng) * headLen)
-                            lineTo(tx + cos(rightAng) * headLen, ty + sin(rightAng) * headLen)
+                            lineTo(tx + cos(angle + 2.55f) * headLen, ty + sin(angle + 2.55f) * headLen)
+                            lineTo(tx + cos(angle - 2.55f) * headLen, ty + sin(angle - 2.55f) * headLen)
                             close()
                         }
                         drawPath(path, color = arrowColor)
@@ -471,81 +416,73 @@ fun CaptureScreen(
                 }
             }
 
-            // Telemetry + Real Camera2 Feedback HUD top-left
+            // Compact Telemetry Pill (top-left)
             Column(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(8.dp)
-                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(6.dp))
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Text(
-                    text = String.format(
-                        Locale.US,
-                        "AZ %.1f° | ALT %.1f° | ROLL %.1f°",
-                        pointing.azimuthTrueDeg, pointing.altitudeDeg, pointing.rollDeg
-                    ),
-                    color = MaterialTheme.colorScheme.onBackground,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                )
-                val gpsLabel = when {
-                    pointing.waitingForGps -> "Aguardando GPS..."
-                    pointing.hasGpsFix -> pointing.gpsAccuracyM?.let {
-                        String.format(Locale.US, "GPS OK (±%.0fm)", it)
-                    } ?: "GPS OK"
-                    else -> "Aguardando GPS..."
-                }
-                Text(
-                    text = String.format(
-                        Locale.US,
-                        "FOV %.1f°×%.1f° | ACC %d | %s",
-                        fovH, fovV, pointing.sensorAccuracy, gpsLabel
-                    ),
-                    color = if (pointing.hasGpsFix) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp
-                )
-                if (liveFeedback.actualExposureNs > 0L || liveFeedback.actualIso > 0) {
-                    val liveExp = CameraStops.formatExposure((liveFeedback.actualExposureNs / 1_000_000_000.0).toFloat())
-                    val calBadges = buildList {
-                        if (capabilities?.hasColorCalibration == true) add("D65")
-                        if (liveFeedback.lensShadingInHardware) add("HW-LSC")
-                        else if (liveFeedback.hasLensShadingMap) add("LSC")
-                        if (liveFeedback.hasDynamicBlackLevel) add("DBL")
-                        if (matchingMasterDark != null) add("DARK")
-                        if (calibrationState.activeProfile != null) add("NPU-CAL")
-                    }.joinToString("·")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text(
-                        text = "LIVE: $liveExp • ISO ${liveFeedback.actualIso}" +
-                            if (calBadges.isNotEmpty()) " [$calBadges]" else "",
+                        text = String.format(
+                            Locale.US,
+                            "AZ %.0f° · ALT %.0f°",
+                            pointing.azimuthTrueDeg, pointing.altitudeDeg
+                        ),
+                        color = MaterialTheme.colorScheme.onBackground,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (pointing.hasGpsFix) guideColor else MaterialTheme.colorScheme.error)
+                    )
+                    Text(
+                        text = if (pointing.hasGpsFix) "GPS" else "Sem GPS",
+                        color = if (pointing.hasGpsFix) guideColor else MaterialTheme.colorScheme.error,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp
+                    )
+                }
+
+                val activeTags = buildList {
+                    if (matchingMasterFlat != null) add("FLAT")
+                    if (matchingMasterDark != null) add("DARK")
+                    if (calibrationState.activeProfile != null) add("NPU")
+                }
+                if (activeTags.isNotEmpty() || liveFeedback.actualExposureNs > 0L) {
+                    val liveText = if (liveFeedback.actualExposureNs > 0L) {
+                        val exp = CameraStops.formatExposure((liveFeedback.actualExposureNs / 1_000_000_000.0).toFloat())
+                        "$exp · ISO ${liveFeedback.actualIso}"
+                    } else ""
+                    val tagsStr = if (activeTags.isNotEmpty()) activeTags.joinToString(" · ") else ""
+                    val line = listOf(liveText, tagsStr).filter { it.isNotEmpty() }.joinToString("  |  ")
+                    Text(
+                        text = line,
                         color = MaterialTheme.colorScheme.primary,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp
                     )
                 }
-                if (compassCalibration.sampleCount > 0) {
-                    Text(
-                        text = String.format(
-                            Locale.US,
-                            "CAL BÚSSOLA: ΔAz %+.1f° ΔAlt %+.1f° (%d)",
-                            compassCalibration.azOffsetDeg, compassCalibration.altOffsetDeg, compassCalibration.sampleCount
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 9.sp
-                    )
-                }
             }
 
-            // Guided Capture / Active Mosaic Target HUD top-right
+            // Guided / Mosaic Target HUD (top-right, ONLY when active)
             if (activeMosaicTile != null || skyGuidance.enabled) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
-                        .background(Color.Black.copy(alpha = 0.76f), RoundedCornerShape(6.dp))
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
                     horizontalAlignment = Alignment.End
                 ) {
                     if (activeMosaicTile != null) {
@@ -557,20 +494,10 @@ fun CaptureScreen(
                             fontWeight = FontWeight.Bold,
                             fontSize = 10.sp
                         )
-                        Text(
-                            text = String.format(
-                                Locale.US,
-                                "Alvo Az %.0f° Alt %.0f° (Δ%.1f°)",
-                                activeMosaicTile.targetAzDeg, activeMosaicTile.targetAltDeg, err
-                            ),
-                            color = MaterialTheme.colorScheme.onBackground,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp
-                        )
                         val steadyTxt = when {
-                            mosaicPlan.steadyHoldSec > 0f -> String.format(Locale.US, "Disparando em %.1fs...", 2.0f - mosaicPlan.steadyHoldSec)
-                            err <= mosaicPlan.toleranceDeg -> if (pointing.isSteady) "No alvo!" else "Estabilize..."
-                            else -> "Siga a seta"
+                            mosaicPlan.steadyHoldSec > 0f -> String.format(Locale.US, "Disparando %.1fs…", 2.0f - mosaicPlan.steadyHoldSec)
+                            err <= mosaicPlan.toleranceDeg -> if (pointing.isSteady) "No alvo ✓" else "Estabilize…"
+                            else -> String.format(Locale.US, "Δ%.1f° → siga seta", err)
                         }
                         Text(
                             text = steadyTxt,
@@ -580,59 +507,32 @@ fun CaptureScreen(
                         )
                     } else if (skyGuidance.enabled) {
                         Text(
-                            text = "Cobertura FOV: ${skyGuidance.currentFovCoveragePct}%",
+                            text = "Cobertura ${skyGuidance.currentFovCoveragePct}%",
                             color = MaterialTheme.colorScheme.primary,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             fontSize = 10.sp
                         )
-                        if (skyGuidance.isLoading) {
-                            Text("Carregando mapa...", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else if (skyGuidance.error != null) {
-                            Text(skyGuidance.error, fontSize = 9.sp, color = MaterialTheme.colorScheme.error)
-                        } else if (skyGuidance.targetAzDeg != null && skyGuidance.targetAltDeg != null) {
+                        val sub = when {
+                            skyGuidance.isLoading -> "Carregando…"
+                            skyGuidance.error != null -> "Sem dados"
+                            skyGuidance.angularDistDeg != null -> String.format(Locale.US, "Lacuna a %.1f°", skyGuidance.angularDistDeg)
+                            skyGuidance.hasCoverageData -> "Céu coberto ✓"
+                            else -> ""
+                        }
+                        if (sub.isNotEmpty()) {
                             Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "Lacuna >25°: Az %.0f° Alt %.0f°",
-                                    skyGuidance.targetAzDeg, skyGuidance.targetAltDeg
-                                ),
-                                color = MaterialTheme.colorScheme.onBackground,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp
-                            )
-                            Text(
-                                text = String.format(Locale.US, "Distância: %.1f°", skyGuidance.angularDistDeg ?: 0.0),
+                                text = sub,
                                 color = Color(0xFFF59E0B),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 10.sp
                             )
-                        } else if (skyGuidance.hasCoverageData) {
-                            Text("Céu >25° coberto!", fontSize = 10.sp, color = guideColor)
                         }
                     }
                 }
             }
 
-            // Multi-Camera Inner HD Center Region Badge
-            if (capabilities?.isMultiCameraFusion == true && capabilities.fusionCenterBadgeLabel.isNotBlank()) {
-                val hdBadgeColor = if (redNightVision) Color(0xFFFF6666) else Color(0xFF38BDF8)
-                Text(
-                    text = "${capabilities.fusionCenterBadgeLabel} + CAMPO AMPLO",
-                    color = hdBadgeColor,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.5.sp,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 45.dp)
-                        .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
-                        .border(1.dp, hdBadgeColor.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                )
-            }
-
-            // Viewfinder Auto-Framing toggle bottom-left (affects viewfinder ONLY, never RAW)
+            // Viewfinder Auto/Manual toggle (bottom-left)
             FilledTonalButton(
                 onClick = onTogglePreviewAuto,
                 enabled = !isBusy,
@@ -641,7 +541,7 @@ fun CaptureScreen(
                     containerColor = if (settings.previewAutoExposure) {
                         MaterialTheme.colorScheme.primary
                     } else {
-                        Color.Black.copy(alpha = 0.72f)
+                        Color.Black.copy(alpha = 0.68f)
                     },
                     contentColor = if (settings.previewAutoExposure) {
                         MaterialTheme.colorScheme.onPrimary
@@ -652,15 +552,15 @@ fun CaptureScreen(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(8.dp)
-                    .height(32.dp)
+                    .height(30.dp)
             ) {
                 Text(
-                    text = if (settings.previewAutoExposure) "Visor: Auto" else "Visor: Manual",
+                    text = if (settings.previewAutoExposure) "Visor Auto" else "Visor Manual",
                     fontSize = 11.sp
                 )
             }
 
-            // Focus Assist Zoom pills bottom-right
+            // Focus Assist Zoom pills (bottom-right)
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -674,440 +574,704 @@ fun CaptureScreen(
                         enabled = !isBusy,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.72f),
+                            containerColor = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.68f),
                             contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
                         ),
-                        modifier = Modifier.height(32.dp)
+                        modifier = Modifier.height(30.dp)
                     ) {
-                        Text("${z.toInt()}x", fontSize = 11.sp)
+                        Text("${z.toInt()}×", fontSize = 11.sp)
                     }
                 }
             }
         }
 
-        // Always-Visible Multi-Camera Discovery & Selection Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Seleção de Câmera (${availableCameras.size} identificada${if (availableCameras.size == 1) "" else "s"})",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    OutlinedButton(
-                        onClick = onRefreshCameras,
-                        enabled = !isBusy,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(28.dp)
+        // Active capture / calibration progress strip (ONLY visible when running or finished with message)
+        if (intervalState.phase != IntervalometerPhase.IDLE) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Reescanear", fontSize = 10.sp)
-                    }
-                }
-
-                if (availableCameras.isEmpty()) {
-                    Text(
-                        text = "Nenhuma câmera identificada pelo serviço Camera2. Toque em Reescanear.",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                } else {
-                    availableCameras.forEach { cam ->
-                        val isSelected = capabilities?.cameraId == cam.cameraId
-                        val rowBg = if (isSelected) {
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                        } else {
-                            Color.Black.copy(alpha = 0.22f)
-                        }
-                        val rowBorder = if (isSelected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(rowBg)
-                                .border(1.dp, rowBorder, RoundedCornerShape(8.dp))
-                                .clickable(enabled = !isBusy) { onSelectCamera(cam.cameraId) }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = cam.lensLabel,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = cam.specsSummary,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                        Text(
+                            text = intervalState.statusDetail,
+                            color = if (intervalState.phase == IntervalometerPhase.ERROR) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (intervalState.estimatedRemainingSec > 0f && isBusy) {
                             Text(
-                                text = when {
-                                    isSelected -> "ATIVA"
-                                    cam.isMultiCameraFusion -> "FUSÃO HD"
-                                    cam.isRawSupported -> "RAW"
-                                    else -> "VISOR"
-                                },
+                                text = formatDuration(intervalState.estimatedRemainingSec),
                                 fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp,
-                                color = when {
-                                    isSelected -> MaterialTheme.colorScheme.primary
-                                    cam.isMultiCameraFusion -> Color(0xFF38BDF8)
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                },
+                                color = MaterialTheme.colorScheme.primary,
+                                fontSize = 11.sp,
                                 modifier = Modifier.padding(start = 8.dp)
                             )
                         }
                     }
-                }
-
-                if (restrictedOemAuxCount > 0) {
-                    Text(
-                        text = "Info de hardware: +$restrictedOemAuxCount sensor(es) auxiliar(es) oculto(s) pelo firmware da fabricante para apps externos (aux packagelist).",
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
-        // Guided Capture & Automatic Mosaic Planner Controls
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Guia do Céu & Plano de Mosaico", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(
-                            selected = skyGuidance.enabled,
-                            onClick = { onToggleGuidance(!skyGuidance.enabled) },
-                            enabled = !isBusy,
-                            label = { Text("Lacunas", fontSize = 10.sp) }
-                        )
-                        if (skyGuidance.enabled) {
-                            OutlinedButton(
-                                onClick = onRefreshCoverage,
-                                enabled = !isBusy && !skyGuidance.isLoading,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.height(30.dp)
-                            ) {
-                                Text("Atualizar", fontSize = 10.sp)
-                            }
+                    if (intervalState.phase.isBusy) {
+                        val progress = when (intervalState.phase) {
+                            IntervalometerPhase.COUNTDOWN, IntervalometerPhase.WAITING_GPS -> 0.05f
+                            IntervalometerPhase.CAPTURING ->
+                                if (intervalState.totalFrames > 0) intervalState.currentFrame.toFloat() / intervalState.totalFrames else 0f
+                            IntervalometerPhase.STACKING -> intervalState.stackingProgress.coerceIn(0f, 1f)
+                            else -> 0f
                         }
-                    }
-                }
-
-                if (!mosaicPlan.active) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        MosaicPlanMode.entries.forEach { mode ->
-                            OutlinedButton(
-                                onClick = { onStartMosaic(mode) },
-                                enabled = !isBusy,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp)
-                            ) {
-                                Text(mode.label, fontSize = 10.sp, maxLines = 1)
-                            }
-                        }
-                    }
-                } else {
-                    val progress = if (mosaicPlan.tiles.isNotEmpty()) {
-                        mosaicPlan.completedCount.toFloat() / mosaicPlan.tiles.size
-                    } else 0f
-                    Text(
-                        text = if (mosaicPlan.isComplete) {
-                            "Mosaico concluído (${mosaicPlan.completedCount}/${mosaicPlan.tiles.size} tiles)!"
-                        } else {
-                            "${mosaicPlan.mode.label}: ${mosaicPlan.completedCount}/${mosaicPlan.tiles.size} tiles (sobreposição 30%)"
-                        },
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                    if (mosaicPlan.steadyHoldSec > 0f) {
-                        LinearProgressIndicator(
-                            progress = { (mosaicPlan.steadyHoldSec / 2.0f).coerceIn(0f, 1f) },
-                            color = guideColor,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilterChip(
-                            selected = mosaicPlan.autoTriggerEnabled,
-                            onClick = { onToggleMosaicAuto(!mosaicPlan.autoTriggerEnabled) },
-                            enabled = !isBusy,
-                            label = { Text("Auto-disparo (2s)", fontSize = 10.sp) }
-                        )
-                        OutlinedButton(
-                            onClick = onSkipMosaicTile,
-                            enabled = !isBusy && !mosaicPlan.isComplete,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text("Pular", fontSize = 10.sp)
-                        }
-                        OutlinedButton(
-                            onClick = onStopMosaic,
-                            enabled = !isBusy,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text("Encerrar", fontSize = 10.sp)
-                        }
-                    }
-                }
-            }
-        }
-
-        // Intervalometer Progress Card
-        if (intervalState.phase != IntervalometerPhase.IDLE) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = intervalState.statusDetail,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp
-                    )
-                    val progress = when (intervalState.phase) {
-                        IntervalometerPhase.COUNTDOWN, IntervalometerPhase.WAITING_GPS -> 0.05f
-                        IntervalometerPhase.CAPTURING ->
-                            if (intervalState.totalFrames > 0) intervalState.currentFrame.toFloat() / intervalState.totalFrames else 0f
-                        IntervalometerPhase.STACKING -> intervalState.stackingProgress.coerceIn(0f, 1f)
-                        IntervalometerPhase.COMPLETED -> 1f
-                        else -> 0f
-                    }
-                    LinearProgressIndicator(
-                        progress = { progress },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (intervalState.failedFrames > 0) {
-                        Text(
-                            text = "Frames bons: ${intervalState.goodFrames} • Pulados/falhos: ${intervalState.failedFrames}",
-                            color = MaterialTheme.colorScheme.error,
-                            fontSize = 11.sp
-                        )
+                        LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
                     }
                     intervalState.warning?.let { warn ->
-                        Text(
-                            text = warn,
-                            color = MaterialTheme.colorScheme.error,
-                            fontSize = 11.sp
-                        )
-                    }
-                    if (intervalState.estimatedRemainingSec > 0f && isBusy) {
-                        Text(
-                            text = "Restante estimado: ${formatDuration(intervalState.estimatedRemainingSec)}",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 11.sp
-                        )
+                        Text(text = warn, color = MaterialTheme.colorScheme.error, fontSize = 10.5.sp)
                     }
                 }
             }
-        }
-
-        // Preserved RAW sessions notice (if a previous capture was interrupted)
-        if (incompleteSessions.isNotEmpty()) {
+        } else if (calibrationState.phase.isRunning) {
             Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
-                        text = "Sessões RAW preservadas (${incompleteSessions.size})",
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp
+                        text = calibrationState.currentAction.ifBlank { "Calibrando cena..." },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary
                     )
-                    incompleteSessions.forEach { inc ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "${inc.captureId.take(8)}… (${inc.frameCount} RAWs) — ${inc.reason}",
-                                fontSize = 10.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(onClick = { onDeleteIncomplete(inc.captureId) }) {
-                                Text("Limpar", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Hardware-Assisted Closed-Loop Auto-Calibration Card (NPU / OpenCL / NNAPI)
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Modo Calibrar por Hardware (NPU)",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        if (calibrationState.acceleratorInfo.isNotBlank()) {
-                            Text(
-                                text = "Acelerador: ${calibrationState.acceleratorInfo}",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-                    if (calibrationState.phase.isRunning) {
-                        Button(
-                            onClick = onCancelCalibration,
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier.height(34.dp)
-                        ) {
-                            Text("Cancelar", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    } else {
-                        Button(
-                            onClick = onStartCalibration,
-                            enabled = !intervalState.phase.isBusy && capabilities?.isRawSupported == true,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier.height(34.dp)
-                        ) {
-                            Text("Calibrar Cena", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                Text(
-                    text = "Dispara sondas RAW em malha fechada, analisa saturação/céu/estrelas/foco na NPU+GPU, ajusta exposição + ISO analógico + foco e revalida sem estourar.",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                if (calibrationState.phase.isRunning) {
                     LinearProgressIndicator(
                         progress = { calibrationState.progress.coerceIn(0.02f, 1f) },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+            }
+        }
 
-                if (calibrationState.currentAction.isNotBlank()) {
-                    val statusColor = when (calibrationState.phase) {
-                        CalibrationPhase.ERROR -> MaterialTheme.colorScheme.error
-                        CalibrationPhase.COMPLETED -> guideColor
-                        else -> MaterialTheme.colorScheme.onSurface
-                    }
-                    Text(
-                        text = calibrationState.currentAction,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = statusColor
-                    )
-                }
-
-                calibrationState.errorMessage?.let { err ->
-                    Text(text = err, fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
-                }
-
-                if (calibrationState.stepsLog.isNotEmpty()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color.Black.copy(alpha = 0.28f), RoundedCornerShape(6.dp))
-                            .padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+        // Compact Segmented Control Bar: Manual | Calibração | Mosaico | Opções
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            ControlPanelTab.entries.forEach { tab ->
+                val selected = activeTab == tab
+                val hasDot = (tab == ControlPanelTab.CALIBRATION && (matchingMasterFlat != null || matchingMasterDark != null)) ||
+                    (tab == ControlPanelTab.MOSAIC && (mosaicPlan.active || skyGuidance.enabled))
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(
+                            if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
+                            else Color.Transparent
+                        )
+                        .clickable { activeTab = tab }
+                        .padding(vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        calibrationState.stepsLog.forEach { step ->
-                            val badgeColor = if (step.isGood) guideColor else Color(0xFFF59E0B)
-                            Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "#%d %s (%s • ISO %d • %.2fD) → [%s]",
-                                    step.stepNumber,
-                                    step.stageLabel,
-                                    CameraStops.formatExposure(step.actualExposureSec),
-                                    step.testedIso,
-                                    step.testedFocusDiopters,
-                                    step.verdict
-                                ),
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 10.sp,
-                                color = badgeColor
+                        Text(
+                            text = tab.label,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                        if (hasDot) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active Tab Panel (bounded height so viewfinder and shutter bar always remain visible)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 225.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(10.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when (activeTab) {
+                    ControlPanelTab.MANUAL -> {
+                        // 4 Pro Camera Parameter Tiles (tap to adjust with single focused slider)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ParamTile(
+                                label = ManualParam.EXPOSURE.shortLabel,
+                                value = CameraStops.formatExposure(settings.exposureSeconds),
+                                selected = selectedParam == ManualParam.EXPOSURE,
+                                warn = false,
+                                modifier = Modifier.weight(1f),
+                                onClick = { selectedParam = ManualParam.EXPOSURE }
+                            )
+                            ParamTile(
+                                label = ManualParam.ISO.shortLabel,
+                                value = "${settings.iso}",
+                                selected = selectedParam == ManualParam.ISO,
+                                warn = isAboveAnalogIso,
+                                modifier = Modifier.weight(1f),
+                                onClick = { selectedParam = ManualParam.ISO }
+                            )
+                            ParamTile(
+                                label = ManualParam.FOCUS.shortLabel,
+                                value = if (settings.focusDistance < 0.01f) "∞" else String.format(Locale.US, "%.1fD", settings.focusDistance),
+                                selected = selectedParam == ManualParam.FOCUS,
+                                warn = false,
+                                modifier = Modifier.weight(1f),
+                                onClick = { selectedParam = ManualParam.FOCUS }
+                            )
+                            ParamTile(
+                                label = ManualParam.FRAMES.shortLabel,
+                                value = "${settings.frameCount}×",
+                                selected = selectedParam == ManualParam.FRAMES,
+                                warn = false,
+                                modifier = Modifier.weight(1f),
+                                onClick = { selectedParam = ManualParam.FRAMES }
+                            )
+                        }
+
+                        // Focused Single Slider for the selected parameter
+                        when (selectedParam) {
+                            ManualParam.EXPOSURE -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Exposição: ${CameraStops.formatExposure(settings.exposureSeconds)}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    if (capabilities != null && !capabilities.supportsMotoProExposure && capabilities.maxExposureSeconds < 2.0f) {
+                                        FilterChip(
+                                            selected = settings.allowExtendedExposure,
+                                            onClick = onToggleExtendedExposure,
+                                            enabled = !isBusy,
+                                            label = { Text("Estender", fontSize = 10.sp) }
+                                        )
+                                    } else {
+                                        capabilities?.let {
+                                            Text(
+                                                text = "máx ${CameraStops.formatExposure(it.maxExposureSeconds)}",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.5.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                                Slider(
+                                    value = expStopIdx.toFloat(),
+                                    onValueChange = { idx ->
+                                        val i = idx.roundToInt().coerceIn(0, (exposureStops.size - 1).coerceAtLeast(0))
+                                        onExposureChange(exposureStops[i])
+                                    },
+                                    valueRange = 0f..(exposureStops.size - 1).coerceAtLeast(1).toFloat(),
+                                    steps = (exposureStops.size - 2).coerceAtLeast(0),
+                                    enabled = !isBusy
+                                )
+                            }
+
+                            ManualParam.ISO -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "ISO ${settings.iso}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (isAboveAnalogIso) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = if (isAboveAnalogIso) "Ganho digital (> $maxAnalogIso)" else "Analógico ≤ $maxAnalogIso",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.5.sp,
+                                        color = if (isAboveAnalogIso) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Slider(
+                                    value = isoStopIdx.toFloat(),
+                                    onValueChange = { idx ->
+                                        val i = idx.roundToInt().coerceIn(0, (isoStops.size - 1).coerceAtLeast(0))
+                                        onIsoChange(isoStops[i])
+                                    },
+                                    valueRange = 0f..(isoStops.size - 1).coerceAtLeast(1).toFloat(),
+                                    steps = (isoStops.size - 2).coerceAtLeast(0),
+                                    enabled = !isBusy
+                                )
+                            }
+
+                            ManualParam.FOCUS -> {
+                                val maxFocus = (capabilities?.minFocusDistance ?: 10f).coerceAtLeast(1f)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (settings.focusDistance < 0.01f) "Foco: ∞ Infinito" else String.format(Locale.US, "Foco: %.2f D", settings.focusDistance),
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    OutlinedButton(
+                                        onClick = onInfinityFocus,
+                                        enabled = !isBusy,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(28.dp)
+                                    ) {
+                                        Text("∞ Infinito", fontSize = 10.5.sp)
+                                    }
+                                }
+                                Slider(
+                                    value = settings.focusDistance.coerceIn(0f, maxFocus),
+                                    onValueChange = onFocusChange,
+                                    valueRange = 0f..maxFocus,
+                                    enabled = !isBusy
+                                )
+                            }
+
+                            ManualParam.FRAMES -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (settings.frameCount == 1) "Foto única RAW" else "Empilhamento Sigma (κ=${settings.sigmaKappa})",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = "${settings.frameCount} frames",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                Slider(
+                                    value = settings.frameCount.toFloat(),
+                                    onValueChange = { onFrameCountChange(it.roundToInt()) },
+                                    valueRange = 1f..200f,
+                                    enabled = !isBusy
+                                )
+                            }
+                        }
+
+                        // Compact Quick Presets row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            QuickCapturePreset.entries.forEach { preset ->
+                                OutlinedButton(
+                                    onClick = { onApplyPreset(preset) },
+                                    enabled = !isBusy,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(30.dp)
+                                ) {
+                                    Text(preset.label, fontSize = 11.sp, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+
+                    ControlPanelTab.CALIBRATION -> {
+                        // Master Flat row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Master Flat (Vinhetamento)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = if (matchingMasterFlat != null) {
+                                        String.format(
+                                            Locale.US,
+                                            "Ativo (%d× • bordas %.0f%%)",
+                                            matchingMasterFlat.meta.frameCount,
+                                            matchingMasterFlat.meta.cornerToCenterRatio * 100f
+                                        )
+                                    } else {
+                                        "Nenhum salvo ($flatCount)"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = if (matchingMasterFlat != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (matchingMasterFlat != null) {
+                                    TextButton(
+                                        onClick = onDeleteMatchingFlat,
+                                        enabled = !isBusy,
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text("Limpar", fontSize = 10.5.sp, color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = { showFlatDialog = true },
+                                    enabled = !isBusy && capabilities?.isRawSupported == true,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text(if (matchingMasterFlat != null) "Refazer" else "Capturar", fontSize = 11.sp)
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                        // Master Dark row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Master Dark (Ruído Térmico)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = if (matchingMasterDark != null) {
+                                        "Compatível (${matchingMasterDark.meta.frameCount}×)"
+                                    } else {
+                                        "Sem par p/ ${CameraStops.formatExposure(settings.exposureSeconds)} @ ISO ${settings.iso} ($darkCount)"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = if (matchingMasterDark != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { showDarkDialog = true },
+                                enabled = !isBusy && capabilities?.isRawSupported == true,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("Capturar", fontSize = 11.sp)
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                        // NPU Closed-Loop Scene Auto-Calibration row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Auto-Calibração NPU", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = calibrationState.activeProfile?.summaryNote
+                                        ?: calibrationState.acceleratorInfo.ifBlank { "Ajusta exposição, ISO e foco" },
+                                    fontSize = 10.5.sp,
+                                    color = if (calibrationState.activeProfile != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (calibrationState.activeProfile != null && !isBusy) {
+                                    TextButton(
+                                        onClick = onApplySavedCalibration,
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text("Aplicar", fontSize = 10.5.sp)
+                                    }
+                                }
+                                if (calibrationState.phase.isRunning) {
+                                    Button(
+                                        onClick = onCancelCalibration,
+                                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text("Parar", fontSize = 11.sp)
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = onStartCalibration,
+                                        enabled = !intervalState.phase.isBusy && capabilities?.isRawSupported == true,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text("Calibrar", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+
+                        calibrationState.errorMessage?.let { err ->
+                            Text(text = err, fontSize = 10.5.sp, color = MaterialTheme.colorScheme.error)
+                        }
+
+                        if (calibrationState.stepsLog.isNotEmpty()) {
+                            TextButton(
+                                onClick = { showCalibLog = !showCalibLog },
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.height(24.dp)
+                            ) {
+                                Text(
+                                    text = if (showCalibLog) "Ocultar log (${calibrationState.stepsLog.size})" else "Ver log (${calibrationState.stepsLog.size} passos)",
+                                    fontSize = 10.5.sp
+                                )
+                            }
+                            if (showCalibLog) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Color.Black.copy(alpha = 0.28f), RoundedCornerShape(6.dp))
+                                        .padding(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    calibrationState.stepsLog.forEach { step ->
+                                        Text(
+                                            text = String.format(
+                                                Locale.US,
+                                                "#%d %s (%s ISO %d) → %s",
+                                                step.stepNumber,
+                                                step.stageLabel,
+                                                CameraStops.formatExposure(step.actualExposureSec),
+                                                step.testedIso,
+                                                step.verdict
+                                            ),
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.5.sp,
+                                            color = if (step.isGood) guideColor else Color(0xFFF59E0B)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    ControlPanelTab.MOSAIC -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Guia de Lacunas no Céu", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                FilterChip(
+                                    selected = skyGuidance.enabled,
+                                    onClick = { onToggleGuidance(!skyGuidance.enabled) },
+                                    enabled = !isBusy,
+                                    label = { Text("Ativar", fontSize = 10.5.sp) }
+                                )
+                                if (skyGuidance.enabled) {
+                                    OutlinedButton(
+                                        onClick = onRefreshCoverage,
+                                        enabled = !isBusy && !skyGuidance.isLoading,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text("Atualizar", fontSize = 10.5.sp)
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                        if (!mosaicPlan.active) {
+                            Text("Iniciar Plano de Mosaico (30% sobreposição)", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                MosaicPlanMode.entries.forEach { mode ->
+                                    OutlinedButton(
+                                        onClick = { onStartMosaic(mode) },
+                                        enabled = !isBusy,
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(32.dp)
+                                    ) {
+                                        Text(mode.label, fontSize = 10.5.sp, maxLines = 1)
+                                    }
+                                }
+                            }
+                        } else {
+                            val progress = if (mosaicPlan.tiles.isNotEmpty()) {
+                                mosaicPlan.completedCount.toFloat() / mosaicPlan.tiles.size
+                            } else 0f
                             Text(
-                                text = step.detail,
+                                text = "${mosaicPlan.mode.label}: ${mosaicPlan.completedCount}/${mosaicPlan.tiles.size} tiles",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                            if (mosaicPlan.steadyHoldSec > 0f) {
+                                LinearProgressIndicator(
+                                    progress = { (mosaicPlan.steadyHoldSec / 2.0f).coerceIn(0f, 1f) },
+                                    color = guideColor,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FilterChip(
+                                    selected = mosaicPlan.autoTriggerEnabled,
+                                    onClick = { onToggleMosaicAuto(!mosaicPlan.autoTriggerEnabled) },
+                                    enabled = !isBusy,
+                                    label = { Text("Auto 2s", fontSize = 10.5.sp) }
+                                )
+                                OutlinedButton(
+                                    onClick = onSkipMosaicTile,
+                                    enabled = !isBusy && !mosaicPlan.isComplete,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text("Pular", fontSize = 10.5.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = onStopMosaic,
+                                    enabled = !isBusy,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text("Encerrar", fontSize = 10.5.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    ControlPanelTab.OPTIONS -> {
+                        // Timer row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Timer", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(0, 3, 5, 10).forEach { sec ->
+                                    FilterChip(
+                                        selected = settings.countdownSeconds == sec,
+                                        onClick = { onCountdownChange(sec) },
+                                        enabled = !isBusy,
+                                        label = { Text("${sec}s", fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Stretch mode row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Revelação", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                StretchMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = settings.stretchMode == mode,
+                                        onClick = { onStretchModeChange(mode) },
+                                        enabled = !isBusy,
+                                        label = { Text(mode.label, fontSize = 10.sp) }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Compact hardware & compass summary
+                        capabilities?.let { cap ->
+                            Text(
+                                text = "${cap.lensLabel} • ${cap.specsSummary} • FOV ${String.format(Locale.US, "%.0f°×%.0f°", fovH, fovV)}",
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = 9.5.sp,
+                                fontSize = 10.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
-                }
+                        if (compassCalibration.sampleCount > 0) {
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "Bússola calibrada (%d solves): ΔAz %+.1f° · ΔAlt %+.1f°",
+                                    compassCalibration.sampleCount,
+                                    compassCalibration.azOffsetDeg,
+                                    compassCalibration.altOffsetDeg
+                                ),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        diskSpaceEstimate?.warningMessage?.takeIf { diskSpaceEstimate.hasEnoughToStart }?.let { warn ->
+                            Text(text = warn, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
 
-                calibrationState.activeProfile?.let { prof ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Perfil salvo: ${prof.summaryNote}",
-                            fontSize = 10.5.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (!isBusy) {
-                            OutlinedButton(
-                                onClick = onApplySavedCalibration,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .padding(start = 6.dp)
-                                    .height(28.dp)
-                            ) {
-                                Text("Reaplicar", fontSize = 10.sp)
+                        if (incompleteSessions.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                            Text(
+                                text = "RAWs interrompidos (${incompleteSessions.size})",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            incompleteSessions.forEach { inc ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${inc.captureId.take(8)}… (${inc.frameCount} RAWs)",
+                                        fontSize = 10.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = { onDeleteIncomplete(inc.captureId) },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(26.dp)
+                                    ) {
+                                        Text("Limpar", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1115,290 +1279,111 @@ fun CaptureScreen(
             }
         }
 
-        // Quick Capture Presets (Mosaico [NPF], Céu Urbano, Via Láctea)
+        // Fixed Bottom Shutter / Cancel Action Bar (always reachable without scrolling!)
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            QuickCapturePreset.entries.forEach { preset ->
-                OutlinedButton(
-                    onClick = { onApplyPreset(preset) },
-                    enabled = !isBusy,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(36.dp)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${settings.frameCount}× ${CameraStops.formatExposure(settings.exposureSeconds)} • ISO ${settings.iso}",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Text(
+                    text = "Total ~${formatDuration(settings.totalEstimatedSeconds)}" +
+                        (if (matchingMasterFlat != null) " • Flat" else "") +
+                        (if (matchingMasterDark != null) " • Dark" else ""),
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (isBusy) {
+                Button(
+                    onClick = {
+                        if (calibrationState.phase.isRunning) onCancelCalibration() else onCancelCapture()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.height(46.dp)
                 ) {
-                    Text(preset.label, fontSize = 12.sp, maxLines = 1)
+                    val label = when {
+                        calibrationState.phase.isRunning -> "PARAR"
+                        intervalState.isDarkSession -> "PARAR DARKS"
+                        intervalState.isFlatSession -> "PARAR FLATS"
+                        intervalState.phase == IntervalometerPhase.STACKING -> "CANCELAR"
+                        else -> "PARAR"
+                    }
+                    Text(label, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            } else {
+                Button(
+                    onClick = onStartCapture,
+                    enabled = capabilities?.isRawSupported == true && diskSpaceEstimate?.hasEnoughToStart != false,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 22.dp, vertical = 0.dp),
+                    modifier = Modifier.height(46.dp)
+                ) {
+                    Text(
+                        text = if (settings.frameCount == 1) "CAPTURAR" else "CAPTURAR (${settings.frameCount}×)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
                 }
             }
         }
+    }
+}
 
-        // Manual Camera2 Controls
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Exposição", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    val rangeHint = capabilities?.let {
-                        " (HAL: ${CameraStops.formatExposure(it.minExposureSeconds)}–${CameraStops.formatExposure(it.maxExposureSeconds)})"
-                    } ?: ""
-                    Text(
-                        text = CameraStops.formatExposure(settings.exposureSeconds) + rangeHint,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp
-                    )
-                }
-                Slider(
-                    value = expStopIdx.toFloat(),
-                    onValueChange = { idx ->
-                        val i = idx.roundToInt().coerceIn(0, (exposureStops.size - 1).coerceAtLeast(0))
-                        onExposureChange(exposureStops[i])
-                    },
-                    valueRange = 0f..(exposureStops.size - 1).coerceAtLeast(1).toFloat(),
-                    steps = (exposureStops.size - 2).coerceAtLeast(0),
-                    enabled = !isBusy
-                )
-                if (capabilities?.supportsMotoProExposure == true) {
-                    Text(
-                        text = "Modo Pro Motorola ativo: longa exposição RAW nativa desbloqueada até ${CameraStops.formatExposure(capabilities.maxExposureSeconds)} (visor rápido ≤ 1/8s para focar).",
-                        color = MaterialTheme.colorScheme.primary,
-                        fontSize = 11.sp
-                    )
-                } else if (capabilities != null && capabilities.maxExposureSeconds < 2.0f) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (settings.allowExtendedExposure) {
-                                "Modo estendido ativo (confirme no HUD LIVE se o sensor aceitou)."
-                            } else {
-                                "HAL limita a ${CameraStops.formatExposure(capabilities.maxExposureSeconds)}. Empilhe mais frames ou teste estender:"
-                            },
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 11.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FilterChip(
-                            selected = settings.allowExtendedExposure,
-                            onClick = onToggleExtendedExposure,
-                            enabled = !isBusy,
-                            label = { Text("Estender", fontSize = 10.sp) }
-                        )
-                    }
-                }
-
-                // ISO across real sensor range with Analog ISO Limit awareness
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("ISO", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Text(
-                        text = "ISO ${settings.iso} (Analógico ≤ $maxAnalogIso)",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        color = if (isAboveAnalogIso) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                    )
-                }
-                Slider(
-                    value = isoStopIdx.toFloat(),
-                    onValueChange = { idx ->
-                        val i = idx.roundToInt().coerceIn(0, (isoStops.size - 1).coerceAtLeast(0))
-                        onIsoChange(isoStops[i])
-                    },
-                    valueRange = 0f..(isoStops.size - 1).coerceAtLeast(1).toFloat(),
-                    steps = (isoStops.size - 2).coerceAtLeast(0),
-                    enabled = !isBusy
-                )
-                if (isAboveAnalogIso) {
-                    Text(
-                        text = "Acima do limite analógico do sensor (ISO $maxAnalogIso): ganho digital aumenta ruído. " +
-                            "Prefira ISO ≤ $maxAnalogIso e mais frames empilhados.",
-                        color = MaterialTheme.colorScheme.error,
-                        fontSize = 11.sp
-                    )
-                }
-
-                // Manual Focus + Infinity (0.0f) quick button
-                val maxFocus = (capabilities?.minFocusDistance ?: 10f).coerceAtLeast(1f)
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Foco Manual (Dioptrias)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = if (settings.focusDistance < 0.01f) "∞ (0.00)" else String.format(Locale.US, "%.2f", settings.focusDistance),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp
-                        )
-                        OutlinedButton(
-                            onClick = onInfinityFocus,
-                            enabled = !isBusy,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text("∞ Infinito", fontSize = 11.sp)
-                        }
-                    }
-                }
-                Slider(
-                    value = settings.focusDistance.coerceIn(0f, maxFocus),
-                    onValueChange = onFocusChange,
-                    valueRange = 0f..maxFocus,
-                    enabled = !isBusy
-                )
-
-                // Frame count (1 - 200) — κ label dynamically reflects actual settings.sigmaKappa
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(
-                        text = if (settings.frameCount == 1) {
-                            "Frames (Foto única RAW)"
-                        } else {
-                            String.format(Locale.US, "Frames (Sigma Clipping κ=%.1f)", settings.sigmaKappa)
-                        },
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text("${settings.frameCount}×", fontFamily = FontFamily.Monospace, fontSize = 13.sp)
-                }
-                Slider(
-                    value = settings.frameCount.toFloat(),
-                    onValueChange = { onFrameCountChange(it.roundToInt()) },
-                    valueRange = 1f..200f,
-                    enabled = !isBusy
-                )
-
-                // Master Dark status + Capture Darks button
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (matchingMasterDark != null) {
-                                "Master Dark compatível (${matchingMasterDark.meta.frameCount}×)"
-                            } else {
-                                "Sem Master Dark para este exp/ISO ($darkCount salvos)"
-                            },
-                            fontSize = 11.sp,
-                            color = if (matchingMasterDark != null) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = { showDarkDialog = true },
-                        enabled = !isBusy && capabilities?.isRawSupported == true,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Text("Capturar darks", fontSize = 11.sp)
-                    }
-                }
-
-                // Timer & Stretch Mode row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Timer", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(0, 3, 5, 10).forEach { sec ->
-                            FilterChip(
-                                selected = settings.countdownSeconds == sec,
-                                onClick = { onCountdownChange(sec) },
-                                enabled = !isBusy,
-                                label = { Text("${sec}s", fontSize = 11.sp) }
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Revelação", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        StretchMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.stretchMode == mode,
-                                onClick = { onStretchModeChange(mode) },
-                                enabled = !isBusy,
-                                label = { Text(mode.label, fontSize = 10.sp) }
-                            )
-                        }
-                    }
-                }
-                Text(
-                    text = settings.stretchMode.description,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 11.sp
-                )
-
-                val estSeconds = settings.totalEstimatedSecondsFor(capabilities)
-                Text(
-                    text = "Integração estimada: ${formatDuration(estSeconds)} " +
-                        if (capabilities?.isMultiCameraFusion == true) {
-                            "(${capabilities.fusionMemberIds.size} lentes × ${settings.frameCount} RAWs)"
-                        } else if (settings.countdownSeconds > 0) {
-                            "(inclui ${settings.countdownSeconds}s de estabilização)"
-                        } else {
-                            "(disparo imediato)"
-                        },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp
-                )
-            }
-        }
-
-        // Capture / Cancel Action Button
-        if (isBusy) {
-            Button(
-                onClick = onCancelCapture,
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-            ) {
-                val label = when {
-                    intervalState.isDarkSession -> "CANCELAR DARKS"
-                    intervalState.phase == IntervalometerPhase.STACKING -> "CANCELAR EMPILHAMENTO"
-                    else -> "CANCELAR SEQUÊNCIA"
-                }
-                Text(label, fontWeight = FontWeight.Bold)
-            }
-        } else {
-            Button(
-                onClick = onStartCapture,
-                enabled = capabilities?.isRawSupported == true && diskSpaceEstimate?.hasEnoughToStart != false,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-            ) {
-                Text(
-                    text = when {
-                        capabilities?.isMultiCameraFusion == true ->
-                            "FUSÃO MULTI-CÂMERA (${capabilities.fusionMemberIds.size} LENTES × ${settings.frameCount})"
-                        settings.frameCount == 1 ->
-                            "CAPTURAR FOTO RAW (1×)"
-                        else ->
-                            "INICIAR CAPTURA RAW + EMPILHAMENTO (${settings.frameCount}×)"
-                    },
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
-        Spacer(Modifier.height(12.dp))
+@Composable
+private fun ParamTile(
+    label: String,
+    value: String,
+    selected: Boolean,
+    warn: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val bg = if (selected) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+    }
+    val border = if (selected) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+    }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = label,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = when {
+                warn -> MaterialTheme.colorScheme.error
+                selected -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurface
+            },
+            maxLines = 1
+        )
     }
 }
 

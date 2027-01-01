@@ -35,6 +35,7 @@ import com.astrostacker.data.model.SyncConfig
 import com.astrostacker.data.model.SyncStatus
 import com.astrostacker.data.model.TelemetryJson
 import com.astrostacker.nativebridge.NativeStackerBridge
+import com.astrostacker.network.AdminAuthRequiredException
 import com.astrostacker.network.CaptureUploadWorker
 import com.astrostacker.network.HttpConsentRequiredException
 import com.astrostacker.network.ObservatoryRepository
@@ -46,8 +47,10 @@ import com.astrostacker.sensors.CompassCalibrationStore
 import com.astrostacker.storage.DarkLibraryManager
 import com.astrostacker.storage.DiskSpaceChecker
 import com.astrostacker.storage.DiskSpaceEstimate
+import com.astrostacker.storage.FlatLibraryManager
 import com.astrostacker.storage.LocalPackageExporter
 import com.astrostacker.storage.MasterDarkRecord
+import com.astrostacker.storage.MasterFlatRecord
 import com.astrostacker.storage.PersistedServerInfo
 import com.astrostacker.storage.PersistedSyncState
 import com.astrostacker.storage.SyncStateStore
@@ -82,6 +85,11 @@ sealed class SecurityPrompt {
         val hostKey: String,
         val httpUrl: String
     ) : SecurityPrompt()
+
+    data class AdminLogin(
+        val hostKey: String,
+        val message: String
+    ) : SecurityPrompt()
 }
 
 class AstroStackerViewModel(application: Application) : AndroidViewModel(application) {
@@ -92,6 +100,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     private val compassCalibrationStore = CompassCalibrationStore(application)
     private val telemetryCollector = CelestialTelemetryCollector(application, compassCalibrationStore)
     private val darkLibraryManager = DarkLibraryManager(application)
+    private val flatLibraryManager = FlatLibraryManager(application)
     private val calibrationProfileStore = CalibrationProfileStore(application)
     private val calibrationEngine = HardwareCalibrationEngine(
         application,
@@ -102,16 +111,11 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         application,
         cameraController,
         telemetryCollector,
-        darkLibraryManager
+        darkLibraryManager,
+        flatLibraryManager
     )
     private val observatoryRepo = ObservatoryRepository(application)
     private val localExporter = LocalPackageExporter(application)
-
-    private val _availableCameras = MutableStateFlow<List<CameraCapabilitiesInfo>>(emptyList())
-    val availableCameras: StateFlow<List<CameraCapabilitiesInfo>> = _availableCameras.asStateFlow()
-
-    private val _restrictedOemAuxCount = MutableStateFlow(0)
-    val restrictedOemAuxCount: StateFlow<Int> = _restrictedOemAuxCount.asStateFlow()
 
     private val _capabilities = MutableStateFlow<CameraCapabilitiesInfo?>(null)
     val capabilities: StateFlow<CameraCapabilitiesInfo?> = _capabilities.asStateFlow()
@@ -169,11 +173,29 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     private val _httpAllowedForHost = MutableStateFlow(false)
     val httpAllowedForHost: StateFlow<Boolean> = _httpAllowedForHost.asStateFlow()
 
+    private val _adminAuthenticated = MutableStateFlow(false)
+    val adminAuthenticated: StateFlow<Boolean> = _adminAuthenticated.asStateFlow()
+
+    private val _hasSavedAdminPassword = MutableStateFlow(false)
+    val hasSavedAdminPassword: StateFlow<Boolean> = _hasSavedAdminPassword.asStateFlow()
+
+    private val _isAuthenticating = MutableStateFlow(false)
+    val isAuthenticating: StateFlow<Boolean> = _isAuthenticating.asStateFlow()
+
+    private val _authStatusMessage = MutableStateFlow<String?>(null)
+    val authStatusMessage: StateFlow<String?> = _authStatusMessage.asStateFlow()
+
     private val _darkLibrary = MutableStateFlow<List<MasterDarkRecord>>(emptyList())
     val darkLibrary: StateFlow<List<MasterDarkRecord>> = _darkLibrary.asStateFlow()
 
     private val _matchingMasterDark = MutableStateFlow<MasterDarkRecord?>(null)
     val matchingMasterDark: StateFlow<MasterDarkRecord?> = _matchingMasterDark.asStateFlow()
+
+    private val _flatLibrary = MutableStateFlow<List<MasterFlatRecord>>(emptyList())
+    val flatLibrary: StateFlow<List<MasterFlatRecord>> = _flatLibrary.asStateFlow()
+
+    private val _matchingMasterFlat = MutableStateFlow<MasterFlatRecord?>(null)
+    val matchingMasterFlat: StateFlow<MasterFlatRecord?> = _matchingMasterFlat.asStateFlow()
 
     private val _diskSpaceEstimate = MutableStateFlow<DiskSpaceEstimate?>(null)
     val diskSpaceEstimate: StateFlow<DiskSpaceEstimate?> = _diskSpaceEstimate.asStateFlow()
@@ -196,57 +218,25 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         refreshCapabilities()
         refreshSecurityStateForCurrentHost()
         refreshDarkLibrary()
+        refreshFlatLibrary()
         loadExistingSessions()
         startGuidanceAndMosaicLoop()
     }
 
     fun refreshCapabilities() {
-        val all = capabilityChecker.inspectAllCameras()
-        _availableCameras.value = all
-        _restrictedOemAuxCount.value = capabilityChecker.restrictedOemAuxCount
-        val selected = _capabilities.value?.let { cur -> all.firstOrNull { it.cameraId == cur.cameraId } }
-            ?: all.firstOrNull()
-        _capabilities.value = selected
-        calibrationEngine.refreshActiveProfile(selected?.cameraId)
-        if (selected != null && !initialSettingsCalibrated) {
+        val primary = capabilityChecker.inspectBackRawCamera()
+        _capabilities.value = primary
+        calibrationEngine.refreshActiveProfile(primary?.cameraId)
+        if (primary != null && !initialSettingsCalibrated) {
             initialSettingsCalibrated = true
-            val savedCal = calibrationProfileStore.loadProfile(selected.cameraId)
+            val savedCal = calibrationProfileStore.loadProfile(primary.cameraId)
             if (savedCal != null) {
-                applyCalibrationProfileInternal(selected, savedCal, updateCameraPreview = false)
+                applyCalibrationProfileInternal(primary, savedCal, updateCameraPreview = false)
             } else {
-                clampSettingsForCamera(selected)
+                clampSettingsForCamera(primary)
             }
         }
         recomputeMatchingDarkAndDisk()
-    }
-
-    fun selectCamera(cameraId: String) {
-        if (intervalometerState.value.phase.isBusy || calibrationState.value.phase.isRunning) return
-        val chosen = _availableCameras.value.firstOrNull { it.cameraId == cameraId } ?: return
-        if (_capabilities.value?.cameraId == chosen.cameraId) return
-        _capabilities.value = chosen
-        calibrationEngine.refreshActiveProfile(chosen.cameraId)
-        val savedCal = calibrationProfileStore.loadProfile(chosen.cameraId)
-        if (savedCal != null) {
-            applyCalibrationProfileInternal(chosen, savedCal, updateCameraPreview = false)
-        } else {
-            clampSettingsForCamera(chosen)
-        }
-        recomputeMatchingDarkAndDisk()
-        val st = lastSurfaceTexture ?: return
-        viewModelScope.launch {
-            try {
-                _cameraError.value = null
-                cameraController.openCamera(
-                    caps = chosen,
-                    surfaceTexture = st,
-                    initialSettings = _settings.value,
-                    isStillValid = { lastSurfaceTexture === st && _capabilities.value?.cameraId == chosen.cameraId }
-                )
-            } catch (e: Exception) {
-                _cameraError.value = e.message ?: "Erro ao trocar câmera RAW"
-            }
-        }
     }
 
     private fun clampSettingsForCamera(caps: CameraCapabilitiesInfo) {
@@ -294,7 +284,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         lastSurfaceTexture = null
         // Completes any pending RAW frame await with CameraClosedException so capture aborts cleanly
         // and preserves already-captured RAW frames on disk.
-        cameraController.close("Superfície do visor destruída", clearSurfaceTexture = true)
+        cameraController.close("Superfície do visor destruída")
     }
 
     fun toggleRedNightVision() {
@@ -455,51 +445,28 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         recomputeMatchingDarkAndDisk()
     }
 
-    private fun resolveFusionMembers(caps: CameraCapabilitiesInfo): List<CameraCapabilitiesInfo> {
-        if (!caps.isMultiCameraFusion) return emptyList()
-        return caps.fusionMemberIds.mapNotNull { id ->
-            _availableCameras.value.firstOrNull { it.cameraId == id }
-        }
-    }
-
     private fun recomputeMatchingDarkAndDisk() {
         val caps = _capabilities.value ?: return
         val s = _settings.value
         val expNs = (s.exposureSeconds.toDouble() * 1_000_000_000.0).roundToLong()
-        if (caps.isMultiCameraFusion) {
-            val members = resolveFusionMembers(caps)
-            _matchingMasterDark.value = members.firstNotNullOfOrNull { m ->
-                darkLibraryManager.findMatchingMasterDark(
-                    cameraId = m.cameraId,
-                    exposureNs = expNs,
-                    iso = s.iso,
-                    width = m.rawSize.width,
-                    height = m.rawSize.height
-                )
-            }
-            val maxW = members.maxOfOrNull { it.rawSize.width } ?: caps.rawSize.width
-            val maxH = members.maxOfOrNull { it.rawSize.height } ?: caps.rawSize.height
-            _diskSpaceEstimate.value = DiskSpaceChecker.estimateForSession(
-                context = getApplication(),
-                frameCount = s.frameCount + members.size.coerceAtLeast(2) * 4,
-                width = maxW,
-                height = maxH
-            )
-        } else {
-            _matchingMasterDark.value = darkLibraryManager.findMatchingMasterDark(
-                cameraId = caps.cameraId,
-                exposureNs = expNs,
-                iso = s.iso,
-                width = caps.rawSize.width,
-                height = caps.rawSize.height
-            )
-            _diskSpaceEstimate.value = DiskSpaceChecker.estimateForSession(
-                context = getApplication(),
-                frameCount = s.frameCount,
-                width = caps.rawSize.width,
-                height = caps.rawSize.height
-            )
-        }
+        _matchingMasterDark.value = darkLibraryManager.findMatchingMasterDark(
+            cameraId = caps.cameraId,
+            exposureNs = expNs,
+            iso = s.iso,
+            width = caps.rawSize.width,
+            height = caps.rawSize.height
+        )
+        _matchingMasterFlat.value = flatLibraryManager.findMatchingMasterFlat(
+            cameraId = caps.cameraId,
+            width = caps.rawSize.width,
+            height = caps.rawSize.height
+        )
+        _diskSpaceEstimate.value = DiskSpaceChecker.estimateForSession(
+            context = getApplication(),
+            frameCount = s.frameCount,
+            width = caps.rawSize.width,
+            height = caps.rawSize.height
+        )
     }
 
     fun refreshDarkLibrary() {
@@ -513,6 +480,21 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         viewModelScope.launch(Dispatchers.IO) {
             darkLibraryManager.deleteMasterDark(key)
             _darkLibrary.value = darkLibraryManager.listMasterDarks()
+            recomputeMatchingDarkAndDisk()
+        }
+    }
+
+    fun refreshFlatLibrary() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _flatLibrary.value = flatLibraryManager.listMasterFlats()
+            recomputeMatchingDarkAndDisk()
+        }
+    }
+
+    fun deleteMasterFlat(key: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            flatLibraryManager.deleteMasterFlat(key)
+            _flatLibrary.value = flatLibraryManager.listMasterFlats()
             recomputeMatchingDarkAndDisk()
         }
     }
@@ -563,15 +545,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         activeCalibrationJob = viewModelScope.launch {
             try {
                 _cameraError.value = null
-                val profile = if (caps.isMultiCameraFusion) {
-                    val members = resolveFusionMembers(caps)
-                    if (members.size < 2) {
-                        throw IllegalStateException("Lentes físicas insuficientes para calibrar a fusão multi-câmera.")
-                    }
-                    calibrationEngine.runMultiCameraClosedLoopCalibration(caps, members, _settings.value)
-                } else {
-                    calibrationEngine.runClosedLoopCalibration(caps, _settings.value)
-                }
+                val profile = calibrationEngine.runClosedLoopCalibration(caps, _settings.value)
                 applyCalibrationProfileInternal(caps, profile, updateCameraPreview = true)
             } catch (e: Exception) {
                 if (e !is kotlinx.coroutines.CancellationException) {
@@ -598,27 +572,35 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         activeSessionJob = viewModelScope.launch {
             try {
                 _cameraError.value = null
-                if (caps.isMultiCameraFusion) {
-                    val members = resolveFusionMembers(caps)
-                    if (members.size < 2) {
-                        throw IllegalStateException("Lentes físicas insuficientes para capturar Master Dark multi-câmera.")
-                    }
-                    try {
-                        for (m in members) {
-                            cameraController.switchCameraForSequence(m, _settings.value)
-                            intervalometer.runDarkSession(m, _settings.value, darkFrameCount)
-                        }
-                    } finally {
-                        runCatching { cameraController.switchCameraForSequence(caps, _settings.value) }
-                    }
-                } else {
-                    intervalometer.runDarkSession(caps, _settings.value, darkFrameCount)
-                }
+                intervalometer.runDarkSession(caps, _settings.value, darkFrameCount)
                 refreshDarkLibrary()
                 lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
             } catch (e: Exception) {
                 if (e !is kotlinx.coroutines.CancellationException) {
                     _cameraError.value = e.message ?: "Erro ao capturar Master Dark"
+                }
+                lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
+            }
+        }
+    }
+
+    fun startFlatCaptureSequence(flatFrameCount: Int = 15) {
+        val caps = _capabilities.value ?: return
+        if (!caps.isRawSupported) {
+            _cameraError.value = "Este dispositivo não suporta captura RAW_SENSOR."
+            return
+        }
+        if (activeSessionJob?.isActive == true || activeCalibrationJob?.isActive == true) return
+
+        activeSessionJob = viewModelScope.launch {
+            try {
+                _cameraError.value = null
+                intervalometer.runFlatSession(caps, _settings.value, flatFrameCount)
+                refreshFlatLibrary()
+                lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
+            } catch (e: Exception) {
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    _cameraError.value = e.message ?: "Erro ao capturar Master Flat"
                 }
                 lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
             }
@@ -639,21 +621,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         activeSessionJob = viewModelScope.launch {
             try {
                 _cameraError.value = null
-                val rawRecord = if (caps.isMultiCameraFusion) {
-                    val members = resolveFusionMembers(caps)
-                    if (members.size < 2) {
-                        throw IllegalStateException("Modo Fusão Multi-Lente requer ao menos 2 lentes RAW disponíveis.")
-                    }
-                    intervalometer.runMultiCameraFusionSession(
-                        fusionCaps = caps,
-                        memberCameras = members,
-                        settings = _settings.value,
-                        fusionProfile = calibrationProfileStore.loadProfile(caps.cameraId),
-                        profileForCamera = { id -> calibrationProfileStore.loadProfile(id) }
-                    )
-                } else {
-                    intervalometer.runSession(caps, _settings.value)
-                }
+                val rawRecord = intervalometer.runSession(caps, _settings.value)
                 // Only auto-publish to Gallery if the user explicitly enabled the toggle
                 val record = if (_autoSaveGallery.value) {
                     localExporter.publishToGallery(rawRecord).fold(
@@ -738,11 +706,15 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     fun updateSyncServer(host: String, port: Int) {
         val safePort = port.coerceIn(1, 65535)
         val updated = SyncConfig(serverHost = host.trim(), serverPort = safePort)
+        val changed = updated.hostKey != _syncConfig.value.hostKey
         _syncConfig.value = updated
         prefs.edit()
             .putString("server_host", updated.serverHost)
             .putInt("server_port", updated.serverPort)
             .apply()
+        if (changed) {
+            _authStatusMessage.value = null
+        }
         refreshSecurityStateForCurrentHost()
     }
 
@@ -750,6 +722,47 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         val hostKey = _syncConfig.value.hostKey
         _pinnedCertFingerprint.value = observatoryRepo.tofuStore.getPinnedFingerprint(hostKey)
         _httpAllowedForHost.value = observatoryRepo.tofuStore.isHttpAllowed(hostKey)
+        _adminAuthenticated.value = observatoryRepo.authStore.hasSession(hostKey)
+        _hasSavedAdminPassword.value = observatoryRepo.authStore.hasSavedPassword(hostKey)
+    }
+
+    fun loginAdmin(password: String) {
+        if (_isAuthenticating.value) return
+        val cfg = _syncConfig.value
+        viewModelScope.launch {
+            _isAuthenticating.value = true
+            _authStatusMessage.value = "Autenticando no Observatório..."
+            val res = observatoryRepo.loginAdmin(cfg, password, rememberPassword = true)
+            refreshSecurityStateForCurrentHost()
+            _isAuthenticating.value = false
+            res.fold(
+                onSuccess = { msg ->
+                    _authStatusMessage.value = msg
+                    val retry = pendingSecurityRetry
+                    if (_securityPrompt.value is SecurityPrompt.AdminLogin) {
+                        _securityPrompt.value = null
+                        pendingSecurityRetry = null
+                    }
+                    retry?.invoke()
+                },
+                onFailure = { err ->
+                    if (!handleSecurityException(err) { loginAdmin(password) }) {
+                        _authStatusMessage.value = err.message ?: "Falha na autenticação"
+                    }
+                }
+            )
+        }
+    }
+
+    fun logoutAdmin() {
+        val cfg = _syncConfig.value
+        viewModelScope.launch {
+            _isAuthenticating.value = true
+            observatoryRepo.logoutAdmin(cfg)
+            refreshSecurityStateForCurrentHost()
+            _isAuthenticating.value = false
+            _authStatusMessage.value = "Sessão encerrada neste servidor."
+        }
     }
 
     fun setHttpAllowedForCurrentHost(allowed: Boolean) {
@@ -811,15 +824,44 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
                 )
                 true
             }
+            is AdminAuthRequiredException -> {
+                pendingSecurityRetry = retryAction
+                _authStatusMessage.value = err.detail
+                _securityPrompt.value = SecurityPrompt.AdminLogin(
+                    hostKey = err.hostKey,
+                    message = err.detail
+                )
+                true
+            }
             else -> false
         }
     }
 
-    fun testServerConnection() {
+    fun testServerConnection(pendingPassword: String? = null) {
         val cfg = _syncConfig.value
         viewModelScope.launch {
             val targetUrl = observatoryRepo.effectiveBaseUrl(cfg)
             _connectionTest.value = ConnectionTestResult(isTesting = true, message = "Testando $targetUrl...")
+            if (!pendingPassword.isNullOrEmpty()) {
+                _isAuthenticating.value = true
+                val loginRes = observatoryRepo.loginAdmin(cfg, pendingPassword, rememberPassword = true)
+                refreshSecurityStateForCurrentHost()
+                _isAuthenticating.value = false
+                loginRes.fold(
+                    onSuccess = { _authStatusMessage.value = it },
+                    onFailure = { err ->
+                        if (handleSecurityException(err) { testServerConnection(pendingPassword) }) {
+                            _connectionTest.value = ConnectionTestResult(
+                                isTesting = false,
+                                isReachable = false,
+                                message = err.message ?: "Confirmação de segurança necessária"
+                            )
+                            return@launch
+                        }
+                        _authStatusMessage.value = err.message ?: "Falha na autenticação"
+                    }
+                )
+            }
             val res = observatoryRepo.testConnection(cfg)
             refreshSecurityStateForCurrentHost()
             res.fold(
@@ -827,7 +869,7 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
                     _connectionTest.value = ConnectionTestResult(isTesting = false, isReachable = true, message = msg)
                 },
                 onFailure = { err ->
-                    handleSecurityException(err) { testServerConnection() }
+                    handleSecurityException(err) { testServerConnection(pendingPassword) }
                     _connectionTest.value = ConnectionTestResult(
                         isTesting = false,
                         isReachable = false,

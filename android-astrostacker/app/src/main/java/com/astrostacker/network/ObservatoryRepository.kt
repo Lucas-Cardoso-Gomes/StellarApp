@@ -10,16 +10,20 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import retrofit2.Retrofit
 import java.io.File
 import java.security.SecureRandom
@@ -39,6 +43,7 @@ data class UploadAcceptedResult(
 class ObservatoryRepository(context: Context) {
 
     val tofuStore = TofuTrustStore(context.applicationContext)
+    val authStore = ObservatoryAuthStore(context.applicationContext)
     private val json = Json { ignoreUnknownKeys = true }
 
     private fun buildClientForHost(hostKey: String, useHttps: Boolean): OkHttpClient {
@@ -46,6 +51,7 @@ class ObservatoryRepository(context: Context) {
             .connectTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(180, TimeUnit.SECONDS)
             .readTimeout(180, TimeUnit.SECONDS)
+            .cookieJar(authStore.createCookieJar(hostKey))
         if (useHttps) {
             val tm = tofuStore.createTrustManager(hostKey)
             val sslContext = SSLContext.getInstance("TLS").apply {
@@ -112,6 +118,80 @@ class ObservatoryRepository(context: Context) {
         return false
     }
 
+    private fun parseErrorMessage(rawBody: String?, fallback: String): String {
+        if (rawBody.isNullOrBlank()) return fallback
+        val parsed = runCatching {
+            json.parseToJsonElement(rawBody).jsonObject.str("error")
+        }.getOrNull()
+        return parsed?.takeIf { it.isNotBlank() } ?: rawBody.take(240)
+    }
+
+    private suspend fun performLoginRequest(api: ObservatoryApi, password: String): Pair<Boolean, String> {
+        val payload = buildJsonObject { put("password", password) }.toString()
+        val body = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
+        val resp = api.loginAdmin(body)
+        if (resp.isSuccessful) {
+            return true to "Autenticado como administrador ✓"
+        }
+        val errText = parseErrorMessage(resp.errorBody()?.string(), "HTTP ${resp.code()}")
+        return false to errText
+    }
+
+    /**
+     * Ensures a valid session cookie is present when the user saved a password for this host.
+     * Returns true if a fresh login succeeded.
+     */
+    private suspend fun tryLoginWithSavedPassword(api: ObservatoryApi, hostKey: String): Boolean {
+        val savedPwd = authStore.getSavedPassword(hostKey) ?: return false
+        val (ok, _) = runCatching { performLoginRequest(api, savedPwd) }.getOrDefault(false to "")
+        return ok
+    }
+
+    suspend fun loginAdmin(
+        config: SyncConfig,
+        password: String,
+        rememberPassword: Boolean = true
+    ): Result<String> = runCatching {
+        require(password.isNotEmpty()) { "Informe a senha de administrador do Observatório." }
+        executeWithSecurityPolicy(config) { api, _ ->
+            val (ok, msg) = performLoginRequest(api, password)
+            if (!ok) {
+                error(msg)
+            }
+            if (rememberPassword) {
+                authStore.savePassword(config.hostKey, password)
+            } else {
+                authStore.clearSavedPassword(config.hostKey)
+            }
+            msg
+        }
+    }
+
+    suspend fun logoutAdmin(config: SyncConfig): Result<Unit> = runCatching {
+        runCatching {
+            executeWithSecurityPolicy(config) { api, _ ->
+                api.logoutAdmin()
+            }
+        }
+        authStore.clearAllForHost(config.hostKey)
+    }
+
+    suspend fun checkAuthStatus(config: SyncConfig): Result<ServerAuthStatus> = runCatching {
+        executeWithSecurityPolicy(config) { api, _ ->
+            val resp = api.getAuthStatus()
+            if (!resp.isSuccessful) {
+                error("HTTP ${resp.code()} ao consultar autenticação")
+            }
+            val body = resp.body()?.string().orEmpty()
+            val obj = json.parseToJsonElement(body).jsonObject
+            ServerAuthStatus(
+                setupRequired = obj.bool("setupRequired") == true,
+                isAdmin = obj.bool("isAdmin") == true,
+                setupTokenRequired = obj.bool("setupTokenRequired") == true
+            )
+        }
+    }
+
     suspend fun testConnection(config: SyncConfig): Result<String> = runCatching {
         executeWithSecurityPolicy(config) { api, baseUrl ->
             val response = api.checkHealth()
@@ -124,7 +204,22 @@ class ObservatoryRepository(context: Context) {
             } else {
                 "HTTP (sem criptografia)"
             }
-            "Conectado ao Observatório via $proto"
+            val authNote = runCatching {
+                val stResp = api.getAuthStatus()
+                if (!stResp.isSuccessful) return@runCatching ""
+                val obj = json.parseToJsonElement(stResp.body()?.string().orEmpty()).jsonObject
+                val setupReq = obj.bool("setupRequired") == true
+                var isAdmin = obj.bool("isAdmin") == true
+                if (!isAdmin && !setupReq && authStore.hasSavedPassword(config.hostKey)) {
+                    isAdmin = tryLoginWithSavedPassword(api, config.hostKey)
+                }
+                when {
+                    isAdmin -> " • Admin autenticado ✓"
+                    setupReq -> " • Configure a senha inicial no navegador"
+                    else -> " • Faça login com a senha para enviar"
+                }
+            }.getOrDefault("")
+            "Conectado ao Observatório via $proto$authNote"
         }
     }
 
@@ -141,24 +236,50 @@ class ObservatoryRepository(context: Context) {
         require(telemetryFile.exists()) { "Arquivo telemetry.json não encontrado" }
 
         executeWithSecurityPolicy(config) { api, baseUrl ->
-            val tiffPart = MultipartBody.Part.createFormData(
-                "stacked_linear.tiff",
-                "stacked_linear.tiff",
-                tiffFile.asRequestBody("image/tiff".toMediaType())
+            if (!authStore.hasSession(config.hostKey) && authStore.hasSavedPassword(config.hostKey)) {
+                tryLoginWithSavedPassword(api, config.hostKey)
+            }
+
+            fun buildParts(): Triple<MultipartBody.Part, MultipartBody.Part, MultipartBody.Part> = Triple(
+                MultipartBody.Part.createFormData(
+                    "stacked_linear.tiff",
+                    "stacked_linear.tiff",
+                    tiffFile.asRequestBody("image/tiff".toMediaType())
+                ),
+                MultipartBody.Part.createFormData(
+                    "preview_stretched.jpg",
+                    "preview_stretched.jpg",
+                    previewFile.asRequestBody("image/jpeg".toMediaType())
+                ),
+                MultipartBody.Part.createFormData(
+                    "telemetry.json",
+                    "telemetry.json",
+                    telemetryFile.asRequestBody("application/json".toMediaType())
+                )
             )
-            val previewPart = MultipartBody.Part.createFormData(
-                "preview_stretched.jpg",
-                "preview_stretched.jpg",
-                previewFile.asRequestBody("image/jpeg".toMediaType())
-            )
-            val telemetryPart = MultipartBody.Part.createFormData(
-                "telemetry.json",
-                "telemetry.json",
-                telemetryFile.asRequestBody("application/json".toMediaType())
-            )
-            val response = api.uploadCapturePackage(tiffPart, previewPart, telemetryPart)
+
+            var (tiffPart, previewPart, telemetryPart) = buildParts()
+            var response = api.uploadCapturePackage(tiffPart, previewPart, telemetryPart)
+
+            if (response.code() == 401) {
+                authStore.clearSessionCookie(config.hostKey)
+                if (tryLoginWithSavedPassword(api, config.hostKey)) {
+                    val retryParts = buildParts()
+                    response = api.uploadCapturePackage(retryParts.first, retryParts.second, retryParts.third)
+                }
+            }
+
+            if (response.code() == 401) {
+                authStore.clearSessionCookie(config.hostKey)
+                val err = parseErrorMessage(
+                    response.errorBody()?.string(),
+                    "Senha de administrador necessária para enviar ao Observatório."
+                )
+                throw AdminAuthRequiredException(config.hostKey, err)
+            }
+
             if (!response.isSuccessful) {
-                val err = response.errorBody()?.string()?.take(240) ?: "HTTP ${response.code()}"
+                val err = parseErrorMessage(response.errorBody()?.string(), "HTTP ${response.code()}")
                 error("Falha no envio (${response.code()}): $err")
             }
             val bodyStr = response.body()?.string().orEmpty()
@@ -182,7 +303,16 @@ class ObservatoryRepository(context: Context) {
         if (sessions.isEmpty()) return@runCatching emptyMap()
         if (sessions.size == 1) {
             val s = sessions.first()
-            return@runCatching mapOf(s.captureId to uploadSession(config, s))
+            val singleRes = uploadSession(config, s)
+            singleRes.exceptionOrNull()?.let { ex ->
+                if (ex is TofuCertificateMismatchException ||
+                    ex is HttpConsentRequiredException ||
+                    ex is AdminAuthRequiredException
+                ) {
+                    throw ex
+                }
+            }
+            return@runCatching mapOf(s.captureId to singleRes)
         }
 
         val validSessions = sessions.filter {
@@ -192,42 +322,64 @@ class ObservatoryRepository(context: Context) {
 
         val batchAttempt = runCatching {
             executeWithSecurityPolicy(config) { api, baseUrl ->
-                val parts = mutableListOf<MultipartBody.Part>()
-                val stemToLocalId = mutableMapOf<String, String>()
-                for (s in validSessions) {
-                    val stem = s.captureId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-                    stemToLocalId["$stem.tiff"] = s.captureId
-                    val tiffFile = File(s.tiffPath)
-                    val telFile = File(s.telemetryJsonPath)
-                    parts.add(
-                        MultipartBody.Part.createFormData(
-                            "files",
-                            "$stem.tiff",
-                            tiffFile.asRequestBody("image/tiff".toMediaType())
-                        )
-                    )
-                    parts.add(
-                        MultipartBody.Part.createFormData(
-                            "files",
-                            "$stem.json",
-                            telFile.asRequestBody("application/json".toMediaType())
-                        )
-                    )
+                if (!authStore.hasSession(config.hostKey) && authStore.hasSavedPassword(config.hostKey)) {
+                    tryLoginWithSavedPassword(api, config.hostKey)
                 }
 
-                val response = api.uploadBatch(parts)
+                val stemToLocalId = mutableMapOf<String, String>()
+                fun buildBatchParts(): List<MultipartBody.Part> {
+                    val parts = mutableListOf<MultipartBody.Part>()
+                    stemToLocalId.clear()
+                    for (s in validSessions) {
+                        val stem = s.captureId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                        stemToLocalId["$stem.tiff"] = s.captureId
+                        val tiffFile = File(s.tiffPath)
+                        val telFile = File(s.telemetryJsonPath)
+                        parts.add(
+                            MultipartBody.Part.createFormData(
+                                "files",
+                                "$stem.tiff",
+                                tiffFile.asRequestBody("image/tiff".toMediaType())
+                            )
+                        )
+                        parts.add(
+                            MultipartBody.Part.createFormData(
+                                "files",
+                                "$stem.json",
+                                telFile.asRequestBody("application/json".toMediaType())
+                            )
+                        )
+                    }
+                    return parts
+                }
+
+                var response = api.uploadBatch(buildBatchParts())
+                if (response.code() == 401) {
+                    authStore.clearSessionCookie(config.hostKey)
+                    if (tryLoginWithSavedPassword(api, config.hostKey)) {
+                        response = api.uploadBatch(buildBatchParts())
+                    }
+                }
+                if (response.code() == 401) {
+                    authStore.clearSessionCookie(config.hostKey)
+                    val err = parseErrorMessage(
+                        response.errorBody()?.string(),
+                        "Senha de administrador necessária para envio em lote."
+                    )
+                    throw AdminAuthRequiredException(config.hostKey, err)
+                }
                 if (response.code() == 404 || response.code() == 405 || response.code() == 501) {
                     error("BATCH_UNSUPPORTED")
                 }
                 if (!response.isSuccessful) {
-                    val err = response.errorBody()?.string()?.take(240) ?: "HTTP ${response.code()}"
+                    val err = parseErrorMessage(response.errorBody()?.string(), "HTTP ${response.code()}")
                     error("Falha no envio em lote (${response.code()}): $err")
                 }
 
                 val body = response.body()?.string().orEmpty()
                 val outMap = mutableMapOf<String, Result<UploadAcceptedResult>>()
                 val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
-                val resultsArr = root?.get("results") as? JsonArray
+                val resultsArr = (root?.get("items") as? JsonArray) ?: (root?.get("results") as? JsonArray)
                 if (resultsArr != null) {
                     for (item in resultsArr) {
                         val obj = item as? JsonObject ?: continue
@@ -264,9 +416,12 @@ class ObservatoryRepository(context: Context) {
             }
         }
 
-        // Propagate security prompts directly; fall back to single uploads only on batch incompatibility
+        // Propagate security & auth prompts directly; fall back to single uploads only on batch incompatibility
         batchAttempt.exceptionOrNull()?.let { ex ->
-            if (ex is TofuCertificateMismatchException || ex is HttpConsentRequiredException) {
+            if (ex is TofuCertificateMismatchException ||
+                ex is HttpConsentRequiredException ||
+                ex is AdminAuthRequiredException
+            ) {
                 throw ex
             }
         }
@@ -275,7 +430,16 @@ class ObservatoryRepository(context: Context) {
             // Fallback to individual single uploads
             val fallbackResults = mutableMapOf<String, Result<UploadAcceptedResult>>()
             for (s in validSessions) {
-                fallbackResults[s.captureId] = uploadSession(config, s)
+                val r = uploadSession(config, s)
+                r.exceptionOrNull()?.let { ex ->
+                    if (ex is TofuCertificateMismatchException ||
+                        ex is HttpConsentRequiredException ||
+                        ex is AdminAuthRequiredException
+                    ) {
+                        throw ex
+                    }
+                }
+                fallbackResults[s.captureId] = r
             }
             fallbackResults
         }
@@ -286,6 +450,9 @@ class ObservatoryRepository(context: Context) {
         serverCaptureId: String
     ): Result<ServerCaptureInfo> = runCatching {
         executeWithSecurityPolicy(config) { api, _ ->
+            if (!authStore.hasSession(config.hostKey) && authStore.hasSavedPassword(config.hostKey)) {
+                tryLoginWithSavedPassword(api, config.hostKey)
+            }
             val response = api.getCapture(serverCaptureId)
             if (!response.isSuccessful) {
                 error("HTTP ${response.code()} ao consultar status de $serverCaptureId")
@@ -421,4 +588,7 @@ class ObservatoryRepository(context: Context) {
 
     private fun JsonObject.int(key: String): Int? =
         (this[key] as? JsonPrimitive)?.intOrNull
+
+    private fun JsonObject.bool(key: String): Boolean? =
+        (this[key] as? JsonPrimitive)?.booleanOrNull
 }
