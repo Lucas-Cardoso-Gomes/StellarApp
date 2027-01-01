@@ -22,12 +22,16 @@ public sealed class AppPaths
         DbPath = Path.Combine(DataDir, "observatory.db");
         ExportsDir = Path.Combine(DataDir, "exports");
         HipsDir = Path.Combine(DataDir, "hips");
+        ApkDir = Path.Combine(DataDir, "apk");
+        AndroidDistDir = Path.Combine(RepoRoot, "android-astrostacker", "dist");
+        AndroidBuildApkDir = Path.Combine(RepoRoot, "android-astrostacker", "app", "build", "outputs", "apk");
         SetupTokenPath = Path.Combine(DataDir, "setup_token.txt");
         InternalTokenPath = Path.Combine(DataDir, ".internal_token");
 
         CapturesDirFull = WithTrailingSeparator(CapturesDir);
         SolvedDirFull = WithTrailingSeparator(SolvedDir);
         ExportsDirFull = WithTrailingSeparator(ExportsDir);
+        ApkDirFull = WithTrailingSeparator(ApkDir);
     }
 
     public string RepoRoot { get; }
@@ -42,6 +46,9 @@ public sealed class AppPaths
     public string DbPath { get; }
     public string ExportsDir { get; }
     public string HipsDir { get; }
+    public string ApkDir { get; }
+    public string AndroidDistDir { get; }
+    public string AndroidBuildApkDir { get; }
     public string SetupTokenPath { get; }
     public string InternalTokenPath { get; }
 
@@ -49,6 +56,7 @@ public sealed class AppPaths
     public string CapturesDirFull { get; }
     public string SolvedDirFull { get; }
     public string ExportsDirFull { get; }
+    public string ApkDirFull { get; }
 
     public void EnsureDirectories()
     {
@@ -58,6 +66,7 @@ public sealed class AppPaths
         Directory.CreateDirectory(MosaicTilesDir);
         Directory.CreateDirectory(ExportsDir);
         Directory.CreateDirectory(HipsDir);
+        Directory.CreateDirectory(ApkDir);
     }
 
     private static string WithTrailingSeparator(string dir) =>

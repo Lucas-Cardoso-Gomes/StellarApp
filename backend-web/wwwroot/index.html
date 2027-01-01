@@ -53,6 +53,9 @@
       <button type="button" id="btnNightMode" class="btn btn-outline" title="Alternar visão noturna vermelha">
         ☾ <span class="btn-label">Modo Noturno</span>
       </button>
+      <button type="button" id="btnAppDownload" class="btn btn-outline btn-app-download" title="Baixar aplicativo AstroStacker para Android (.apk)">
+        📱 <span class="btn-label">App Android</span>
+      </button>
       <button type="button" id="btnPhotoConfig" class="btn btn-outline btn-config-photos admin-only hidden" title="Configurar sobreposições, ordem e transparência das fotos">
         ⚙ Camadas <span id="overlapCountBadge" class="badge-pill hidden">0</span>
       </button>
@@ -344,6 +347,34 @@
             <p class="sys-hint">
               Uploads via rede local privada com <code>stacked_linear.tiff</code> + <code>telemetry.json</code> são aceitos automaticamente pelo app Android.
             </p>
+
+            <div id="sysApkBox" class="sys-apk-box">
+              <div class="sys-apk-head">
+                <div>
+                  <strong>Distribuição do APK (AstroStacker)</strong>
+                  <div id="sysApkStatusText" class="subtitle">Verificando APK disponível...</div>
+                </div>
+                <span id="sysApkBadge" class="hw-badge hw-badge-cpu">...</span>
+              </div>
+              <div id="sysApkActions" class="sys-apk-actions">
+                <a id="sysApkDownloadLink" href="/api/app/android/download" class="btn btn-primary btn-sm hidden" download>⬇ Baixar APK</a>
+                <button type="button" id="btnSysApkCopyLink" class="btn-mini hidden" title="Copiar link direto /download/apk para abrir no celular">Copiar link</button>
+                <button type="button" id="btnSysApkDelete" class="btn-mini btn-danger-outline hidden" title="Remover APK enviado">Remover</button>
+              </div>
+              <form id="sysApkUploadForm" class="sys-apk-upload-form">
+                <label class="sys-apk-file-label">
+                  <span>Publicar / atualizar APK (<code>.apk</code>)</span>
+                  <input type="file" id="sysApkFileInput" accept=".apk,application/vnd.android.package-archive" required />
+                </label>
+                <div class="sys-apk-upload-row">
+                  <button type="submit" id="btnSysApkUpload" class="btn btn-outline btn-sm">⬆ Publicar APK</button>
+                  <span id="sysApkUploadMsg" class="upload-status"></span>
+                </div>
+                <div id="sysApkUploadProgressWrap" class="toast-progress-track hidden">
+                  <div id="sysApkUploadProgressFill" class="toast-progress-fill" style="width: 0%"></div>
+                </div>
+              </form>
+            </div>
           </article>
 
           <!-- Card D: Segurança do Administrador -->
@@ -690,6 +721,91 @@
     </div>
   </div>
 
+  <!-- Android App (AstroStacker APK) Download Modal -->
+  <div id="appDownloadModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="appDownloadTitle">
+    <div class="modal-card app-dl-modal">
+      <div class="modal-header">
+        <div>
+          <h3 id="appDownloadTitle">AstroStacker para Android (.apk)</h3>
+          <p class="subtitle">Baixe e instale o aplicativo diretamente pela rede local do observatório</p>
+        </div>
+        <button type="button" id="btnCloseAppDownloadModal" class="btn-mini" aria-label="Fechar">✕</button>
+      </div>
+
+      <div class="app-dl-body">
+        <div id="appDlLoading" class="subtitle">Consultando pacote APK no servidor...</div>
+
+        <div id="appDlAvailable" class="app-dl-section hidden">
+          <div class="app-dl-hero">
+            <div class="app-dl-hero-info">
+              <strong id="appDlFileName" class="app-dl-filename">AstroStacker.apk</strong>
+              <span id="appDlVersionBadge" class="hw-badge hw-badge-gpu hidden">v-</span>
+            </div>
+            <a id="appDlPrimaryBtn" href="/api/app/android/download" class="btn btn-primary app-dl-cta" download>
+              ⬇ Baixar APK
+            </a>
+          </div>
+
+          <div class="apk-meta-grid">
+            <div class="apk-meta-item">
+              <span class="sys-meta-lbl">Tamanho</span>
+              <strong id="appDlSize">--</strong>
+            </div>
+            <div class="apk-meta-item">
+              <span class="sys-meta-lbl">Atualizado em</span>
+              <strong id="appDlUpdated">--</strong>
+            </div>
+          </div>
+
+          <div class="apk-copy-row">
+            <div class="apk-copy-col">
+              <span class="sys-meta-lbl">Link direto para celular</span>
+              <code id="appDlShortUrl" class="apk-code-val"></code>
+            </div>
+            <button type="button" id="btnAppDlCopyShort" class="btn-mini">Copiar</button>
+          </div>
+
+          <div class="apk-copy-row">
+            <div class="apk-copy-col">
+              <span class="sys-meta-lbl">Endereço do Observatório (colar no app)</span>
+              <code id="appDlOriginUrl" class="apk-code-val"></code>
+            </div>
+            <button type="button" id="btnAppDlCopyOrigin" class="btn-mini">Copiar</button>
+          </div>
+
+          <div class="apk-copy-row">
+            <div class="apk-copy-col">
+              <span class="sys-meta-lbl">SHA-256</span>
+              <code id="appDlSha256" class="apk-code-val apk-sha"></code>
+            </div>
+            <button type="button" id="btnAppDlCopySha" class="btn-mini">Copiar</button>
+          </div>
+
+          <ol class="apk-steps">
+            <li>Toque em <strong>Baixar APK</strong> pelo navegador do celular Android.</li>
+            <li>Ao abrir o arquivo baixado, autorize <em>Instalar apps desconhecidos</em> para o navegador.</li>
+            <li>No <strong>AstroStacker</strong>, informe o endereço do observatório acima e aceite o certificado TLS local (TOFU).</li>
+          </ol>
+        </div>
+
+        <div id="appDlMissing" class="app-dl-section hidden">
+          <div class="apk-empty-box">
+            <strong>Nenhum APK publicado ainda</strong>
+            <p class="subtitle">
+              Coloque o arquivo compilado (<code>.apk</code>) em <code>data/apk/</code> ou <code>android-astrostacker/dist/</code>,
+              ou faça o envio pela aba <strong>Sistema</strong> (acesso administrativo).
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-actions app-dl-footer">
+        <button type="button" id="btnAppDlRefresh" class="btn btn-outline btn-sm">↻ Atualizar</button>
+        <button type="button" id="btnCloseAppDownloadFooter" class="btn btn-outline">Fechar</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/js/sky-util.js"></script>
   <script src="/js/modal-a11y.js"></script>
   <script src="/js/version-poller.js"></script>
@@ -710,6 +826,7 @@
   <script src="/js/favorites.js"></script>
   <script src="/js/tour.js"></script>
   <script src="/js/notifications.js"></script>
+  <script src="/js/app-download.js"></script>
   <script src="/js/pwa.js"></script>
 </body>
 </html>

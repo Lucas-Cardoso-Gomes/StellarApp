@@ -105,6 +105,7 @@ contentTypeProvider.Mappings[".webp"] = "image/webp";
 contentTypeProvider.Mappings[".dzi"] = "application/xml";
 contentTypeProvider.Mappings[".fits"] = "application/fits";
 contentTypeProvider.Mappings[".fit"] = "application/fits";
+contentTypeProvider.Mappings[".apk"] = ApkDistributionService.ApkContentType;
 
 builder.Services.AddSingleton(paths);
 builder.Services.AddSingleton(hostInfo);
@@ -119,6 +120,7 @@ builder.Services.AddSingleton<DuplicateCaptureService>();
 builder.Services.AddSingleton<CaptureStorage>();
 builder.Services.AddSingleton<CatalogService>();
 builder.Services.AddSingleton<CoverageGridService>();
+builder.Services.AddSingleton<ApkDistributionService>();
 builder.Services.AddSingleton(new BlankTileProvider(paths.MosaicTilesDir));
 builder.Services.AddSingleton<PythonEngineClient>();
 builder.Services.AddHostedService<PendingCaptureRecoveryService>();
@@ -244,6 +246,7 @@ app.MapStatsEndpoints();
 app.MapCatalogEndpoints();
 app.MapInternalEndpoints();
 app.MapExportEndpoints();
+app.MapAppEndpoints();
 
 app.Run();
 

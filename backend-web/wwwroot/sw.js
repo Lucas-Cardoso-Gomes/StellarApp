@@ -1,6 +1,6 @@
 /* StellarApp Service Worker — offline app shell, catalog cache & bounded tile LRU.
  * Security invariant: NEVER caches admin, auth, internal, or mutating endpoints. */
-const SHELL_CACHE = "stellar-shell-v3";
+const SHELL_CACHE = "stellar-shell-v4";
 const CATALOG_CACHE = "stellar-catalog-v2";
 const TILE_CACHE = "stellar-tiles-v2";
 const API_CACHE = "stellar-api-v2";
@@ -35,6 +35,7 @@ const APP_SHELL_URLS = [
   "/js/favorites.js",
   "/js/tour.js",
   "/js/notifications.js",
+  "/js/app-download.js",
   "/js/pwa.js",
 ];
 
@@ -52,6 +53,8 @@ const NEVER_CACHE_PREFIXES = [
   "/api/captures/process",
   "/api/mosaic/reprocess",
   "/api/mosaic/export-hips",
+  "/api/app/android",
+  "/download/apk",
 ];
 
 function isNeverCachePath(pathname) {
