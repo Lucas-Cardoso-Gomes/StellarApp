@@ -104,12 +104,29 @@ data class CameraCapabilitiesInfo(
             return area / (fNum * fNum)
         }
 
-    /** Human-readable lens label (e.g. "Câmera Principal 23mm f/1.8 OIS"). */
+    /** Human-readable lens label (e.g. "Câmera Principal 23mm f/1.8 OIS" or "Ultrawide 13mm f/2.2"). */
     val lensLabel: String
         get() {
             val eq = focalLength35mm().roundToInt()
+            val kind = when {
+                eq < 18 -> "Ultrawide"
+                eq > 42 -> "Teleobjetiva"
+                else -> "Câmera Principal"
+            }
             val ois = if (hasOisHardware) " OIS" else ""
-            return String.format(Locale.US, "Câmera Principal %dmm f/%.1f%s", eq, aperture, ois)
+            return String.format(Locale.US, "%s %dmm f/%.1f%s", kind, eq, aperture, ois)
+        }
+
+    /** Short compact chip label for the viewfinder lens switcher (e.g. "1× 24mm", "0.5× 13mm"). */
+    val shortLensBadge: String
+        get() {
+            val eq = focalLength35mm().roundToInt()
+            val zoomLabel = when {
+                eq < 18 -> "0.5×"
+                eq > 42 -> String.format(Locale.US, "%.1f×", eq / 24.0)
+                else -> "1×"
+            }
+            return "$zoomLabel ${eq}mm"
         }
 
     /** Detailed specs subtitle for hardware display. */

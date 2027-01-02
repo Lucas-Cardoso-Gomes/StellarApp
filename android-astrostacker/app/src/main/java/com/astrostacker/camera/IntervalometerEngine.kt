@@ -65,16 +65,17 @@ class IntervalometerEngine(
 
     suspend fun runSession(
         caps: CameraCapabilitiesInfo,
-        settings: CaptureSettings
+        settings: CaptureSettings,
+        ignoreStorageWarning: Boolean = false
     ): CaptureSessionRecord {
-        // 0. Pre-flight disk space check (block if insufficient space for RAW + output)
+        // 0. Pre-flight disk space check (block if insufficient space for RAW + output, unless ignored)
         val diskEst = DiskSpaceChecker.estimateForSession(
             context = context,
             frameCount = settings.frameCount,
             width = caps.rawSize.width,
             height = caps.rawSize.height
         )
-        if (!diskEst.hasEnoughToStart) {
+        if (!diskEst.hasEnoughToStart && !ignoreStorageWarning) {
             val msg = diskEst.warningMessage ?: "Espaço insuficiente em disco para iniciar a captura."
             _state.value = IntervalometerState(
                 phase = IntervalometerPhase.ERROR,
@@ -159,6 +160,17 @@ class IntervalometerEngine(
                             warning = lastFrameWarning
                         )
 
+                        val (hasSpace, availNow) = DiskSpaceChecker.hasSpaceForNextFrame(
+                            context = context,
+                            width = caps.rawSize.width,
+                            height = caps.rawSize.height
+                        )
+                        if (!hasSpace) {
+                            lastFrameWarning = "Armazenamento quase cheio (${DiskSpaceChecker.formatMb(availNow)} livres) — encerrando com ${capturedFrames.size} frame(s)."
+                            Log.w(TAG, lastFrameWarning!!)
+                            break
+                        }
+
                         if (idx == sampleWindowStart && idx > 0) {
                             telemetryCollector.beginCaptureAveraging()
                         }
@@ -218,6 +230,18 @@ class IntervalometerEngine(
                             maxConsecutiveFailures = MAX_CONSECUTIVE_FRAME_FAILURES,
                             fileForIndex = { idx ->
                                 File(rawDir, "frame_${idx.toString().padStart(4, '0')}.raw16")
+                            },
+                            shouldStopBeforeNext = {
+                                val (hasSpace, availNow) = DiskSpaceChecker.hasSpaceForNextFrame(
+                                    context = context,
+                                    width = caps.rawSize.width,
+                                    height = caps.rawSize.height
+                                )
+                                if (!hasSpace) {
+                                    "Armazenamento quase cheio (${DiskSpaceChecker.formatMb(availNow)} livres) — salvando frames já capturados."
+                                } else {
+                                    null
+                                }
                             },
                             onProgress = { curOneBased, goodSoFar, failedSoFar, warn ->
                                 if (curOneBased - 1 == sampleWindowStart && sampleWindowStart > 0) {
@@ -598,7 +622,8 @@ class IntervalometerEngine(
     suspend fun runDarkSession(
         caps: CameraCapabilitiesInfo,
         settings: CaptureSettings,
-        darkFrameCount: Int = 9
+        darkFrameCount: Int = 9,
+        ignoreStorageWarning: Boolean = false
     ): MasterDarkRecord {
         val count = darkFrameCount.coerceIn(3, 25)
         val diskEst = DiskSpaceChecker.estimateForSession(
@@ -607,7 +632,7 @@ class IntervalometerEngine(
             width = caps.rawSize.width,
             height = caps.rawSize.height
         )
-        if (!diskEst.hasEnoughToStart) {
+        if (!diskEst.hasEnoughToStart && !ignoreStorageWarning) {
             throw IllegalStateException(diskEst.warningMessage ?: "Espaço insuficiente para capturar darks.")
         }
 
@@ -753,7 +778,8 @@ class IntervalometerEngine(
     suspend fun runFlatSession(
         caps: CameraCapabilitiesInfo,
         settings: CaptureSettings,
-        flatFrameCount: Int = 15
+        flatFrameCount: Int = 15,
+        ignoreStorageWarning: Boolean = false
     ): MasterFlatRecord {
         val count = flatFrameCount.coerceIn(5, 30)
         val diskEst = DiskSpaceChecker.estimateForSession(
@@ -762,7 +788,7 @@ class IntervalometerEngine(
             width = caps.rawSize.width,
             height = caps.rawSize.height
         )
-        if (!diskEst.hasEnoughToStart) {
+        if (!diskEst.hasEnoughToStart && !ignoreStorageWarning) {
             throw IllegalStateException(diskEst.warningMessage ?: "Espaço insuficiente para capturar flats.")
         }
 

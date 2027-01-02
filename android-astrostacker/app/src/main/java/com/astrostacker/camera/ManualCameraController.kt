@@ -514,6 +514,7 @@ class ManualCameraController(context: Context) {
         settings: CaptureSettings,
         maxConsecutiveFailures: Int = 5,
         fileForIndex: (Int) -> File,
+        shouldStopBeforeNext: (() -> String?)? = null,
         onProgress: (currentFrameOneBased: Int, goodFrames: Int, failedFrames: Int, lastWarning: String?) -> Unit
     ): Pair<List<RawFrameCaptureResult>, Int> {
         if (totalFrames <= 1) {
@@ -586,11 +587,18 @@ class ManualCameraController(context: Context) {
                     }
 
                     if (nextToSubmit < totalFrames) {
-                        val idx = nextToSubmit++
-                        val p = enqueueStillRawCaptureLocked(
-                            device, session, reader, caps, handler, fileForIndex(idx), settings
-                        )
-                        inFlight.addLast(idx to p)
+                        val stopReason = shouldStopBeforeNext?.invoke()
+                        if (stopReason != null) {
+                            lastWarning = stopReason
+                            onProgress(frameIdx + 1, captured.size, failedFrames, lastWarning)
+                            nextToSubmit = totalFrames
+                        } else {
+                            val idx = nextToSubmit++
+                            val p = enqueueStillRawCaptureLocked(
+                                device, session, reader, caps, handler, fileForIndex(idx), settings
+                            )
+                            inFlight.addLast(idx to p)
+                        }
                     }
                 }
             } finally {

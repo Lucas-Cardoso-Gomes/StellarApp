@@ -21,10 +21,10 @@ class CameraCapabilityChecker(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
     /**
-     * Selects strictly the primary rear RGB RAW camera from CameraManager.cameraIdList
-     * (never probing front, auxiliary, monochrome, logical multi-camera, or hidden OEM sensors).
+     * Returns rear RGB RAW cameras (e.g. main wide + ultrawide) ordered with the main camera first.
+     * Strictly skips front, auxiliary, monochrome, and duplicate focal-length logical wrappers.
      */
-    fun inspectBackRawCamera(): CameraCapabilitiesInfo? {
+    fun inspectAllBackRawCameras(): List<CameraCapabilitiesInfo> {
         val officialIds = runCatching { cameraManager.cameraIdList.toList() }.getOrDefault(emptyList())
         val backCandidates = mutableListOf<CameraCapabilitiesInfo>()
 
@@ -41,10 +41,9 @@ class CameraCapabilityChecker(context: Context) {
             }
         }
 
-        if (backCandidates.isEmpty()) return null
+        if (backCandidates.isEmpty()) return emptyList()
 
-        // Prefer the main rear camera: standard main focal length (~18-38mm eq) with RAW + OIS + highest étendue
-        return backCandidates.sortedWith(
+        val sorted = backCandidates.sortedWith(
             compareByDescending<CameraCapabilitiesInfo> { it.isRawSupported }
                 .thenByDescending { it.focalLength35mm().roundToInt() in 18..38 }
                 .thenByDescending { it.hasOisHardware }
@@ -52,8 +51,27 @@ class CameraCapabilityChecker(context: Context) {
                 .thenBy { it.aperture }
                 .thenByDescending { it.rawSize.width.toLong() * it.rawSize.height.toLong() }
                 .thenByDescending { it.effectiveMaxExposureNs }
-        ).firstOrNull()
+        )
+
+        val rawOnly = sorted.filter { it.isRawSupported }
+        if (rawOnly.isEmpty()) return listOf(sorted.first())
+
+        // Deduplicate cameras that share almost identical 35mm-eq focal length (e.g. logical wrapper vs physical ID)
+        val distinct = mutableListOf<CameraCapabilitiesInfo>()
+        for (cam in rawOnly) {
+            val eq = cam.focalLength35mm().roundToInt()
+            if (distinct.none { abs(it.focalLength35mm().roundToInt() - eq) <= 2 }) {
+                distinct.add(cam)
+            }
+        }
+        return distinct
     }
+
+    /**
+     * Selects strictly the primary rear RGB RAW camera from CameraManager.cameraIdList
+     * (never probing front, auxiliary, monochrome, logical multi-camera, or hidden OEM sensors).
+     */
+    fun inspectBackRawCamera(): CameraCapabilitiesInfo? = inspectAllBackRawCameras().firstOrNull()
 
     private fun inspectCameraCharacteristics(
         cameraId: String,

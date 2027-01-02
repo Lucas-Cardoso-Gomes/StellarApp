@@ -1605,6 +1605,8 @@
       try {
         const res = await fetch("/api/captures/delete-batch", {
           method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             captureIds: ids,

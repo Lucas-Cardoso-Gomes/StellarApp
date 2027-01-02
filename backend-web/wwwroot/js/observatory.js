@@ -830,6 +830,7 @@
           <div class="fp-pick-row-actions">
             ${cap ? `<button type="button" class="btn-mini btn-fp-lightbox" title="Ver captura original">🔍</button>` : ""}
             ${state.auth.isAdmin && cap ? `<button type="button" class="btn-mini btn-fp-edit-one" title="Editar esta foto">⚙</button>` : ""}
+            ${state.auth.isAdmin && cap ? `<button type="button" class="btn-mini cp-btn-danger btn-fp-delete-one" title="Excluir esta foto">🗑</button>` : ""}
           </div>
         </div>
       `;
@@ -950,6 +951,32 @@
           if (state.auth.isAdmin && photoConfig) {
             photoConfig.open({ captureIds: [cid] });
           }
+        });
+      }
+
+      const delOneBtn = rowEl.querySelector(".btn-fp-delete-one");
+      if (delOneBtn) {
+        let confirmTimer = null;
+        delOneBtn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const { cap } = getCaptureDisplayInfo(cid);
+          if (!state.auth.isAdmin || !cap || state.deletingCaptureIds.has(cap.captureId)) return;
+          if (!confirmTimer) {
+            delOneBtn.classList.add("is-confirming");
+            delOneBtn.textContent = "OK?";
+            confirmTimer = window.setTimeout(() => {
+              confirmTimer = null;
+              if (document.body.contains(delOneBtn)) {
+                delOneBtn.classList.remove("is-confirming");
+                delOneBtn.textContent = "🗑";
+              }
+            }, 4500);
+            return;
+          }
+          clearTimeout(confirmTimer);
+          confirmTimer = null;
+          delOneBtn.classList.remove("is-confirming");
+          await deleteCapture(cap, delOneBtn);
         });
       }
     });
@@ -2272,6 +2299,7 @@
           onOpenUploadModal: () => openUploadModal(),
           onOpenBatchModal: () => openBatchModal(),
           onDeleteCapture: (cap, btnEl) => deleteCapture(cap, btnEl),
+          onBatchDeleteCaptures: (ids) => deleteCapturesBatch(ids),
           onRetryFailed: async () => {
             await retryFailedCaptures();
           },
@@ -2781,8 +2809,96 @@
       syncCapturesPage();
       if (btnEl && document.body.contains(btnEl)) {
         btnEl.disabled = false;
-        btnEl.textContent = btnEl === btnLightboxDelete ? "🗑 Excluir" : "Excluir";
+        btnEl.textContent = btnEl === btnLightboxDelete
+          ? "🗑 Excluir"
+          : btnEl.classList.contains("btn-fp-delete-one")
+            ? "🗑"
+            : "Excluir";
       }
+    }
+  }
+
+  async function deleteCapturesBatch(ids) {
+    if (!state.auth.isAdmin || !Array.isArray(ids) || ids.length === 0) return false;
+    const validIds = ids.filter((id) => typeof id === "string" && id.length > 0 && !state.deletingCaptureIds.has(id));
+    if (validIds.length === 0) return false;
+
+    for (const id of validIds) state.deletingCaptureIds.add(id);
+    syncCapturesPage();
+
+    try {
+      const res = await fetch("/api/captures/delete-batch", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ captureIds: validIds, reprocess: true }),
+      });
+
+      if (res.status === 401) {
+        await fetchAuthStatus();
+        upsertToast("delete_auth", {
+          kind: "err",
+          title: "Sessão expirada",
+          detail: "Faça login novamente como administrador para excluir capturas.",
+          autoHideMs: 5000,
+        });
+        return false;
+      }
+
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        upsertToast("delete_err", {
+          kind: "err",
+          title: "Falha ao excluir lote",
+          detail: body?.error || `Erro HTTP ${res.status}`,
+          autoHideMs: 5000,
+        });
+        return false;
+      }
+
+      const deletedSet = new Set(Array.isArray(body.deletedIds) ? body.deletedIds : validIds);
+      state.captures = state.captures.filter((c) => !deletedSet.has(c.captureId));
+      for (const id of deletedSet) state.selectedCaptureIds.delete(id);
+      if (state.selectedCaptureId && deletedSet.has(state.selectedCaptureId)) {
+        state.selectedCaptureId = state.selectedCaptureIds.values().next().value || null;
+      }
+      syncCapturesPage();
+      redrawActiveOverlays();
+
+      const deletedCount = Number(body.deletedCount || deletedSet.size);
+      if (body.reprocessing) {
+        state.trackedReprocessJobId = body.reprocessJobId || -1;
+        state.reprocessActionLabel = "Exclusão";
+        setReprocessButtonBusy(true, "Reprocessando...");
+        upsertToast("reprocess", {
+          kind: "info",
+          title: `${deletedCount} captura(s) excluída(s) — atualizando mosaico...`,
+          detail: body.reprocessStatus?.phase || "Reconstruindo mosaico uma única vez em segundo plano...",
+          progress: "indeterminate",
+          busy: true,
+        });
+      } else {
+        upsertToast("delete_ok", {
+          kind: "ok",
+          title: `${deletedCount} captura(s) excluída(s)`,
+          detail: "Lista atualizada sem necessidade de reconstruir o mosaico.",
+          autoHideMs: 3500,
+        });
+      }
+      await refreshAll();
+      return true;
+    } catch (err) {
+      upsertToast("delete_err", {
+        kind: "err",
+        title: "Erro de rede ao excluir lote",
+        detail: err?.message || "Tente novamente.",
+        autoHideMs: 5000,
+      });
+      return false;
+    } finally {
+      for (const id of validIds) state.deletingCaptureIds.delete(id);
+      syncCapturesPage();
     }
   }
 
@@ -3380,7 +3496,7 @@
     try {
       const [statsRes, capsRes, overlaysRes] = await Promise.all([
         fetch("/api/observatory/stats", { signal: ctrl.signal }),
-        fetch("/api/captures", { signal: ctrl.signal }),
+        fetch("/api/captures", { signal: ctrl.signal, credentials: "same-origin", cache: "no-store" }),
         fetch("/api/observatory/overlays", { signal: ctrl.signal }),
       ]);
       if (ctrl.signal.aborted) return;

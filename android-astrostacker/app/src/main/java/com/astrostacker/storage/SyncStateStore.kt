@@ -123,9 +123,85 @@ data class DiskSpaceEstimate(
     val warningMessage: String? = null
 )
 
+data class StorageUsageBreakdown(
+    val availableBytes: Long,
+    val sessionsBytes: Long,
+    val solvedSessionsBytes: Long,
+    val solvedSessionsCount: Int,
+    val darksBytes: Long,
+    val flatsBytes: Long,
+    val incompleteRawBytes: Long
+) {
+    val totalAppBytes: Long get() = sessionsBytes + darksBytes + flatsBytes
+}
+
 object DiskSpaceChecker {
     private const val SAFETY_HEADROOM_BYTES = 150L * 1024L * 1024L
     private const val MAX_STRIP_TEMP_BYTES = 1200L * 1024L * 1024L
+    private const val PER_FRAME_RESERVE_BYTES = 32L * 1024L * 1024L
+
+    fun availableBytes(context: Context): Long = runCatching {
+        StatFs(context.filesDir.absolutePath).availableBytes
+    }.getOrDefault(Long.MAX_VALUE / 2)
+
+    fun hasSpaceForNextFrame(
+        context: Context,
+        width: Int,
+        height: Int,
+        reserveBytes: Long = PER_FRAME_RESERVE_BYTES
+    ): Pair<Boolean, Long> {
+        val avail = availableBytes(context)
+        val frameBytes = width.toLong().coerceAtLeast(1L) * height.toLong().coerceAtLeast(1L) * 2L
+        return (avail >= frameBytes + reserveBytes) to avail
+    }
+
+    private fun dirSizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        var total = 0L
+        dir.walkTopDown().forEach { f ->
+            if (f.isFile) total += f.length()
+        }
+        return total
+    }
+
+    fun computeUsageBreakdown(
+        context: Context,
+        solvedCaptureIds: Set<String>,
+        incompleteCaptureIds: Set<String>
+    ): StorageUsageBreakdown {
+        val filesDir = context.filesDir
+        val avail = availableBytes(context)
+        val sessionsRoot = File(filesDir, "sessions")
+        var sessionsBytes = 0L
+        var solvedBytes = 0L
+        var solvedCount = 0
+        var incompleteBytes = 0L
+
+        sessionsRoot.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+            val size = dirSizeBytes(dir)
+            sessionsBytes += size
+            if (dir.name in solvedCaptureIds) {
+                solvedBytes += size
+                solvedCount++
+            }
+            if (dir.name in incompleteCaptureIds) {
+                incompleteBytes += size
+            }
+        }
+
+        val darksBytes = dirSizeBytes(File(filesDir, "darks"))
+        val flatsBytes = dirSizeBytes(File(filesDir, "flats"))
+
+        return StorageUsageBreakdown(
+            availableBytes = avail,
+            sessionsBytes = sessionsBytes,
+            solvedSessionsBytes = solvedBytes,
+            solvedSessionsCount = solvedCount,
+            darksBytes = darksBytes,
+            flatsBytes = flatsBytes,
+            incompleteRawBytes = incompleteBytes
+        )
+    }
 
     fun estimateForSession(
         context: Context,
@@ -133,9 +209,7 @@ object DiskSpaceChecker {
         width: Int,
         height: Int
     ): DiskSpaceEstimate {
-        val avail = runCatching {
-            StatFs(context.filesDir.absolutePath).availableBytes
-        }.getOrDefault(Long.MAX_VALUE / 2)
+        val avail = availableBytes(context)
 
         val px = width.toLong().coerceAtLeast(1L) * height.toLong().coerceAtLeast(1L)
         val rawBytes = frameCount.toLong() * px * 2L

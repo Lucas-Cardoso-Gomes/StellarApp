@@ -47,6 +47,7 @@ import com.astrostacker.sensors.CompassCalibrationStore
 import com.astrostacker.storage.DarkLibraryManager
 import com.astrostacker.storage.DiskSpaceChecker
 import com.astrostacker.storage.DiskSpaceEstimate
+import com.astrostacker.storage.StorageUsageBreakdown
 import com.astrostacker.storage.FlatLibraryManager
 import com.astrostacker.storage.LocalPackageExporter
 import com.astrostacker.storage.MasterDarkRecord
@@ -120,6 +121,9 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     private val _capabilities = MutableStateFlow<CameraCapabilitiesInfo?>(null)
     val capabilities: StateFlow<CameraCapabilitiesInfo?> = _capabilities.asStateFlow()
 
+    private val _availableCameras = MutableStateFlow<List<CameraCapabilitiesInfo>>(emptyList())
+    val availableCameras: StateFlow<List<CameraCapabilitiesInfo>> = _availableCameras.asStateFlow()
+
     private val _settings = MutableStateFlow(CaptureSettings())
     val settings: StateFlow<CaptureSettings> = _settings.asStateFlow()
 
@@ -128,6 +132,9 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
 
     private val _autoSaveGallery = MutableStateFlow(prefs.getBoolean("auto_save_gallery", false))
     val autoSaveGallery: StateFlow<Boolean> = _autoSaveGallery.asStateFlow()
+
+    private val _ignoreStorageWarning = MutableStateFlow(prefs.getBoolean("ignore_storage_warning", false))
+    val ignoreStorageWarning: StateFlow<Boolean> = _ignoreStorageWarning.asStateFlow()
 
     val intervalometerState: StateFlow<IntervalometerState> = intervalometer.state
     val calibrationState: StateFlow<CalibrationUiState> = calibrationEngine.state
@@ -200,6 +207,9 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     private val _diskSpaceEstimate = MutableStateFlow<DiskSpaceEstimate?>(null)
     val diskSpaceEstimate: StateFlow<DiskSpaceEstimate?> = _diskSpaceEstimate.asStateFlow()
 
+    private val _storageBreakdown = MutableStateFlow<StorageUsageBreakdown?>(null)
+    val storageBreakdown: StateFlow<StorageUsageBreakdown?> = _storageBreakdown.asStateFlow()
+
     private val _skyGuidance = MutableStateFlow(SkyGuidanceState())
     val skyGuidance: StateFlow<SkyGuidanceState> = _skyGuidance.asStateFlow()
 
@@ -224,19 +234,55 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun refreshCapabilities() {
-        val primary = capabilityChecker.inspectBackRawCamera()
-        _capabilities.value = primary
-        calibrationEngine.refreshActiveProfile(primary?.cameraId)
-        if (primary != null && !initialSettingsCalibrated) {
+        val allBack = capabilityChecker.inspectAllBackRawCameras()
+        _availableCameras.value = allBack
+        val savedId = prefs.getString("selected_camera_id", null)
+        val selected = allBack.firstOrNull { it.cameraId == savedId }
+            ?: allBack.firstOrNull()
+        _capabilities.value = selected
+        calibrationEngine.refreshActiveProfile(selected?.cameraId)
+        if (selected != null && !initialSettingsCalibrated) {
             initialSettingsCalibrated = true
-            val savedCal = calibrationProfileStore.loadProfile(primary.cameraId)
+            val savedCal = calibrationProfileStore.loadProfile(selected.cameraId)
             if (savedCal != null) {
-                applyCalibrationProfileInternal(primary, savedCal, updateCameraPreview = false)
+                applyCalibrationProfileInternal(selected, savedCal, updateCameraPreview = false)
             } else {
-                clampSettingsForCamera(primary)
+                clampSettingsForCamera(selected)
             }
         }
         recomputeMatchingDarkAndDisk()
+    }
+
+    fun selectCamera(cameraId: String) {
+        if (activeSessionJob?.isActive == true || activeCalibrationJob?.isActive == true) return
+        val target = _availableCameras.value.firstOrNull { it.cameraId == cameraId } ?: return
+        if (_capabilities.value?.cameraId == target.cameraId) return
+
+        prefs.edit().putString("selected_camera_id", target.cameraId).apply()
+        _capabilities.value = target
+        calibrationEngine.refreshActiveProfile(target.cameraId)
+        val savedCal = calibrationProfileStore.loadProfile(target.cameraId)
+        if (savedCal != null) {
+            applyCalibrationProfileInternal(target, savedCal, updateCameraPreview = false)
+        } else {
+            clampSettingsForCamera(target)
+        }
+        recomputeMatchingDarkAndDisk()
+
+        val st = lastSurfaceTexture ?: return
+        viewModelScope.launch {
+            try {
+                _cameraError.value = null
+                cameraController.openCamera(
+                    caps = target,
+                    surfaceTexture = st,
+                    initialSettings = _settings.value,
+                    isStillValid = { lastSurfaceTexture === st && _capabilities.value?.cameraId == target.cameraId }
+                )
+            } catch (e: Exception) {
+                _cameraError.value = e.message ?: "Erro ao trocar lente"
+            }
+        }
     }
 
     private fun clampSettingsForCamera(caps: CameraCapabilitiesInfo) {
@@ -294,6 +340,11 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
     fun toggleAutoSaveGallery(enabled: Boolean) {
         _autoSaveGallery.value = enabled
         prefs.edit().putBoolean("auto_save_gallery", enabled).apply()
+    }
+
+    fun toggleIgnoreStorageWarning(enabled: Boolean) {
+        _ignoreStorageWarning.value = enabled
+        prefs.edit().putBoolean("ignore_storage_warning", enabled).apply()
     }
 
     fun updateExposureSeconds(sec: Float) {
@@ -467,6 +518,46 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
             width = caps.rawSize.width,
             height = caps.rawSize.height
         )
+        refreshStorageBreakdown()
+    }
+
+    fun refreshStorageBreakdown() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val solvedIds = _sessions.value
+                .filter { it.syncStatus == SyncStatus.SOLVED }
+                .map { it.captureId }
+                .toSet()
+            val incompleteIds = _incompleteSessions.value
+                .map { it.captureId }
+                .toSet()
+            _storageBreakdown.value = DiskSpaceChecker.computeUsageBreakdown(
+                context = getApplication(),
+                solvedCaptureIds = solvedIds,
+                incompleteCaptureIds = incompleteIds
+            )
+        }
+    }
+
+    fun cleanSolvedLocalSessions() {
+        val solved = _sessions.value.filter { it.syncStatus == SyncStatus.SOLVED }
+        if (solved.isEmpty()) return
+        val solvedIds = solved.map { it.captureId }.toSet()
+        solvedIds.forEach { pollingJobs.remove(it)?.cancel() }
+
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                solved.forEach { s ->
+                    val dir = File(s.sessionDirPath)
+                    if (dir.exists()) dir.deleteRecursively()
+                }
+            }
+            val remaining = _sessions.value.filterNot { it.captureId in solvedIds }
+            _sessions.value = remaining
+            if (_selectedSessionId.value in solvedIds) {
+                _selectedSessionId.value = remaining.firstOrNull()?.captureId
+            }
+            recomputeMatchingDarkAndDisk()
+        }
     }
 
     fun refreshDarkLibrary() {
@@ -572,7 +663,12 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         activeSessionJob = viewModelScope.launch {
             try {
                 _cameraError.value = null
-                intervalometer.runDarkSession(caps, _settings.value, darkFrameCount)
+                intervalometer.runDarkSession(
+                    caps,
+                    _settings.value,
+                    darkFrameCount,
+                    ignoreStorageWarning = _ignoreStorageWarning.value
+                )
                 refreshDarkLibrary()
                 lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
             } catch (e: Exception) {
@@ -595,7 +691,12 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         activeSessionJob = viewModelScope.launch {
             try {
                 _cameraError.value = null
-                intervalometer.runFlatSession(caps, _settings.value, flatFrameCount)
+                intervalometer.runFlatSession(
+                    caps,
+                    _settings.value,
+                    flatFrameCount,
+                    ignoreStorageWarning = _ignoreStorageWarning.value
+                )
                 refreshFlatLibrary()
                 lastSurfaceTexture?.let { cameraController.updatePreview(_settings.value) }
             } catch (e: Exception) {
@@ -621,7 +722,11 @@ class AstroStackerViewModel(application: Application) : AndroidViewModel(applica
         activeSessionJob = viewModelScope.launch {
             try {
                 _cameraError.value = null
-                val rawRecord = intervalometer.runSession(caps, _settings.value)
+                val rawRecord = intervalometer.runSession(
+                    caps,
+                    _settings.value,
+                    ignoreStorageWarning = _ignoreStorageWarning.value
+                )
                 // Only auto-publish to Gallery if the user explicitly enabled the toggle
                 val record = if (_autoSaveGallery.value) {
                     localExporter.publishToGallery(rawRecord).fold(

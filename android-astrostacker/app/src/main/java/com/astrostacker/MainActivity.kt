@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val redNightVision by viewModel.redNightVision.collectAsState()
             val capabilities by viewModel.capabilities.collectAsState()
+            val availableCameras by viewModel.availableCameras.collectAsState()
             val settings by viewModel.settings.collectAsState()
             val intervalState by viewModel.intervalometerState.collectAsState()
             val calibrationState by viewModel.calibrationState.collectAsState()
@@ -95,11 +96,13 @@ class MainActivity : ComponentActivity() {
             val isAuthenticating by viewModel.isAuthenticating.collectAsState()
             val authStatusMessage by viewModel.authStatusMessage.collectAsState()
             val autoSaveGallery by viewModel.autoSaveGallery.collectAsState()
+            val ignoreStorageWarning by viewModel.ignoreStorageWarning.collectAsState()
             val matchingMasterDark by viewModel.matchingMasterDark.collectAsState()
             val darkLibrary by viewModel.darkLibrary.collectAsState()
             val matchingMasterFlat by viewModel.matchingMasterFlat.collectAsState()
             val flatLibrary by viewModel.flatLibrary.collectAsState()
             val diskEstimate by viewModel.diskSpaceEstimate.collectAsState()
+            val storageBreakdown by viewModel.storageBreakdown.collectAsState()
             val skyGuidance by viewModel.skyGuidance.collectAsState()
             val mosaicPlan by viewModel.mosaicPlan.collectAsState()
             val compassCalibration by viewModel.compassCalibration.collectAsState()
@@ -353,6 +356,7 @@ class MainActivity : ComponentActivity() {
                             when (selectedTab) {
                                 0 -> CaptureScreen(
                                     capabilities = capabilities,
+                                    availableCameras = availableCameras,
                                     settings = settings,
                                     intervalState = intervalState,
                                     calibrationState = calibrationState,
@@ -365,6 +369,8 @@ class MainActivity : ComponentActivity() {
                                     matchingMasterFlat = matchingMasterFlat,
                                     flatCount = flatLibrary.size,
                                     diskSpaceEstimate = diskEstimate,
+                                    storageBreakdown = storageBreakdown,
+                                    ignoreStorageWarning = ignoreStorageWarning,
                                     skyGuidance = skyGuidance,
                                     mosaicPlan = mosaicPlan,
                                     compassCalibration = compassCalibration,
@@ -402,7 +408,10 @@ class MainActivity : ComponentActivity() {
                                     onStopMosaic = viewModel::stopMosaicPlan,
                                     onToggleMosaicAuto = viewModel::toggleMosaicAutoTrigger,
                                     onSkipMosaicTile = viewModel::skipCurrentMosaicTile,
-                                    onDeleteIncomplete = viewModel::deleteIncompleteSession
+                                    onDeleteIncomplete = viewModel::deleteIncompleteSession,
+                                    onCleanSolvedSessions = viewModel::cleanSolvedLocalSessions,
+                                    onSelectCamera = viewModel::selectCamera,
+                                    onToggleIgnoreStorageWarning = viewModel::toggleIgnoreStorageWarning
                                 )
 
                                 1 -> ResultPreviewScreen(

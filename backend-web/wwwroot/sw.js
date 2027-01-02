@@ -1,9 +1,9 @@
 /* StellarApp Service Worker — offline app shell, catalog cache & bounded tile LRU.
  * Security invariant: NEVER caches admin, auth, internal, or mutating endpoints. */
-const SHELL_CACHE = "stellar-shell-v4";
+const SHELL_CACHE = "stellar-shell-v6";
 const CATALOG_CACHE = "stellar-catalog-v2";
 const TILE_CACHE = "stellar-tiles-v2";
-const API_CACHE = "stellar-api-v2";
+const API_CACHE = "stellar-api-v3";
 const MAX_CACHED_TILES = 250;
 
 const APP_SHELL_URLS = [
@@ -45,12 +45,7 @@ const NEVER_CACHE_PREFIXES = [
   "/api/internal/",
   "/api/hardware/",
   "/api/version",
-  "/api/captures/overlaps",
-  "/api/captures/duplicates",
-  "/api/captures/upload",
-  "/api/captures/delete",
-  "/api/captures/retry",
-  "/api/captures/process",
+  "/api/captures",
   "/api/mosaic/reprocess",
   "/api/mosaic/export-hips",
   "/api/app/android",

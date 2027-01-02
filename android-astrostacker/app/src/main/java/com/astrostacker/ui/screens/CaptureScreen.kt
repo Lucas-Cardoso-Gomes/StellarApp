@@ -80,7 +80,9 @@ import com.astrostacker.data.model.StretchMode
 import com.astrostacker.sensors.AstronomyMath
 import com.astrostacker.sensors.CelestialTelemetryCollector
 import com.astrostacker.sensors.CompassCalibration
+import com.astrostacker.storage.DiskSpaceChecker
 import com.astrostacker.storage.DiskSpaceEstimate
+import com.astrostacker.storage.StorageUsageBreakdown
 import com.astrostacker.storage.MasterDarkRecord
 import com.astrostacker.storage.MasterFlatRecord
 import com.astrostacker.ui.viewmodel.QuickCapturePreset
@@ -108,6 +110,7 @@ private enum class ManualParam(val shortLabel: String) {
 @Composable
 fun CaptureScreen(
     capabilities: CameraCapabilitiesInfo?,
+    availableCameras: List<CameraCapabilitiesInfo>,
     settings: CaptureSettings,
     intervalState: IntervalometerState,
     calibrationState: CalibrationUiState,
@@ -120,6 +123,8 @@ fun CaptureScreen(
     matchingMasterFlat: MasterFlatRecord?,
     flatCount: Int,
     diskSpaceEstimate: DiskSpaceEstimate?,
+    storageBreakdown: StorageUsageBreakdown?,
+    ignoreStorageWarning: Boolean,
     skyGuidance: SkyGuidanceState,
     mosaicPlan: MosaicPlanState,
     compassCalibration: CompassCalibration,
@@ -151,11 +156,15 @@ fun CaptureScreen(
     onStopMosaic: () -> Unit,
     onToggleMosaicAuto: (Boolean) -> Unit,
     onSkipMosaicTile: () -> Unit,
-    onDeleteIncomplete: (String) -> Unit
+    onDeleteIncomplete: (String) -> Unit,
+    onCleanSolvedSessions: () -> Unit,
+    onSelectCamera: (String) -> Unit,
+    onToggleIgnoreStorageWarning: (Boolean) -> Unit
 ) {
     val isBusy = intervalState.phase.isBusy || calibrationState.phase.isRunning
     var showDarkDialog by remember { mutableStateOf(false) }
     var showFlatDialog by remember { mutableStateOf(false) }
+    var showCleanSolvedDialog by remember { mutableStateOf(false) }
     var activeTab by remember { mutableStateOf(ControlPanelTab.MANUAL) }
     var selectedParam by remember { mutableStateOf(ManualParam.EXPOSURE) }
     var showCalibLog by remember { mutableStateOf(false) }
@@ -256,12 +265,47 @@ fun CaptureScreen(
         }
     }
 
+    if (showCleanSolvedDialog) {
+        val count = storageBreakdown?.solvedSessionsCount ?: 0
+        val sizeStr = DiskSpaceChecker.formatMb(storageBreakdown?.solvedSessionsBytes ?: 0L)
+        AlertDialog(
+            onDismissRequest = { showCleanSolvedDialog = false },
+            title = { Text("Limpar sessões já enviadas") },
+            text = {
+                Text(
+                    "Serão removidos do telefone $count arquivo(s) de sessão já resolvidos no observatório ($sizeStr). As fotos continuarão salvas no servidor.",
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showCleanSolvedDialog = false
+                        onCleanSolvedSessions()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Limpar ($sizeStr)")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCleanSolvedDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
     // Consolidated single-line critical warning (if any)
+    val isLowStorageBlocked = diskSpaceEstimate?.hasEnoughToStart == false && !ignoreStorageWarning
+    val isShowingLowStorageBanner = cameraError.isNullOrBlank() &&
+        !(capabilities != null && !capabilities.isFullyCompatible) &&
+        isLowStorageBlocked
     val alertBannerText: String? = when {
         !cameraError.isNullOrBlank() -> cameraError
         capabilities != null && !capabilities.isFullyCompatible ->
             "Hardware ${capabilities.hardwareLevelLabel} (RAW=${capabilities.isRawSupported}) — controle manual limitado."
-        diskSpaceEstimate?.hasEnoughToStart == false -> diskSpaceEstimate.warningMessage
+        isLowStorageBlocked -> diskSpaceEstimate?.warningMessage
         pointing.needsCompassCalibration -> "Bússola descalibrada — mova o celular em formato de 8."
         else -> null
     }
@@ -275,20 +319,37 @@ fun CaptureScreen(
     ) {
         // Optional compact alert banner (only shown when something needs attention)
         if (!alertBannerText.isNullOrBlank()) {
-            Box(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
                     .background(MaterialTheme.colorScheme.error.copy(alpha = 0.18f))
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .padding(start = 10.dp, end = if (isShowingLowStorageBanner) 4.dp else 10.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = alertBannerText,
                     color = MaterialTheme.colorScheme.error,
                     fontSize = 11.sp,
                     maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
+                if (isShowingLowStorageBanner) {
+                    TextButton(
+                        onClick = { onToggleIgnoreStorageWarning(true) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text(
+                            text = "Ignorar",
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
 
@@ -532,32 +593,63 @@ fun CaptureScreen(
                 }
             }
 
-            // Viewfinder Auto/Manual toggle (bottom-left)
-            FilledTonalButton(
-                onClick = onTogglePreviewAuto,
-                enabled = !isBusy,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = if (settings.previewAutoExposure) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        Color.Black.copy(alpha = 0.68f)
-                    },
-                    contentColor = if (settings.previewAutoExposure) {
-                        MaterialTheme.colorScheme.onPrimary
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    }
-                ),
+            // Viewfinder Auto/Manual toggle + lens switcher (bottom-left)
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(8.dp)
-                    .height(30.dp)
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = if (settings.previewAutoExposure) "Visor Auto" else "Visor Manual",
-                    fontSize = 11.sp
-                )
+                FilledTonalButton(
+                    onClick = onTogglePreviewAuto,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (settings.previewAutoExposure) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            Color.Black.copy(alpha = 0.68f)
+                        },
+                        contentColor = if (settings.previewAutoExposure) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    ),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text(
+                        text = if (settings.previewAutoExposure) "Visor Auto" else "Visor Manual",
+                        fontSize = 11.sp
+                    )
+                }
+
+                if (availableCameras.size > 1) {
+                    availableCameras.forEach { cam ->
+                        val isActiveCam = capabilities?.cameraId == cam.cameraId
+                        FilledTonalButton(
+                            onClick = { onSelectCamera(cam.cameraId) },
+                            enabled = !isBusy,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = if (isActiveCam) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    Color.Black.copy(alpha = 0.68f)
+                                },
+                                contentColor = if (isActiveCam) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                }
+                            ),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text(cam.shortLensBadge, fontSize = 10.5.sp)
+                        }
+                    }
+                }
             }
 
             // Focus Assist Zoom pills (bottom-right)
@@ -888,6 +980,19 @@ fun CaptureScreen(
                                     valueRange = 1f..200f,
                                     enabled = !isBusy
                                 )
+                                diskSpaceEstimate?.let { est ->
+                                    Text(
+                                        text = "Livre: ${DiskSpaceChecker.formatMb(est.availableBytes)} • Estimado: ${DiskSpaceChecker.formatMb(est.rawBytes + est.outputBytes)}" +
+                                            (if (est.willUseZeroTempMode && settings.frameCount > 1) " • modo 2-passos" else ""),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        color = if (!est.hasEnoughToStart && !ignoreStorageWarning) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
                             }
                         }
 
@@ -1218,6 +1323,52 @@ fun CaptureScreen(
                             }
                         }
 
+                        // Storage warning bypass + usage breakdown
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Armazenamento", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            FilterChip(
+                                selected = ignoreStorageWarning,
+                                onClick = { onToggleIgnoreStorageWarning(!ignoreStorageWarning) },
+                                enabled = !isBusy,
+                                label = {
+                                    Text(
+                                        text = if (ignoreStorageWarning) "Aviso ignorado" else "Ignorar aviso",
+                                        fontSize = 10.5.sp
+                                    )
+                                }
+                            )
+                        }
+
+                        storageBreakdown?.let { usage ->
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = "Livre: ${DiskSpaceChecker.formatMb(usage.availableBytes)} • App: ${DiskSpaceChecker.formatMb(usage.totalAppBytes)} " +
+                                        "(sessões ${DiskSpaceChecker.formatMb(usage.sessionsBytes)} · darks ${DiskSpaceChecker.formatMb(usage.darksBytes)} · flats ${DiskSpaceChecker.formatMb(usage.flatsBytes)})",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (usage.solvedSessionsCount > 0) {
+                                    OutlinedButton(
+                                        onClick = { showCleanSolvedDialog = true },
+                                        enabled = !isBusy,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(28.dp)
+                                    ) {
+                                        Text(
+                                            text = "Limpar enviadas (${usage.solvedSessionsCount} • ${DiskSpaceChecker.formatMb(usage.solvedSessionsBytes)})",
+                                            fontSize = 10.5.sp,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // Compact hardware & compass summary
                         capabilities?.let { cap ->
                             Text(
@@ -1241,8 +1392,15 @@ fun CaptureScreen(
                                 color = MaterialTheme.colorScheme.primary
                             )
                         }
-                        diskSpaceEstimate?.warningMessage?.takeIf { diskSpaceEstimate.hasEnoughToStart }?.let { warn ->
-                            Text(text = warn, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        diskSpaceEstimate?.warningMessage?.let { warn ->
+                            val label = if (!diskSpaceEstimate.hasEnoughToStart && ignoreStorageWarning) {
+                                "Aviso ignorado: $warn"
+                            } else {
+                                warn
+                            }
+                            if (diskSpaceEstimate.hasEnoughToStart || ignoreStorageWarning) {
+                                Text(text = label, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
 
                         if (incompleteSessions.isNotEmpty()) {
@@ -1322,7 +1480,7 @@ fun CaptureScreen(
             } else {
                 Button(
                     onClick = onStartCapture,
-                    enabled = capabilities?.isRawSupported == true && diskSpaceEstimate?.hasEnoughToStart != false,
+                    enabled = capabilities?.isRawSupported == true && (diskSpaceEstimate?.hasEnoughToStart != false || ignoreStorageWarning),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 22.dp, vertical = 0.dp),
                     modifier = Modifier.height(46.dp)

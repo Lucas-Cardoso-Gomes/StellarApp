@@ -295,6 +295,7 @@
       this.onOpenUploadModal = typeof options.onOpenUploadModal === "function" ? options.onOpenUploadModal : () => {};
       this.onOpenBatchModal = typeof options.onOpenBatchModal === "function" ? options.onOpenBatchModal : () => {};
       this.onDeleteCapture = typeof options.onDeleteCapture === "function" ? options.onDeleteCapture : async () => {};
+      this.onBatchDeleteCaptures = typeof options.onBatchDeleteCaptures === "function" ? options.onBatchDeleteCaptures : async () => false;
       this.onRetryFailed = typeof options.onRetryFailed === "function" ? options.onRetryFailed : async () => {};
       this.onRefreshRequested = typeof options.onRefreshRequested === "function" ? options.onRefreshRequested : async () => {};
 
@@ -315,6 +316,9 @@
       this.viewMode = "grid";     // grid | list | table
 
       this.confirmDeleteTimers = new Map();
+      this.bulkSelectedIds = new Set();
+      this.bulkConfirmTimer = null;
+      this.isBulkDeleting = false;
       this.expandedWcsIds = new Set();
       this._fieldMatchCache = new Map();
       this._nodeCache = new Map();
@@ -382,6 +386,13 @@
           this.sortBy = "captured";
         }
         this._clearAllDeleteConfirmations();
+        this.bulkSelectedIds.clear();
+        this._clearBulkConfirm();
+      } else {
+        const liveIds = new Set(this.captures.map((c) => c.captureId));
+        for (const id of Array.from(this.bulkSelectedIds)) {
+          if (!liveIds.has(id)) this.bulkSelectedIds.delete(id);
+        }
       }
 
       if (!this.containerEl) return;
@@ -411,6 +422,97 @@
         clearTimeout(timerId);
         this.confirmDeleteTimers.delete(captureId);
       }
+    }
+
+    _clearBulkConfirm() {
+      if (this.bulkConfirmTimer != null) {
+        clearTimeout(this.bulkConfirmTimer);
+        this.bulkConfirmTimer = null;
+      }
+    }
+
+    _renderBulkBar(pageItems) {
+      const bar = this._refs.bulkBar;
+      if (!bar) return;
+      if (!this.isAdmin || this.captures.length === 0) {
+        bar.classList.add("hidden");
+        bar.innerHTML = "";
+        return;
+      }
+
+      const selCount = this.bulkSelectedIds.size;
+      if (selCount === 0) {
+        bar.classList.add("hidden");
+        bar.innerHTML = "";
+        return;
+      }
+
+      bar.classList.remove("hidden");
+      bar.innerHTML = "";
+
+      const info = document.createElement("span");
+      info.className = "cp-bulk-info";
+      info.textContent = `${selCount} captura(s) selecionada(s)`;
+      bar.appendChild(info);
+
+      const pageBtn = document.createElement("button");
+      pageBtn.type = "button";
+      pageBtn.className = "cp-btn cp-btn-sm";
+      pageBtn.disabled = this.isBulkDeleting;
+      pageBtn.textContent = `Selecionar página (${pageItems.length})`;
+      pageBtn.addEventListener("click", () => {
+        for (const c of pageItems) this.bulkSelectedIds.add(c.captureId);
+        this._clearBulkConfirm();
+        this._renderResultsOnly();
+      });
+      bar.appendChild(pageBtn);
+
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "cp-btn cp-btn-sm";
+      clearBtn.disabled = this.isBulkDeleting;
+      clearBtn.textContent = "Limpar seleção";
+      clearBtn.addEventListener("click", () => {
+        this.bulkSelectedIds.clear();
+        this._clearBulkConfirm();
+        this._renderResultsOnly();
+      });
+      bar.appendChild(clearBtn);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "cp-btn cp-btn-sm cp-btn-danger cp-bulk-del-btn" + (this.bulkConfirmTimer != null ? " is-confirming" : "");
+      delBtn.disabled = this.isBulkDeleting;
+      delBtn.textContent = this.isBulkDeleting
+        ? "Excluindo lote..."
+        : this.bulkConfirmTimer != null
+          ? `Confirmar exclusão de ${selCount}?`
+          : `🗑 Excluir selecionadas (${selCount})`;
+      delBtn.addEventListener("click", async () => {
+        if (this.isBulkDeleting) return;
+        if (this.bulkConfirmTimer == null) {
+          this.bulkConfirmTimer = window.setTimeout(() => {
+            this.bulkConfirmTimer = null;
+            this._renderBulkBar(pageItems);
+          }, 4500);
+          this._renderBulkBar(pageItems);
+          return;
+        }
+        const ids = Array.from(this.bulkSelectedIds);
+        this._clearBulkConfirm();
+        this.isBulkDeleting = true;
+        this._renderBulkBar(pageItems);
+        try {
+          const ok = await this.onBatchDeleteCaptures(ids);
+          if (ok) {
+            for (const id of ids) this.bulkSelectedIds.delete(id);
+          }
+        } finally {
+          this.isBulkDeleting = false;
+          this._renderResultsOnly();
+        }
+      });
+      bar.appendChild(delBtn);
     }
 
     _getFieldMatches(cap) {
@@ -584,6 +686,8 @@
 
           <div class="cp-results-meta" data-ref="resultsMeta"></div>
 
+          <div class="cp-bulk-bar hidden" data-ref="bulkBar" role="region" aria-label="Ações em lote"></div>
+
           <section class="cp-content" data-ref="content"></section>
         </div>
       `;
@@ -601,6 +705,7 @@
         sortSelect: q("sortSelect"),
         viewToggle: q("viewToggle"),
         resultsMeta: q("resultsMeta"),
+        bulkBar: q("bulkBar"),
         content: q("content"),
       };
 
@@ -1250,6 +1355,7 @@
         cap.featherPct ?? 8,
         cap.captureId === this.selectedCaptureId ? 1 : 0,
         this.deletingCaptureIds.has(cap.captureId) ? 1 : 0,
+        this.bulkSelectedIds.has(cap.captureId) ? 1 : 0,
         this.expandedWcsIds.has(cap.captureId) ? 1 : 0,
         cap.matchedStars ?? "",
         cap.rmsErrorArcsec ?? "",
@@ -1325,6 +1431,8 @@
         });
         resultsMeta.appendChild(clearFiltersBtn);
       }
+
+      this._renderBulkBar(pageItems);
 
       if (scopedTotal === 0) {
         this._nodeCache.clear();
@@ -2398,6 +2506,32 @@
         actionsEl.appendChild(zoomBtn);
         return;
       }
+
+      // Admin batch selection checkbox
+      const chkLabel = document.createElement("label");
+      chkLabel.className = "cp-bulk-chk";
+      chkLabel.title = "Selecionar para exclusão em lote";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = this.bulkSelectedIds.has(cap.captureId);
+      chk.disabled = this.isBulkDeleting || this.deletingCaptureIds.has(cap.captureId);
+      chk.addEventListener("change", (e) => {
+        e.stopPropagation();
+        if (chk.checked) {
+          this.bulkSelectedIds.add(cap.captureId);
+        } else {
+          this.bulkSelectedIds.delete(cap.captureId);
+        }
+        this._clearBulkConfirm();
+        const { items } = this._getFilteredAndSortedCaptures();
+        const pageItems = this.showAll || items.length <= this.pageSize
+          ? items
+          : items.slice((this.currentPage - 1) * this.pageSize, this.currentPage * this.pageSize);
+        this._renderBulkBar(pageItems);
+      });
+      chkLabel.appendChild(chk);
+      chkLabel.appendChild(document.createTextNode(" Sel."));
+      actionsEl.appendChild(chkLabel);
 
       // Admin actions
       if (cap.status === "COMPLETED") {

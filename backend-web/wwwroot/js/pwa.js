@@ -2,10 +2,58 @@
 (() => {
   let deferredInstallPrompt = null;
 
+  let swUpdatePromptShown = false;
+
+  function showSwUpdateToast() {
+    if (swUpdatePromptShown) return;
+    swUpdatePromptShown = true;
+    window.StellarApp?.toast("sw_update", {
+      kind: "info",
+      title: "Nova versão do site disponível",
+      detail: "Clique em Recarregar para aplicar as atualizações mais recentes.",
+      autoHideMs: 0,
+    });
+    const toastHost = document.getElementById("toastContainer");
+    if (toastHost && !toastHost.querySelector(".sw-reload-btn")) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-primary btn-sm sw-reload-btn";
+      btn.style.marginTop = "6px";
+      btn.textContent = "↻ Recarregar agora";
+      btn.addEventListener("click", () => window.location.reload());
+      const lastCard = toastHost.lastElementChild;
+      if (lastCard) lastCard.appendChild(btn);
+    }
+  }
+
   function registerSw() {
     if (!window.isSecureContext || !("serviceWorker" in navigator)) return;
+    let hadController = Boolean(navigator.serviceWorker.controller);
+
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (hadController) {
+        showSwUpdateToast();
+      } else {
+        hadController = true;
+      }
+    });
+
     navigator.serviceWorker
       .register("/sw.js", { scope: "/" })
+      .then((reg) => {
+        if (reg.waiting && hadController) {
+          showSwUpdateToast();
+        }
+        reg.addEventListener("updatefound", () => {
+          const worker = reg.installing;
+          if (!worker) return;
+          worker.addEventListener("statechange", () => {
+            if (worker.state === "installed" && navigator.serviceWorker.controller) {
+              showSwUpdateToast();
+            }
+          });
+        });
+      })
       .catch((err) => console.info("[PWA] Service worker não registrado:", err?.message || err));
   }
 
